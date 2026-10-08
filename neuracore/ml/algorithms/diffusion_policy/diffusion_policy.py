@@ -751,6 +751,44 @@ class DiffusionPolicy(NeuracoreModel):
         else:
             raise ValueError(f"Unsupported noise scheduler type {noise_scheduler_type}")
 
+    def _build_global_cond(self, batch: BatchedInferenceInputs) -> torch.Tensor:
+        """Encode observations into the UNet's global conditioning vector.
+
+        Real-time chunking calls this so guided sampling uses the same window
+        encoding as training. The done head reads the extra tensors from
+        ``_encode_observations``.
+
+        Args:
+            batch: Input observations.
+
+        Returns:
+            torch.Tensor: Global conditioning with shape (B, global_cond_dim).
+        """
+        global_cond, _, _ = self._encode_observations(batch)
+        return global_cond
+
+    def _predict_action(
+        self,
+        batch: BatchedInferenceInputs,
+        prediction_horizon: int,
+    ) -> torch.Tensor:
+        """Predict action sequence from observations.
+
+        Args:
+            batch: Input observations
+            prediction_horizon: action sequence prediction horizon
+
+        Returns:
+            torch.FloatTensor: Predicted action sequence with shape
+            (B, prediction_horizon, action_dim)
+        """
+        actions = self._conditional_sample(
+            len(batch),
+            prediction_horizon,
+            global_cond=self._build_global_cond(batch),
+        )
+        return actions
+
     def forward(
         self, batch: BatchedInferenceInputs
     ) -> dict[DataType, list[BatchedNCData]]:
