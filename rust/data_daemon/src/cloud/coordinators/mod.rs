@@ -1,15 +1,19 @@
 //! Cloud coordinators that drive each trace's lifecycle to the backend: batch
 //! registration, resumable or multipart uploads, debounced status updates, and
-//! the periodic progress reporter. Each exposes a single `spawn_*` entry point so
-//! the launch routine can drive ordered shutdown by dropping the handle.
+//! the periodic progress reporter; and the resolvers that have the server
+//! confirm the robots and datasets processes connect and select. Each exposes a
+//! single `spawn_*` entry point so the launch routine can drive ordered
+//! shutdown by dropping the handle.
 
 use std::sync::Arc;
 
 use crate::state::{DaemonEvent, EventBus, RecordingTimestamp, SqliteStateStore, StateStore};
 
+pub mod dataset_resolver;
 mod multipart;
 pub mod progress;
 pub mod registration;
+pub mod resolution;
 pub mod status;
 mod upload_transfer;
 pub mod uploader;
