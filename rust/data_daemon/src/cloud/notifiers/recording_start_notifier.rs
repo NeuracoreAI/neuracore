@@ -1,7 +1,8 @@
 //! Backend recording-start notifier.
 //!
 //! Subscribes to [`DaemonEvent::RecordingStarted`] and POSTs
-//! `/org/{org}/recording/start` to the backend, persisting the cloud
+//! `/org/{org}/recording/start` to the backend (an import item's recording
+//! goes to `/org/{org}/import-sessions/{session}/recordings`), persisting the cloud
 //! `recording_id` the backend mints in response. The Python SDK used to make
 //! this call inline from `nc.start_recording`, but the staging POST has a fat
 //! upper tail. Doing it here means the SDK call returns as soon as the
@@ -35,27 +36,42 @@
 //! pending one for the source — so recordings that follow each other with no
 //! gap stay separate no matter what order their stop and start notifications
 //! land in.
+//!
+//! An import recording the backend refuses to start (its item is already
+//! saved, or its session is gone) can never start, so it is handed to the
+//! dispatcher to discard rather than re-posted on every daemon start.
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use tokio::sync::broadcast;
+use chrono::Utc;
+use reqwest::StatusCode;
+use tokio::sync::{broadcast, mpsc};
 
 use super::notifier::{spawn_notifier_every, NotifierCtx, NotifierHandle, RecordingNotifier};
-use crate::api::ApiClient;
+use crate::api::{ApiClient, ApiClientError};
 use crate::cloud::OrgIdRx;
 use crate::lifecycle::shutdown::ShutdownSignal;
+use crate::pipeline::dispatcher::RecordingCommand;
 use crate::state::{
-    DaemonEvent, EventBus, RecordingRow, ResolutionStatus, SqliteStateStore, StateStore,
-    StateStoreError,
+    DaemonEvent, EventBus, ImportItem, RecordingRow, ResolutionStatus, SqliteStateStore,
+    StateStore, StateStoreError,
 };
+
+/// Statuses with which the backend refuses an import recording for good,
+/// besides its typed session and item refusals.
+const IMPORT_REFUSAL_STATUSES: &[StatusCode] =
+    &[StatusCode::FORBIDDEN, StatusCode::UNPROCESSABLE_ENTITY];
 
 /// Notifier that POSTs `/recording/start` and persists the cloud `recording_id`
 /// the backend mints. The cloud id is always minted here — every downstream
 /// coordinator waits on it — so an offline recording stays pending until the
 /// daemon is online and the start POST lands.
-struct StartNotifier;
+struct StartNotifier {
+    /// The dispatcher's command inbox, to discard refused imports.
+    commands: mpsc::Sender<RecordingCommand>,
+}
 
 #[async_trait]
 impl RecordingNotifier for StartNotifier {
@@ -97,6 +113,7 @@ impl RecordingNotifier for StartNotifier {
             &ctx.client,
             &ctx.bus,
             &ctx.org_rx,
+            &self.commands,
             recording_index,
         )
         .await;
@@ -109,6 +126,7 @@ pub fn spawn_recording_start_notifier(
     bus: EventBus,
     client: Arc<ApiClient>,
     org_rx: OrgIdRx,
+    commands: mpsc::Sender<RecordingCommand>,
     shutdown_rx: broadcast::Receiver<ShutdownSignal>,
 ) -> NotifierHandle {
     spawn_start_notifier_every(
@@ -116,6 +134,7 @@ pub fn spawn_recording_start_notifier(
         bus,
         client,
         org_rx,
+        commands,
         shutdown_rx,
         crate::intervals::START_RESWEEP,
     )
@@ -128,11 +147,12 @@ fn spawn_start_notifier_every(
     bus: EventBus,
     client: Arc<ApiClient>,
     org_rx: OrgIdRx,
+    commands: mpsc::Sender<RecordingCommand>,
     shutdown_rx: broadcast::Receiver<ShutdownSignal>,
     resweep_every: Duration,
 ) -> NotifierHandle {
     spawn_notifier_every(
-        StartNotifier,
+        StartNotifier { commands },
         store,
         bus,
         client,
@@ -142,11 +162,96 @@ fn spawn_start_notifier_every(
     )
 }
 
+fn is_import_refusal(error: &ApiClientError) -> bool {
+    error.is_import_session_not_found()
+        || error.is_import_item_already_saved()
+        || matches!(
+            error,
+            ApiClientError::Status { status, .. } if IMPORT_REFUSAL_STATUSES.contains(status)
+        )
+}
+
+enum StartTarget {
+    Robot {
+        robot_id: String,
+        instance: i64,
+        dataset_id: String,
+    },
+    Import(ImportItem),
+}
+
+/// The robot and dataset a robot recording starts with, or `None` while it
+/// cannot start. A recording with a robot or dataset row waits until the
+/// server has confirmed it; the re-check brings it back here once it is.
+async fn robot_target(store: &Arc<SqliteStateStore>, row: &RecordingRow) -> Option<StartTarget> {
+    let recording_index = row.recording_index;
+    let robot_id = match row.robot_index {
+        Some(robot_index) => match store.get_robot(robot_index).await {
+            Ok(Some(robot)) if robot.status == ResolutionStatus::Done => robot.cloud_robot_id,
+            Ok(Some(_)) => {
+                tracing::debug!(
+                    recording_index,
+                    robot_index,
+                    "robot not confirmed by the server yet; start waits for it",
+                );
+                return None;
+            }
+            Ok(None) => None,
+            Err(error) => {
+                tracing::warn!(%error, recording_index, "failed to read the recording's robot");
+                return None;
+            }
+        },
+        None => row.robot_id.clone(),
+    };
+    let dataset_id = match row.dataset_index {
+        Some(dataset_index) => match store.get_dataset(dataset_index).await {
+            Ok(Some(dataset)) if dataset.status == ResolutionStatus::Done => {
+                dataset.cloud_dataset_id
+            }
+            Ok(Some(_)) => {
+                tracing::debug!(
+                    recording_index,
+                    dataset_index,
+                    "dataset not confirmed by the server yet; start waits for it",
+                );
+                return None;
+            }
+            Ok(None) => None,
+            Err(error) => {
+                tracing::warn!(%error, recording_index, "failed to read the recording's dataset");
+                return None;
+            }
+        },
+        None => row.dataset_id.clone(),
+    };
+    let Some(robot_id) = robot_id else {
+        tracing::warn!(
+            recording_index,
+            "recording has no robot_id at start time; skipping backend notify",
+        );
+        return None;
+    };
+    let Some(dataset_id) = dataset_id else {
+        tracing::warn!(
+            recording_index,
+            "recording has no dataset_id at start time; skipping backend notify",
+        );
+        return None;
+    };
+    Some(StartTarget::Robot {
+        robot_id,
+        instance: row.robot_instance.unwrap_or(0),
+        dataset_id,
+    })
+}
+
 async fn notify_backend(
     store: &Arc<SqliteStateStore>,
     client: &Arc<ApiClient>,
     bus: &EventBus,
     org_rx: &OrgIdRx,
+    commands: &mpsc::Sender<RecordingCommand>,
     recording_index: i64,
 ) {
     let row = match store.get_recording(recording_index).await {
@@ -193,47 +298,14 @@ async fn notify_backend(
         return;
     }
 
-    // The gate: a recording with a robot or dataset row waits until the
-    // server has confirmed it. The re-check brings it back here once it is.
-    let robot_id = match row.robot_index {
-        Some(robot_index) => match store.get_robot(robot_index).await {
-            Ok(Some(robot)) if robot.status == ResolutionStatus::Done => robot.cloud_robot_id,
-            Ok(Some(_)) => {
-                tracing::debug!(
-                    recording_index,
-                    robot_index,
-                    "robot not confirmed by the server yet; start waits for it",
-                );
-                return;
-            }
-            Ok(None) => None,
-            Err(error) => {
-                tracing::warn!(%error, recording_index, "failed to read the recording's robot");
-                return;
-            }
+    // An import's session already names its robot and dataset on the
+    // server, so it waits on no robot or dataset row.
+    let target = match row.import_item.clone() {
+        Some(item) => StartTarget::Import(item),
+        None => match robot_target(store, &row).await {
+            Some(target) => target,
+            None => return,
         },
-        None => row.robot_id,
-    };
-    let dataset_id = match row.dataset_index {
-        Some(dataset_index) => match store.get_dataset(dataset_index).await {
-            Ok(Some(dataset)) if dataset.status == ResolutionStatus::Done => {
-                dataset.cloud_dataset_id
-            }
-            Ok(Some(_)) => {
-                tracing::debug!(
-                    recording_index,
-                    dataset_index,
-                    "dataset not confirmed by the server yet; start waits for it",
-                );
-                return;
-            }
-            Ok(None) => None,
-            Err(error) => {
-                tracing::warn!(%error, recording_index, "failed to read the recording's dataset");
-                return;
-            }
-        },
-        None => row.dataset_id,
     };
     let org_id = match crate::cloud::recording_org_id(store, recording_index, org_rx).await {
         Ok(org_id) => org_id,
@@ -252,21 +324,6 @@ async fn notify_backend(
         );
         return;
     };
-    let Some(robot_id) = robot_id else {
-        tracing::warn!(
-            recording_index,
-            "recording has no robot_id at start time; skipping backend notify",
-        );
-        return;
-    };
-    let Some(dataset_id) = dataset_id else {
-        tracing::warn!(
-            recording_index,
-            "recording has no dataset_id at start time; skipping backend notify",
-        );
-        return;
-    };
-    let instance = row.robot_instance.unwrap_or(0);
     let Some(start_timestamp_us) = row.start_timestamp_us else {
         tracing::warn!(
             recording_index,
@@ -283,16 +340,28 @@ async fn notify_backend(
     // The producer captured this as the recording window's real lower bound;
     // the backend derives the reported duration from it, so a late notify
     // (e.g. after reconnecting) still reports correctly.
-    match client
-        .recording_start(
-            &org_id,
-            &robot_id,
+    let started = match &target {
+        StartTarget::Import(item) => {
+            client
+                .import_recording_start(
+                    &org_id,
+                    &item.import_session_id,
+                    &item.item_key,
+                    start_timestamp_us,
+                )
+                .await
+        }
+        StartTarget::Robot {
+            robot_id,
             instance,
-            &dataset_id,
-            start_timestamp_us,
-        )
-        .await
-    {
+            dataset_id,
+        } => {
+            client
+                .recording_start(&org_id, robot_id, *instance, dataset_id, start_timestamp_us)
+                .await
+        }
+    };
+    match started {
         Ok(recording_id) => {
             if let Err(error) = store
                 .mark_recording_start_notified(recording_index, &recording_id)
@@ -317,6 +386,23 @@ async fn notify_backend(
                 // waiting on it — notably the stop notifier, for a recording
                 // that was stopped while offline before its start was notified.
                 bus.publish(DaemonEvent::RecordingCloudIdAssigned { recording_index });
+            }
+        }
+        Err(error) if matches!(target, StartTarget::Import(_)) && is_import_refusal(&error) => {
+            tracing::warn!(
+                %error,
+                recording_index,
+                "backend refused to start the import recording; discarding it",
+            );
+            let reject = RecordingCommand::Reject {
+                recording_index,
+                observed_at_ns: Utc::now().timestamp_nanos_opt().unwrap_or_default(),
+            };
+            if commands.send(reject).await.is_err() {
+                tracing::warn!(
+                    recording_index,
+                    "dispatcher gone; the refused import recording is left for the next start",
+                );
             }
         }
         Err(error) => {
@@ -401,6 +487,14 @@ mod tests {
         org_rx
     }
 
+    /// A dispatcher inbox nobody reads, for tests that never refuse an import.
+    /// The receiver is leaked so sends never fail.
+    fn commands_tx() -> mpsc::Sender<RecordingCommand> {
+        let (commands_tx, commands_rx) = mpsc::channel(8);
+        Box::leak(Box::new(commands_rx));
+        commands_tx
+    }
+
     fn start_ok_mock(recording_id: &'static str) -> wiremock::Mock {
         Mock::given(method("POST"))
             .and(path("/org/org-1/recording/start"))
@@ -473,6 +567,7 @@ mod tests {
             bus.clone(),
             client,
             org_rx(Some("org-1")),
+            commands_tx(),
             shutdown_tx.subscribe(),
             RESWEEP,
         );
@@ -552,6 +647,7 @@ mod tests {
             bus.clone(),
             client,
             org_rx(Some("org-1")),
+            commands_tx(),
             shutdown_tx.subscribe(),
             RESWEEP,
         );
@@ -609,6 +705,7 @@ mod tests {
             bus.clone(),
             client,
             org_rx(Some("org-1")),
+            commands_tx(),
             shutdown_tx.subscribe(),
             RESWEEP,
         );
@@ -665,7 +762,13 @@ mod tests {
         let client = Arc::new(ApiClient::new(options(server.uri()), auth).expect("client"));
         let store = Arc::new(store);
         assert_eq!(
-            StartNotifier.periodic_pending(&store).await.unwrap().len(),
+            StartNotifier {
+                commands: commands_tx()
+            }
+            .periodic_pending(&store)
+            .await
+            .unwrap()
+            .len(),
             1,
             "never sent: the re-check may send it"
         );
@@ -675,17 +778,20 @@ mod tests {
             &client,
             &EventBus::new(),
             &org_rx(Some("org-1")),
+            &commands_tx(),
             index,
         )
         .await;
 
         assert!(!server.received_requests().await.unwrap().is_empty());
         assert!(
-            StartNotifier
-                .periodic_pending(&store)
-                .await
-                .unwrap()
-                .is_empty(),
+            StartNotifier {
+                commands: commands_tx()
+            }
+            .periodic_pending(&store)
+            .await
+            .unwrap()
+            .is_empty(),
             "sent once: only a restart or a missed event sends it again"
         );
     }
@@ -726,6 +832,7 @@ mod tests {
             &client,
             &EventBus::new(),
             &org_rx(Some("org-2")),
+            &commands_tx(),
             index,
         )
         .await;
@@ -765,6 +872,7 @@ mod tests {
             bus.clone(),
             client,
             org_rx(Some("org-1")),
+            commands_tx(),
             shutdown_tx.subscribe(),
         );
 
@@ -827,15 +935,19 @@ mod tests {
 
         // Both rows are pending a start POST; only the cancelled one is safe
         // to re-drive on a timer.
-        let full = StartNotifier
-            .pending(&Arc::new(store.clone()))
-            .await
-            .unwrap();
+        let full = StartNotifier {
+            commands: commands_tx(),
+        }
+        .pending(&Arc::new(store.clone()))
+        .await
+        .unwrap();
         assert_eq!(full.len(), 2, "the full sweep still sees both");
-        let periodic = StartNotifier
-            .periodic_pending(&Arc::new(store.clone()))
-            .await
-            .unwrap();
+        let periodic = StartNotifier {
+            commands: commands_tx(),
+        }
+        .periodic_pending(&Arc::new(store.clone()))
+        .await
+        .unwrap();
         let indices: Vec<i64> = periodic.iter().map(|row| row.recording_index).collect();
         assert_eq!(
             indices,
@@ -863,6 +975,7 @@ mod tests {
             bus.clone(),
             client,
             org_rx(Some("org-1")),
+            commands_tx(),
             shutdown_tx.subscribe(),
         );
 
@@ -895,10 +1008,10 @@ mod tests {
             body,
             serde_json::json!({
                 "robot_id": "robot-1",
-                "instance": 7,
                 "dataset_id": "ds-1",
                 "start_time": 1_600_000_000.123_457,
                 "start_timestamp_us": 1_600_000_000_123_457_i64,
+                "instance": 7,
             }),
             "the start carries the caller's start in microseconds and in seconds"
         );
@@ -930,6 +1043,7 @@ mod tests {
             bus.clone(),
             client,
             org_rx(Some("org-1")),
+            commands_tx(),
             shutdown_tx.subscribe(),
         );
 
@@ -975,6 +1089,7 @@ mod tests {
             bus.clone(),
             client,
             org_rx(Some("org-1")),
+            commands_tx(),
             shutdown_tx.subscribe(),
         );
 
@@ -1030,6 +1145,7 @@ mod tests {
             bus,
             client,
             org_rx(Some("org-1")),
+            commands_tx(),
             shutdown_tx.subscribe(),
         );
 
@@ -1051,5 +1167,278 @@ mod tests {
 
         let _ = shutdown_tx.send(ShutdownSignal::Sigterm);
         handle.join().await;
+    }
+
+    async fn seed_import_recording(store: &SqliteStateStore) -> i64 {
+        seed_import_recording_in(store, None).await
+    }
+
+    async fn seed_import_recording_in(store: &SqliteStateStore, dataset_index: Option<i64>) -> i64 {
+        store
+            .create_recording(NewRecording {
+                import_session_id: Some("session-1"),
+                item_key: Some("episode_3"),
+                import_org_id: Some("org-1"),
+                dataset_index,
+                start: RecordingTimestamp {
+                    publish_timestamp_ns: 1_700_000_000_000_000_000,
+                    timestamp_us: Some(1_600_000_000_123_457),
+                },
+                ..NewRecording::default()
+            })
+            .await
+            .expect("create recording")
+            .recording_index
+    }
+
+    const IMPORT_START_PATH: &str = "/org/org-1/import-sessions/session-1/recordings";
+
+    fn refused_mock(route: &str, status: u16, error_type: &str) -> wiremock::Mock {
+        Mock::given(method("POST")).and(path(route)).respond_with(
+            ResponseTemplate::new(status).set_body_json(serde_json::json!({
+                "detail": { "error": "Refused.", "error_type": error_type }
+            })),
+        )
+    }
+
+    #[tokio::test]
+    async fn posts_an_import_start_to_its_session() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path(IMPORT_START_PATH))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "id": "cloud-import-1" })),
+            )
+            .mount(&server)
+            .await;
+
+        let (store, _dir) = open_store().await;
+        let index = seed_import_recording(&store).await;
+
+        let auth = Arc::new(StaticAuthProvider::new("token-1"));
+        let client = Arc::new(ApiClient::new(options(server.uri()), auth).expect("client"));
+        let bus = EventBus::new();
+        let (shutdown_tx, _) = broadcast::channel::<ShutdownSignal>(8);
+        let handle = spawn_recording_start_notifier(
+            store.clone(),
+            bus,
+            client,
+            org_rx(Some("org-1")),
+            commands_tx(),
+            shutdown_tx.subscribe(),
+        );
+
+        timeout(Duration::from_secs(3), async {
+            loop {
+                let row = store
+                    .get_recording(index)
+                    .await
+                    .expect("get")
+                    .expect("exists");
+                if row.recording_id.as_deref() == Some("cloud-import-1") {
+                    break;
+                }
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the import's cloud id must be persisted within 3s");
+
+        let received = server.received_requests().await.expect("recorded requests");
+        let body: serde_json::Value = received[0].body_json().expect("json body");
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "item_key": "episode_3",
+                "start_time": 1_600_000_000.123_457,
+                "start_timestamp_us": 1_600_000_000_123_457_i64,
+            }),
+            "the session sets the robot and dataset, so only the item is sent"
+        );
+        let _ = shutdown_tx.send(ShutdownSignal::Sigterm);
+        handle.join().await;
+    }
+
+    async fn assert_import_start_discarded(status: u16, error_type: &str) {
+        let server = MockServer::start().await;
+        refused_mock(IMPORT_START_PATH, status, error_type)
+            .mount(&server)
+            .await;
+
+        let (store, _dir) = open_store().await;
+        let index = seed_import_recording(&store).await;
+
+        let auth = Arc::new(StaticAuthProvider::new("token-1"));
+        let client = Arc::new(ApiClient::new(options(server.uri()), auth).expect("client"));
+        let bus = EventBus::new();
+        let (shutdown_tx, _) = broadcast::channel::<ShutdownSignal>(8);
+        let (commands, mut commands_rx) = mpsc::channel(8);
+        let handle = spawn_recording_start_notifier(
+            store.clone(),
+            bus,
+            client,
+            org_rx(Some("org-1")),
+            commands,
+            shutdown_tx.subscribe(),
+        );
+
+        let command = timeout(Duration::from_secs(3), commands_rx.recv())
+            .await
+            .expect("the refusal must reach the dispatcher within 3s")
+            .expect("command");
+        assert!(
+            matches!(command, RecordingCommand::Reject { recording_index, .. } if recording_index == index),
+            "unexpected command {command:?}"
+        );
+        assert_eq!(
+            server.received_requests().await.unwrap_or_default().len(),
+            1,
+            "a refusal is final and is not retried"
+        );
+        assert!(store
+            .get_recording(index)
+            .await
+            .expect("get")
+            .expect("exists")
+            .recording_id
+            .is_none());
+
+        let _ = shutdown_tx.send(ShutdownSignal::Sigterm);
+        handle.join().await;
+    }
+
+    #[tokio::test]
+    async fn an_import_of_a_saved_item_is_handed_to_the_dispatcher_to_discard() {
+        assert_import_start_discarded(409, "IMPORT_SESSION_ITEM_ALREADY_SAVED").await;
+    }
+
+    #[tokio::test]
+    async fn an_import_of_a_missing_session_is_handed_to_the_dispatcher_to_discard() {
+        assert_import_start_discarded(404, "IMPORT_SESSION_NOT_FOUND").await;
+    }
+
+    async fn assert_start_kept_for_the_next_sweep(seed_import: bool, refusal: wiremock::Mock) {
+        let server = MockServer::start().await;
+        refusal.mount(&server).await;
+
+        let (store, _dir) = open_store().await;
+        if seed_import {
+            seed_import_recording(&store).await;
+        } else {
+            seed_recording(&store).await;
+        }
+
+        let auth = Arc::new(StaticAuthProvider::new("token-1"));
+        let client = Arc::new(ApiClient::new(options(server.uri()), auth).expect("client"));
+        let bus = EventBus::new();
+        let (shutdown_tx, _) = broadcast::channel::<ShutdownSignal>(8);
+        let (commands, mut commands_rx) = mpsc::channel(8);
+        let handle = spawn_recording_start_notifier(
+            store.clone(),
+            bus,
+            client,
+            org_rx(Some("org-1")),
+            commands,
+            shutdown_tx.subscribe(),
+        );
+
+        timeout(Duration::from_secs(3), async {
+            while server
+                .received_requests()
+                .await
+                .unwrap_or_default()
+                .is_empty()
+            {
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the start must be posted within 3s");
+        sleep(Duration::from_millis(100)).await;
+        assert!(
+            commands_rx.try_recv().is_err(),
+            "the recording must not be discarded"
+        );
+
+        let _ = shutdown_tx.send(ShutdownSignal::Sigterm);
+        handle.join().await;
+    }
+
+    #[tokio::test]
+    async fn a_refused_robot_start_is_kept_for_the_next_sweep() {
+        assert_start_kept_for_the_next_sweep(
+            false,
+            refused_mock(
+                "/org/org-1/recording/start",
+                409,
+                "IMPORT_SESSION_ITEM_ALREADY_SAVED",
+            ),
+        )
+        .await;
+    }
+
+    /// A backend without the import endpoint answers a plain 404, which must
+    /// not lose the import.
+    #[tokio::test]
+    async fn an_import_start_without_a_typed_refusal_is_kept_for_the_next_sweep() {
+        assert_start_kept_for_the_next_sweep(
+            true,
+            Mock::given(method("POST"))
+                .and(path(IMPORT_START_PATH))
+                .respond_with(
+                    ResponseTemplate::new(404)
+                        .set_body_json(serde_json::json!({ "detail": "Not Found" })),
+                ),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn an_import_starts_without_waiting_for_its_dataset_row() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path(IMPORT_START_PATH))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "id": "cloud-import-1" })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let (store, _dir) = open_store().await;
+        let pending_dataset = select_warehouse(&store).await;
+        let index = seed_import_recording_in(&store, Some(pending_dataset)).await;
+        let auth = Arc::new(StaticAuthProvider::new("token-1"));
+        let client = Arc::new(ApiClient::new(options(server.uri()), auth).expect("client"));
+        let store = Arc::new(store);
+        let notifier = StartNotifier {
+            commands: commands_tx(),
+        };
+        let periodic: Vec<i64> = notifier
+            .periodic_pending(&store)
+            .await
+            .unwrap()
+            .iter()
+            .map(|row| row.recording_index)
+            .collect();
+        assert_eq!(periodic, vec![index], "the re-check sends it");
+
+        notify_backend(
+            &store,
+            &client,
+            &EventBus::new(),
+            &org_rx(Some("org-2")),
+            &notifier.commands,
+            index,
+        )
+        .await;
+
+        let row = store.get_recording(index).await.unwrap().unwrap();
+        assert_eq!(
+            row.recording_id.as_deref(),
+            Some("cloud-import-1"),
+            "started in the org it was imported in, not the selected one"
+        );
     }
 }
