@@ -432,6 +432,7 @@ pyee
 pyfunction
 pygments
 pyinstrument
+pymethods
 pymodule
 pyproject
 pyquaternion

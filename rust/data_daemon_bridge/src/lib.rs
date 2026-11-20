@@ -12,8 +12,8 @@
 //! to. There is no trace registry, no per-frame sequence numbers, and no
 //! recording identity on the wire.
 //!
-//! The surface the SDK's logging layer drives, all keyed by the **source**
-//! (a robot instance, `robot_index` and `robot_instance`):
+//! The surface the SDK's logging layer drives, all keyed by the
+//! [`RecordingSource`]: a live robot instance, or one item of an import session.
 //!
 //! - [`start_recording`] / [`stop_recording`] / [`cancel_recording`] publish
 //!   one lifecycle envelope each, carrying the lifecycle wall-clock
@@ -68,6 +68,39 @@ use crate::query::{
 };
 use crate::writer::{note_video_activity, writer_queue, FrameJob, StreamKey, WriterMsg};
 
+/// Who a recording and its data belong to, as the SDK hands it to every native
+/// call. Built once per recording context and passed by reference, so the log
+/// path never re-validates or rebuilds it.
+#[pyclass(frozen, eq, hash, module = "neuracore.data_daemon._data_bridge")]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct RecordingSource(Source);
+
+#[pymethods]
+impl RecordingSource {
+    #[staticmethod]
+    fn robot_instance(robot_index: i64, instance: i64) -> Self {
+        Self(Source::robot_instance(robot_index, instance))
+    }
+
+    #[staticmethod]
+    fn import_item(import_session_id: &str, item_key: &str, attempt: &str) -> PyResult<Self> {
+        if import_session_id.is_empty() || item_key.is_empty() || attempt.is_empty() {
+            return Err(PyValueError::new_err(
+                "import_session_id, item_key and attempt must not be empty",
+            ));
+        }
+        Ok(Self(Source::import_item(
+            import_session_id,
+            item_key,
+            attempt,
+        )))
+    }
+
+    fn __repr__(&self) -> String {
+        format!("RecordingSource({})", self.0)
+    }
+}
+
 /// Announce that a recording has started for a source. Fire-and-forget: the
 /// daemon opens a window and owns all recording identity.
 ///
@@ -79,17 +112,23 @@ use crate::writer::{note_video_activity, writer_queue, FrameJob, StreamKey, Writ
 /// what the daemon stores as the row's start and POSTs as the backend
 /// `start_time`. The capture timestamp is returned because it is what tells
 /// this recording apart from its predecessor before either has a cloud id.
+///
+/// An import-item source makes the recording an import of that session item,
+/// and must carry the organization the import was started in; a robot source
+/// must not, since its organization is its robot row's.
 #[pyfunction]
+#[pyo3(signature = (source, robot_name, dataset_index, dataset_name, timestamp_us, import_org_id = None))]
 fn start_recording(
     py: Python<'_>,
-    robot_index: i64,
-    robot_instance: i64,
+    source: &RecordingSource,
     robot_name: Option<String>,
     dataset_index: Option<i64>,
     dataset_name: Option<String>,
     timestamp_us: Option<i64>,
+    import_org_id: Option<String>,
 ) -> PyResult<i64> {
-    let source = Source::robot_instance(robot_index, robot_instance);
+    let source = &source.0;
+    check_import_org(source, import_org_id.as_deref()).map_err(PyValueError::new_err)?;
     py.detach(|| -> PyResult<i64> {
         let publish_timestamp_ns = now_ns();
         // Caller-supplied capture time, mirroring the `log_*` timestamp default
@@ -103,16 +142,25 @@ fn start_recording(
             dataset_name,
             publish_timestamp_ns,
             timestamp_us: capture_timestamp_us,
-            import_org_id: None,
+            import_org_id,
         })?;
         // The daemon stores this exact value as the recording's start, so this
         // process now holds the same identity a refresh would fetch — a
         // recording bracketed here needs no query at all.
-        recording_state_cache::note_local_start(&source, capture_timestamp_us);
+        recording_state_cache::note_local_start(source, capture_timestamp_us);
         // The writer is deliberately not told where the window opened: a chunk
         // may span the boundary, and the daemon splits it per frame.
         Ok(capture_timestamp_us)
     })
+}
+
+fn check_import_org(source: &Source, import_org_id: Option<&str>) -> Result<(), &'static str> {
+    match (source.is_import(), import_org_id) {
+        (true, Some(org_id)) if !org_id.is_empty() => Ok(()),
+        (true, _) => Err("an import recording needs the organization it was started in"),
+        (false, Some(_)) => Err("a robot recording takes its organization from its robot"),
+        (false, None) => Ok(()),
+    }
 }
 
 /// Log one scalar sample for each of several joints captured at the same
@@ -126,11 +174,10 @@ fn start_recording(
 /// (~1000 joints ≈ 2 ms). The names are split and zipped with the values on the
 /// publisher thread, off this path.
 #[pyfunction]
-#[pyo3(signature = (robot_index, robot_instance, data_type, names, values, timestamp_us))]
+#[pyo3(signature = (source, data_type, names, values, timestamp_us))]
 fn log_joints(
     py: Python<'_>,
-    robot_index: i64,
-    robot_instance: i64,
+    source: &RecordingSource,
     data_type: &str,
     names: &str,
     values: Vec<f64>,
@@ -142,6 +189,7 @@ fn log_joints(
     if values.is_empty() {
         return Ok(());
     }
+    let source = source.0.clone();
     let data_type = data_type.to_string();
     let joined_names = names.to_string();
     py.detach(move || {
@@ -152,7 +200,7 @@ fn log_joints(
         // commands buffer — off this call.
         let publish_timestamp_ns = now_ns();
         let _ = publisher_tx().send(PublishMsg::Joint {
-            source: Source::robot_instance(robot_index, robot_instance),
+            source,
             data_type,
             joined_names,
             values,
@@ -185,12 +233,11 @@ pyo3::create_exception!(
 /// boundary; every internal Rust component downstream works with the strongly
 /// typed [`FrameDtype`].
 #[pyfunction]
-#[pyo3(signature = (robot_index, robot_instance, data_type, name, width, height, dtype, payload, timestamp_us, depth_scale_m = None, intrinsics = None, extrinsics = None))]
+#[pyo3(signature = (source, data_type, name, width, height, dtype, payload, timestamp_us, depth_scale_m = None, intrinsics = None, extrinsics = None))]
 #[allow(clippy::too_many_arguments)]
 fn log_frame(
     py: Python<'_>,
-    robot_index: i64,
-    robot_instance: i64,
+    source: &RecordingSource,
     data_type: &str,
     name: &str,
     width: u32,
@@ -239,7 +286,7 @@ fn log_frame(
 
     let job = FrameJob {
         stream: StreamKey {
-            source: Source::robot_instance(robot_index, robot_instance),
+            source: source.0.clone(),
             data_type: data_type.to_string(),
             sensor_name: name.to_string(),
         },
@@ -282,11 +329,10 @@ fn log_frame(
 /// here unchanged. The daemon classifies the label downstream
 /// (see `content_type_for`); it imposes no allowlist.
 #[pyfunction]
-#[pyo3(signature = (robot_index, robot_instance, data_type, name, payload, timestamp_us))]
+#[pyo3(signature = (source, data_type, name, payload, timestamp_us))]
 fn log_json(
     py: Python<'_>,
-    robot_index: i64,
-    robot_instance: i64,
+    source: &RecordingSource,
     data_type: &str,
     name: &str,
     payload: &[u8],
@@ -297,6 +343,7 @@ fn log_json(
             "data_type and name must not be empty",
         ));
     }
+    let source = source.0.clone();
     let data_type = data_type.to_string();
     let name = name.to_string();
     let owned_payload = payload.to_vec();
@@ -305,7 +352,7 @@ fn log_json(
         // publishes the `Data` envelope off this call (see [`PublishMsg::Json`]).
         let publish_timestamp_ns = now_ns();
         let _ = publisher_tx().send(PublishMsg::Json {
-            source: Source::robot_instance(robot_index, robot_instance),
+            source,
             data_type,
             sensor_name: name,
             payload: owned_payload,
@@ -338,14 +385,14 @@ fn log_json(
 /// stop and POSTed as the backend `end_time`, never used for window
 /// membership.
 #[pyfunction]
-#[pyo3(signature = (robot_index, robot_instance, timestamp_us = None, tags = Vec::new()))]
+#[pyo3(signature = (source, timestamp_us = None, tags = Vec::new()))]
 fn stop_recording(
     py: Python<'_>,
-    robot_index: i64,
-    robot_instance: i64,
+    source: &RecordingSource,
     timestamp_us: Option<i64>,
     tags: Vec<String>,
 ) -> PyResult<()> {
+    let source = &source.0;
     py.detach(|| -> PyResult<()> {
         // Drain the data publisher before stamping the window's upper bound.
         // `log_joint_*` / `log_json` only hand their envelope to the background
@@ -370,14 +417,13 @@ fn stop_recording(
         // flush barrier keeps consecutive recordings' start/stop boundaries
         // strictly ordered: the stop can never be reordered behind the next
         // recording's `StartRecording` on this thread.
-        let source = Source::robot_instance(robot_index, robot_instance);
         publish(&Envelope::StopRecording {
             source: source.clone(),
             publish_timestamp_ns,
             timestamp_us: capture_timestamp_us,
             tags,
         })?;
-        recording_state_cache::note_local_end(&source);
+        recording_state_cache::note_local_end(source);
         // Split from [`flush_source`] so the caller can close its logging gate
         // in between, rather than after a backlog-length barrier.
         Ok(())
@@ -393,12 +439,13 @@ fn stop_recording(
 /// daemon's holdback and the `SourceFlushed` marker route them into the
 /// just-closed window. Idempotent.
 #[pyfunction]
-fn flush_source(py: Python<'_>, robot_index: i64, robot_instance: i64) -> PyResult<()> {
+fn flush_source(py: Python<'_>, source: &RecordingSource) -> PyResult<()> {
+    let source = source.0.clone();
     py.detach(|| {
         let (ack_tx, ack_rx) = std::sync::mpsc::channel();
         // Control messages bypass the frame caps, so this never blocks or stalls.
         let _ = writer_queue().push(WriterMsg::FlushSource {
-            source: Source::robot_instance(robot_index, robot_instance),
+            source,
             ack: ack_tx,
         });
         let _ = ack_rx.recv();
@@ -419,13 +466,13 @@ fn flush_source(py: Python<'_>, robot_index: i64, robot_instance: i64) -> PyResu
 /// publish clock); the daemon stores it as the row's stop and POSTs it as the
 /// backend `end_time`.
 #[pyfunction]
-#[pyo3(signature = (robot_index, robot_instance, timestamp_us = None))]
+#[pyo3(signature = (source, timestamp_us = None))]
 fn cancel_recording(
     py: Python<'_>,
-    robot_index: i64,
-    robot_instance: i64,
+    source: &RecordingSource,
     timestamp_us: Option<i64>,
 ) -> PyResult<()> {
+    let source = &source.0;
     py.detach(|| -> PyResult<()> {
         let capture_timestamp_us =
             timestamp_us.unwrap_or_else(|| now_ns() / NANOSECONDS_PER_MICROSECOND);
@@ -433,7 +480,6 @@ fn cancel_recording(
         // source (FIFO) and drops the in-progress chunk state without announcing
         // it, then acks. Block until acked so the cancel is ordered after those
         // frames and no late chunk for this recording is announced.
-        let source = Source::robot_instance(robot_index, robot_instance);
         let (ack_tx, ack_rx) = std::sync::mpsc::channel();
         // Control messages bypass the frame caps, so this never blocks or stalls.
         let _ = writer_queue().push(WriterMsg::DropSource {
@@ -447,7 +493,7 @@ fn cancel_recording(
             source: source.clone(),
             timestamp_us: capture_timestamp_us,
         })?;
-        recording_state_cache::note_local_end(&source);
+        recording_state_cache::note_local_end(source);
         Ok(())
     })
 }
@@ -530,9 +576,8 @@ fn parse_frame_dtype(
 /// boundary; a caller that sees `None` is either outside a recording or ahead
 /// of the first refresh, and must treat both the same.
 #[pyfunction]
-#[pyo3(signature = (robot_index, robot_instance))]
-fn recording_epoch(robot_index: i64, robot_instance: i64) -> Option<i64> {
-    recording_state_cache::epoch(&Source::robot_instance(robot_index, robot_instance))
+fn recording_epoch(source: &RecordingSource) -> Option<i64> {
+    recording_state_cache::epoch(&source.0)
 }
 
 /// Which recording, if any, a source currently has open.
@@ -551,15 +596,13 @@ fn recording_epoch(robot_index: i64, robot_instance: i64) -> Option<i64> {
 /// `None` or the recording's `recording_index` / `cloud_recording_id` /
 /// `start_timestamp_us`.
 #[pyfunction]
-#[pyo3(signature = (robot_index, robot_instance, timeout_s))]
+#[pyo3(signature = (source, timeout_s))]
 fn recording_state<'py>(
     py: Python<'py>,
-    robot_index: i64,
-    robot_instance: i64,
+    source: &RecordingSource,
     timeout_s: f64,
 ) -> PyResult<Option<Bound<'py, PyDict>>> {
-    let source = Source::robot_instance(robot_index, robot_instance);
-    let answer = py.detach(|| recording_state_cache::display(&source, timeout_s));
+    let answer = py.detach(|| recording_state_cache::display(&source.0, timeout_s));
     let Some(recording) = answer else {
         return Ok(None);
     };
@@ -854,6 +897,7 @@ fn dataset_for_cloud_id(
 /// Python module entrypoint registered as `neuracore.data_daemon._data_bridge`.
 #[pymodule]
 fn _data_bridge(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add_class::<RecordingSource>()?;
     module.add_function(wrap_pyfunction!(start_recording, module)?)?;
     module.add_function(wrap_pyfunction!(log_joints, module)?)?;
     module.add_function(wrap_pyfunction!(log_frame, module)?)?;
@@ -921,6 +965,21 @@ fn validate_frame_payload(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_import_start_needs_the_org_it_was_started_in() {
+        let import = Source::import_item("session-1", "episode-0", "attempt-1");
+        assert!(check_import_org(&import, Some("org-1")).is_ok());
+        assert!(check_import_org(&import, Some("")).is_err());
+        assert!(check_import_org(&import, None).is_err());
+    }
+
+    #[test]
+    fn a_robot_start_takes_no_org() {
+        let robot = Source::robot_instance(1, 0);
+        assert!(check_import_org(&robot, None).is_ok());
+        assert!(check_import_org(&robot, Some("org-1")).is_err());
+    }
 
     #[test]
     fn valid_rgb_uint8_frame_is_accepted() {

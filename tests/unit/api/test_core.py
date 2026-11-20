@@ -896,21 +896,21 @@ def test_recording_lifecycle_passes_microseconds_to_the_daemon(
     nc.stop_recording(timestamp=timestamp)
     nc.cancel_recording(timestamp=timestamp)
 
-    assert recording_robot.start_recording.call_args.args[5] == expected_us
-    assert recording_robot.stop_recording.call_args.args[2] == expected_us
-    assert recording_robot.cancel_recording.call_args.args[2] == expected_us
+    assert recording_robot.start_recording.call_args.args[4] == expected_us
+    assert recording_robot.stop_recording.call_args.args[1] == expected_us
+    assert recording_robot.cancel_recording.call_args.args[1] == expected_us
 
 
 def test_stop_recording_sends_normalized_tags_to_the_daemon(recording_robot) -> None:
     nc.stop_recording(tags=[" Good Run", "good run", "Edge"])
 
-    assert recording_robot.stop_recording.call_args.args[3] == ["good-run", "edge"]
+    assert recording_robot.stop_recording.call_args.args[2] == ["good-run", "edge"]
 
 
 def test_stop_recording_without_tags_sends_an_empty_list(recording_robot) -> None:
     nc.stop_recording()
 
-    assert recording_robot.stop_recording.call_args.args[3] == []
+    assert recording_robot.stop_recording.call_args.args[2] == []
 
 
 @pytest.mark.parametrize("tags", [["ok", "a,b"], ["  "], "good-run", [None], ["ok", 1]])
@@ -937,7 +937,7 @@ def test_start_recording_records_into_the_selected_dataset_row(
 ) -> None:
     nc.start_recording()
 
-    assert recording_robot.start_recording.call_args.args[3] == 4
+    assert recording_robot.start_recording.call_args.args[2] == 4
 
 
 def test_start_recording_gives_a_dataset_read_from_the_server_a_row(
@@ -959,7 +959,7 @@ def test_start_recording_gives_a_dataset_read_from_the_server_a_row(
     assert fake_registry.dataset_row_state(dataset.dataset_index).cloud_id == (
         "cloud-dataset-1"
     )
-    assert recording_robot.start_recording.call_args.args[3] == dataset.dataset_index
+    assert recording_robot.start_recording.call_args.args[2] == dataset.dataset_index
 
 
 def test_start_recording_refuses_a_dataset_in_another_organization(
