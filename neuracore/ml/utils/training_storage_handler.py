@@ -135,6 +135,10 @@ class TrainingStorageHandler(UploadStorageMixin):
             )
         return response.json()["url"]
 
+    def _upload_start_url(self) -> str:
+        """Return the training job's v2 upload start route."""
+        return f"{self._upload_base_url()}/training/jobs/{self.training_job_id}/uploads"
+
     def _promote_upload(self, filepath: str) -> None:
         """Promote a staging upload onto its final cloud path.
 

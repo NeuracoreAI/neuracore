@@ -2,13 +2,20 @@
 
 from __future__ import annotations
 
+import io
 import logging
 import time
 from collections.abc import Mapping
 from pathlib import Path
 from typing import IO, Protocol
 
+from neuracore.core.const import API_URL
 from neuracore.core.utils.http_session import thread_local_session
+from neuracore.core.utils.multipart_upload import (
+    MultipartUploader,
+    UploadError,
+    upload_v2_enabled,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -109,12 +116,24 @@ class UploadStorageMixin:
     the whole file, and each chunk PUT's write phase stays comfortably within
     the shared HTTP session's per-``send()`` timeout (see
     ``neuracore.core.utils.http_session``).
+
+    With ``NEURACORE_UPLOAD_V2`` set, ``MultipartUploader`` sends each payload
+    as a multipart upload instead, started at the handler's v2 start route.
     """
 
     log_to_cloud: bool
+    org_id: str
 
     def _get_upload_url(self, filepath: str, content_type: str) -> str:
         raise NotImplementedError
+
+    def _upload_start_url(self) -> str:
+        """Return the handler's v2 upload start route."""
+        raise NotImplementedError
+
+    def _upload_base_url(self) -> str:
+        """Return the root URL of the v2 upload routes."""
+        return f"{API_URL}/v2/org/{self.org_id}"
 
     def _execute_upload(
         self,
@@ -264,8 +283,16 @@ class UploadStorageMixin:
             return False
 
         try:
-            self._upload_chunked(data, remote_filepath, content_type)
-        except _UploadFailedError as e:
+            if upload_v2_enabled():
+                MultipartUploader(self._upload_base_url()).upload(
+                    self._upload_start_url(),
+                    io.BytesIO(data) if isinstance(data, bytes) else data,
+                    content_type,
+                    {"filepath": remote_filepath},
+                )
+            else:
+                self._upload_chunked(data, remote_filepath, content_type)
+        except (UploadError, _UploadFailedError) as e:
             logger.error(
                 "Failed to upload %s to cloud path %s: %s",
                 payload_type,
