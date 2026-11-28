@@ -101,7 +101,7 @@ jobs:
           extras: dev,import,export
           pytorch-cpu: "true"
 
-      # torchcodec dlopens libavutil etc. directly (never the ffmpeg CLI, left at 9.0), so only these shared libs need to be an older version.
+      # torchcodec dlopens libavutil etc. directly (never the ffmpeg CLI, left at 9.1), so only these shared libs need to be an older version.
       - name: Install FFmpeg 8.1 shared libraries for torchcodec
         run: |
           set -euo pipefail
