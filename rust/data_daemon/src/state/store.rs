@@ -110,7 +110,6 @@ pub struct NewRecording<'a> {
 /// `recording_index` the store allocates; the cloud `recording_id` is a
 /// separate, nullable column filled asynchronously.
 #[async_trait]
-#[cfg_attr(not(test), expect(dead_code))]
 pub trait StateStore: Send + Sync {
     /// Insert a new recording row, allocating its `recording_index`, and
     /// return it. Each `StartRecording` envelope opens a distinct recording,

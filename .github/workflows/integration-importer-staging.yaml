@@ -119,6 +119,7 @@ jobs:
           NEURACORE_API_URL: https://staging.api.neuracore.com/api
           NEURACORE_API_KEY: ${{ secrets.STAGING_SERVICE_API_KEY }}
           NEURACORE_ORG_ID: ${{ vars.STAGING_SERVICE_ORG_ID }}
+          NEURACORE_UPLOAD_V2: "true"
           NEURACORE_ENDPOINT_TIMEOUT: 30
         run: |
           set -euo pipefail

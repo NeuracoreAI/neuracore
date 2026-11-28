@@ -1000,12 +1000,18 @@ mod tests {
     use wiremock::matchers::{header, method, path, path_regex};
     use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
-    /// A live-org receiver fixed at `org`. The sender is leaked so the channel
-    /// stays open for the test's duration.
-    fn org_rx(org: Option<&str>) -> OrgIdRx {
-        let (org_tx, org_rx) = tokio::sync::watch::channel(org.map(str::to_string));
-        Box::leak(Box::new(org_tx));
-        org_rx
+    /// A live-org receiver fixed at `org`. Holds the sender so the channel
+    /// stays open while the fixture lives.
+    pub(super) struct OrgFixture {
+        _tx: tokio::sync::watch::Sender<Option<String>>,
+        pub(super) rx: OrgIdRx,
+    }
+
+    impl OrgFixture {
+        pub(super) fn new(org: Option<&str>) -> Self {
+            let (tx, rx) = tokio::sync::watch::channel(org.map(str::to_string));
+            Self { _tx: tx, rx }
+        }
     }
 
     async fn open_store() -> (SqliteStateStore, TempDir) {
@@ -1098,13 +1104,14 @@ mod tests {
         let (trace_writer, _trace_writer_owner) =
             crate::state::trace_event_database_writer::spawn(store_arc.clone());
         let recordings_root = Arc::new(recordings_root);
+        let org = OrgFixture::new(Some("org-1"));
         upload_single(
             &store_arc,
             &trace_writer,
             bus,
             api,
             &recordings_root,
-            &org_rx(Some("org-1")),
+            &org.rx,
             status_tx,
             trace_id,
         )
@@ -1677,18 +1684,24 @@ mod tests {
         assert!(!completed_status_sent(&mut status_rx));
     }
 
+    /// An upload task of `trace-1`, with the writer and org sender it uses.
+    pub(super) struct Dispatched {
+        pub(super) in_flight: JoinSet<String>,
+        _writer: crate::state::trace_event_database_writer::TraceEventDatabaseWriter,
+        _org: OrgFixture,
+    }
+
     /// Dispatch `trace-1` through `spawn_upload_task` with `aborts`.
-    async fn dispatch_upload(
+    pub(super) async fn dispatch_upload(
         store: &SqliteStateStore,
         recordings_root: std::path::PathBuf,
         api: &Arc<ApiClient>,
         aborts: &UploadAborts,
-    ) -> JoinSet<String> {
+    ) -> Dispatched {
         let store_arc = Arc::new(store.clone());
-        let (trace_writer, owner) =
+        let (trace_writer, writer) =
             crate::state::trace_event_database_writer::spawn(store_arc.clone());
-        // The writer must outlive the upload task.
-        Box::leak(Box::new(owner));
+        let org = OrgFixture::new(Some("org-1"));
         let (status_tx, _status_rx) = mpsc::unbounded_channel::<StatusUpdate>();
         let mut in_flight: JoinSet<String> = JoinSet::new();
         spawn_upload_task(
@@ -1697,7 +1710,7 @@ mod tests {
             &EventBus::new(),
             api,
             &Arc::new(recordings_root),
-            &org_rx(Some("org-1")),
+            &org.rx,
             &status_tx,
             &Arc::new(Semaphore::new(MAX_CONCURRENT_UPLOADS)),
             &mut in_flight,
@@ -1705,7 +1718,11 @@ mod tests {
             aborts,
             "trace-1".to_string(),
         );
-        in_flight
+        Dispatched {
+            in_flight,
+            _writer: writer,
+            _org: org,
+        }
     }
 
     async fn wait_for_put(server: &MockServer, upload_path: &str) {
@@ -1750,12 +1767,11 @@ mod tests {
         .await;
 
         let aborts = UploadAborts::default();
-        let mut in_flight =
-            dispatch_upload(&store, recordings_root, &client(&server), &aborts).await;
+        let mut upload = dispatch_upload(&store, recordings_root, &client(&server), &aborts).await;
         wait_for_put(&server, "/upload/slow").await;
         aborts.abort(recording_index);
 
-        let joined = timeout(Duration::from_secs(10), in_flight.join_next())
+        let joined = timeout(Duration::from_secs(10), upload.in_flight.join_next())
             .await
             .expect("the abort must end the upload well inside the 120s PUT");
         assert!(matches!(joined, Some(Ok(trace_id)) if trace_id == "trace-1"));
@@ -1791,14 +1807,14 @@ mod tests {
             .await
             .unwrap();
 
-        let mut in_flight = dispatch_upload(
+        let mut upload = dispatch_upload(
             &store,
             recordings_root,
             &client(&server),
             &UploadAborts::default(),
         )
         .await;
-        timeout(Duration::from_secs(5), in_flight.join_next())
+        timeout(Duration::from_secs(5), upload.in_flight.join_next())
             .await
             .expect("the task returns without uploading");
         let trace = store.get_trace("trace-1").await.unwrap().unwrap();
@@ -1847,13 +1863,14 @@ mod tests {
             let store_arc = Arc::new(store.clone());
             let (trace_writer, _owner) =
                 crate::state::trace_event_database_writer::spawn(store_arc.clone());
+            let org = OrgFixture::new(Some("org-1"));
             let handle = spawn_uploader(
                 store.clone(),
                 trace_writer,
                 bus.clone(),
                 client(&server),
                 Arc::new(recordings_root),
-                org_rx(Some("org-1")),
+                org.rx.clone(),
                 status_tx,
                 shutdown_rx,
             );
@@ -1906,13 +1923,14 @@ mod tests {
         let mut in_flight_ids: HashSet<String> = HashSet::new();
         in_flight_ids.insert("trace-1".to_string());
 
+        let org = OrgFixture::new(Some("org-1"));
         spawn_upload_task(
             &store_arc,
             &trace_writer,
             &bus,
             &api,
             &recordings_root,
-            &org_rx(Some("org-1")),
+            &org.rx,
             &status_tx,
             &semaphore,
             &mut in_flight,
@@ -1942,13 +1960,14 @@ mod tests {
         let mut in_flight: JoinSet<String> = JoinSet::new();
         let mut in_flight_ids: HashSet<String> = HashSet::new();
 
+        let org = OrgFixture::new(Some("org-1"));
         spawn_upload_task(
             &store_arc,
             &trace_writer,
             &bus,
             &api,
             &recordings_root,
-            &org_rx(Some("org-1")),
+            &org.rx,
             &status_tx,
             &semaphore,
             &mut in_flight,
@@ -2395,8 +2414,8 @@ mod multipart_tests {
     use crate::api::client::ApiClientOptions;
     use crate::state::store::{NewRecording, TraceUpdate};
     use crate::state::{
-        MultipartUpload, MultipartUploads, TraceRegistrationStatus, TraceUploadStatus,
-        TraceWriteStatus, UploadedParts,
+        MultipartUpload, MultipartUploads, RecordingTimestamp, TraceRegistrationStatus,
+        TraceUploadStatus, TraceWriteStatus, UploadedParts,
     };
     use crate::storage::paths::{LOSSY_VIDEO_FILENAME, TRACE_JSON_FILENAME};
     use base64::engine::general_purpose::STANDARD as BASE64;
@@ -2405,25 +2424,14 @@ mod multipart_tests {
     use std::time::Duration;
     use tempfile::TempDir;
     use tokio::sync::mpsc;
+    use tokio::time::{sleep, timeout};
     use wiremock::matchers::{method, path, path_regex};
     use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
+    use super::tests::{dispatch_upload, OrgFixture};
+
     const JSON_FILEPATH: &str = "JOINT_POSITIONS/arm/trace.json";
     const PARTS_ROUTE: &str = "/v2/org/org-1/uploads/parts";
-
-    /// A live-org receiver fixed at `org`. Holds the sender so the channel
-    /// stays open while the fixture lives.
-    struct OrgFixture {
-        _tx: tokio::sync::watch::Sender<Option<String>>,
-        rx: OrgIdRx,
-    }
-
-    impl OrgFixture {
-        fn new(org: Option<&str>) -> Self {
-            let (tx, rx) = tokio::sync::watch::channel(org.map(str::to_string));
-            Self { _tx: tx, rx }
-        }
-    }
 
     async fn open_store() -> (SqliteStateStore, TempDir) {
         let dir = TempDir::new().unwrap();
@@ -2747,6 +2755,44 @@ mod multipart_tests {
             "every part is saved for a restart"
         );
         assert!(store.get_trace_uploads("trace-1").await.unwrap()[JSON_FILEPATH].completed);
+        assert!(completion.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_trace_with_multipart_uploads_does_not_use_its_session_uris() {
+        // A trace registered for a resumable session, then registered again
+        // with the flag on, uploads through multipart only.
+        let server = MockServer::start().await;
+        mount_parts_route(&server).await;
+        mount_part_store(&server).await;
+        let payload = b"payload";
+        mount_complete(&server, "upload-1", payload).await;
+        Mock::given(method("PUT"))
+            .and(path("/session"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let (store, tempdir) = open_store().await;
+        let recordings_root = tempdir.path().join("recordings");
+        seed_json_trace(&server, &store, &recordings_root, payload, 16).await;
+        let session_uris =
+            serde_json::json!({ JSON_FILEPATH: format!("{}/session", server.uri()) });
+        store
+            .update_trace(
+                "trace-1",
+                TraceUpdate {
+                    upload_session_uris: Some(session_uris.to_string()),
+                    ..TraceUpdate::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        let (trace, completion) = upload_trace(&server, &store, recordings_root).await;
+
+        assert_eq!(trace.upload_status, TraceUploadStatus::Uploaded);
+        assert_eq!(part_puts(&server).await, ["/part/upload-1/1"]);
         assert!(completion.is_some());
     }
 
@@ -3814,6 +3860,248 @@ mod multipart_tests {
             Ok(DaemonEvent::UploadComplete { .. })
         ));
         assert!(!completed_status_sent(&mut status_rx));
+    }
+
+    async fn wait_for_put(server: &MockServer, upload_path: &str) {
+        timeout(Duration::from_secs(10), async {
+            loop {
+                let received = server.received_requests().await.unwrap_or_default();
+                if received
+                    .iter()
+                    .any(|request| request.url.path() == upload_path)
+                {
+                    break;
+                }
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the upload PUT must be in flight within 10s");
+    }
+
+    #[tokio::test]
+    async fn an_abort_cuts_off_an_in_flight_upload() {
+        let server = MockServer::start().await;
+        mount_parts_route(&server).await;
+        // Never realistically returns, so an upload that is not aborted times
+        // out rather than passing by luck.
+        Mock::given(method("PUT"))
+            .and(path_regex("^/part/"))
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(120)))
+            .mount(&server)
+            .await;
+        let (store, tempdir) = open_store().await;
+        let recordings_root = tempdir.path().join("recordings");
+        let recording_index = seed_json_trace(
+            &server,
+            &store,
+            &recordings_root,
+            b"payload",
+            16 * 1024 * 1024,
+        )
+        .await;
+
+        let aborts = UploadAborts::default();
+        let mut upload = dispatch_upload(&store, recordings_root, &client(&server), &aborts).await;
+        wait_for_put(&server, "/part/upload-1/1").await;
+        aborts.abort(recording_index);
+
+        let joined = timeout(Duration::from_secs(10), upload.in_flight.join_next())
+            .await
+            .expect("the abort must end the upload well inside the 120s PUT");
+        assert!(matches!(joined, Some(Ok(trace_id)) if trace_id == "trace-1"));
+        let trace = store.get_trace("trace-1").await.unwrap().unwrap();
+        assert_ne!(trace.upload_status, TraceUploadStatus::Uploaded);
+    }
+
+    #[tokio::test]
+    async fn a_trace_of_a_not_found_recording_is_never_uploaded() {
+        let server = MockServer::start().await;
+        mount_parts_route(&server).await;
+        Mock::given(method("PUT"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let (store, tempdir) = open_store().await;
+        let recordings_root = tempdir.path().join("recordings");
+        let recording_index = seed_json_trace(
+            &server,
+            &store,
+            &recordings_root,
+            b"payload",
+            16 * 1024 * 1024,
+        )
+        .await;
+        // Not found after this trace was dispatched, before its task ran.
+        store
+            .mark_recording_not_found(recording_index)
+            .await
+            .unwrap();
+
+        let mut upload = dispatch_upload(
+            &store,
+            recordings_root,
+            &client(&server),
+            &UploadAborts::default(),
+        )
+        .await;
+        timeout(Duration::from_secs(5), upload.in_flight.join_next())
+            .await
+            .expect("the task returns without uploading");
+        let trace = store.get_trace("trace-1").await.unwrap().unwrap();
+        assert_eq!(trace.upload_status, TraceUploadStatus::Failed);
+        // The `expect(0)` mock asserts no PUT was sent.
+    }
+
+    /// The uploader loop, not each task, turns the bus events into aborts.
+    #[tokio::test]
+    async fn the_uploader_aborts_uploads_on_cancel_and_not_found_events() {
+        for not_found in [false, true] {
+            let server = MockServer::start().await;
+            mount_parts_route(&server).await;
+            // Completes after a short delay, so an upload that is not aborted
+            // ends up `Uploaded`.
+            Mock::given(method("PUT"))
+                .and(path_regex("^/part/"))
+                .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_millis(1500)))
+                .mount(&server)
+                .await;
+            let (store, tempdir) = open_store().await;
+            let recordings_root = tempdir.path().join("recordings");
+            let recording_index = seed_json_trace(
+                &server,
+                &store,
+                &recordings_root,
+                b"hello world",
+                16 * 1024 * 1024,
+            )
+            .await;
+
+            let bus = EventBus::new();
+            let (status_tx, _status_rx) = mpsc::unbounded_channel::<StatusUpdate>();
+            let (shutdown_tx, shutdown_rx) = broadcast::channel::<ShutdownSignal>(1);
+            let store_arc = Arc::new(store.clone());
+            let (trace_writer, _owner) =
+                crate::state::trace_event_database_writer::spawn(store_arc.clone());
+            let org = OrgFixture::new(Some("org-1"));
+            let handle = spawn_uploader(
+                store.clone(),
+                trace_writer,
+                bus.clone(),
+                client(&server),
+                Arc::new(recordings_root),
+                org.rx.clone(),
+                status_tx,
+                shutdown_rx,
+            );
+            sleep(Duration::from_millis(50)).await;
+            bus.publish(DaemonEvent::ConnectionStateChanged(ConnectionState::Up));
+            wait_for_put(&server, "/part/upload-1/1").await;
+
+            if not_found {
+                store
+                    .mark_recording_not_found(recording_index)
+                    .await
+                    .unwrap();
+                bus.publish(DaemonEvent::RecordingNotFound { recording_index });
+            } else {
+                store
+                    .cancel_recording(recording_index, RecordingTimestamp::observed_at(0))
+                    .await
+                    .unwrap();
+                bus.publish(DaemonEvent::RecordingCancelled { recording_index });
+            }
+            sleep(Duration::from_millis(2500)).await;
+
+            let trace = store.get_trace("trace-1").await.unwrap().unwrap();
+            assert_eq!(
+                trace.upload_status,
+                TraceUploadStatus::Failed,
+                "the upload must be aborted, not completed (not_found = {not_found})"
+            );
+            let _ = shutdown_tx.send(ShutdownSignal::Sigterm);
+            handle.join().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn spawn_upload_task_skips_already_dispatched_trace() {
+        // The dedup guard: a trace already in `in_flight_ids` must not be
+        // dispatched twice (a drain triggered before the task marks itself
+        // Uploading would otherwise double-upload).
+        let server = MockServer::start().await;
+        let (store, tempdir) = open_store().await;
+        let recordings_root = Arc::new(tempdir.path().join("recordings"));
+        let api = client(&server);
+        let bus = EventBus::new();
+        let (status_tx, _status_rx) = mpsc::unbounded_channel::<StatusUpdate>();
+        let store_arc = Arc::new(store.clone());
+        let (trace_writer, _owner) =
+            crate::state::trace_event_database_writer::spawn(store_arc.clone());
+        let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_UPLOADS));
+        let mut in_flight: JoinSet<String> = JoinSet::new();
+        let mut in_flight_ids: HashSet<String> = HashSet::new();
+        in_flight_ids.insert("trace-1".to_string());
+
+        let org = OrgFixture::new(Some("org-1"));
+        spawn_upload_task(
+            &store_arc,
+            &trace_writer,
+            &bus,
+            &api,
+            &recordings_root,
+            &org.rx,
+            &status_tx,
+            &semaphore,
+            &mut in_flight,
+            &mut in_flight_ids,
+            &UploadAborts::default(),
+            "trace-1".to_string(),
+        );
+
+        assert!(in_flight.is_empty(), "a duplicate dispatch is skipped");
+        assert_eq!(in_flight_ids.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn spawn_upload_task_skips_when_semaphore_full() {
+        // No permit available → the task is not dispatched and the trace is not
+        // marked in-flight, so a later drain (which frees permits) retries it.
+        let server = MockServer::start().await;
+        let (store, tempdir) = open_store().await;
+        let recordings_root = Arc::new(tempdir.path().join("recordings"));
+        let api = client(&server);
+        let bus = EventBus::new();
+        let (status_tx, _status_rx) = mpsc::unbounded_channel::<StatusUpdate>();
+        let store_arc = Arc::new(store.clone());
+        let (trace_writer, _owner) =
+            crate::state::trace_event_database_writer::spawn(store_arc.clone());
+        let semaphore = Arc::new(Semaphore::new(0)); // no permits
+        let mut in_flight: JoinSet<String> = JoinSet::new();
+        let mut in_flight_ids: HashSet<String> = HashSet::new();
+
+        let org = OrgFixture::new(Some("org-1"));
+        spawn_upload_task(
+            &store_arc,
+            &trace_writer,
+            &bus,
+            &api,
+            &recordings_root,
+            &org.rx,
+            &status_tx,
+            &semaphore,
+            &mut in_flight,
+            &mut in_flight_ids,
+            &UploadAborts::default(),
+            "trace-1".to_string(),
+        );
+
+        assert!(in_flight.is_empty(), "no permit → nothing dispatched");
+        assert!(
+            in_flight_ids.is_empty(),
+            "no permit → id not marked in-flight"
+        );
     }
 
     /// Upload a written RGB trace for `cam0` with an upload for `lossy.mp4` and

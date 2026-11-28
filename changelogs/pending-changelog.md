@@ -22,3 +22,5 @@ The data daemon keeps the tag names of a stop in its state store and sends them 
 Breaking change: `nc.connect_robot` raises `ValidationError` if the URDF has a visual mesh that is not STL or DAE, because the web viewer shows only these formats. The error lists each unsupported mesh file. Convert these meshes to STL or DAE before you connect the robot.
 
 Resuming a multi-GPU training job downloads the checkpoint on rank 0 only, then the other ranks load that local file, so they cannot truncate it while another rank is reading it.
+
+v2 uploads are behind the `NEURACORE_UPLOAD_V2` environment variable, default off. With `NEURACORE_UPLOAD_V2=true`, the data daemon uses S3 multipart uploads through the backend's v2 upload routes. Otherwise it uses the resumable uploads as before. The daemon completes each v2 upload with a presigned URL, compares the CRC32C of the object with its own, and uploads the file again if they differ. It reads the variable when it starts. It keeps the ETag of each part in its SQLite database, so after a restart it does not send a saved part again. A trace finishes with the protocol it registered with.
