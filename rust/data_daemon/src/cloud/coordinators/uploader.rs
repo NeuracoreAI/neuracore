@@ -7,6 +7,8 @@
 //! handling 308-continue, 410-session-expired, and 401-auth-refresh
 //! transitions. On completion the trace is marked `Uploaded` and the upload
 //! sub-system publishes `UploadComplete` for the status updater.
+//!
+//! A trace registered with multipart uploads is sent with [`super::multipart`] instead.
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -17,6 +19,7 @@ use tokio::sync::{broadcast, watch, Semaphore};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{interval, MissedTickBehavior};
 
+use super::multipart::{upload_one_file_multipart, MultipartUploadError, PartProgress};
 use super::status::StatusUpdate;
 use super::upload_transfer::{upload_one_file, UploadFileError, UploadFileOutcome};
 use crate::api::ApiClient;
@@ -25,8 +28,8 @@ use crate::cloud::OrgIdRx;
 use crate::lifecycle::shutdown::ShutdownSignal;
 use crate::state::store::TraceUpdate;
 use crate::state::{
-    ConnectionState, DaemonEvent, EventBus, SqliteStateStore, StateStore, TraceRecord,
-    TraceUploadStatus, TraceWriteHandle,
+    ConnectionState, DaemonEvent, EventBus, MultipartUploads, SqliteStateStore, StateStore,
+    TraceRecord, TraceUploadStatus, TraceWriteHandle,
 };
 use crate::storage::paths::TracePath;
 
@@ -34,6 +37,9 @@ use crate::storage::paths::TracePath;
 /// drain a large backlog in fewer rounds, but oversubscribing the link inflates
 /// per-request latency and its p95/p99 tail, which drives timeouts and retries.
 pub const MAX_CONCURRENT_UPLOADS: usize = 16;
+/// Restarts of a trace's uploads with new upload IDs before the trace fails,
+/// so a store that never returns a valid CRC32C cannot restart it forever.
+const MAX_UPLOAD_RESTARTS: i64 = 3;
 
 /// Handle returned by [`spawn_uploader`].
 pub struct UploaderHandle {
@@ -393,6 +399,28 @@ async fn upload_single(
     status_tx: &tokio::sync::mpsc::UnboundedSender<StatusUpdate>,
     trace_id: &str,
 ) {
+    match store.get_trace_uploads(trace_id).await {
+        Ok(uploads) if !uploads.is_empty() => {
+            upload_multipart(
+                store,
+                trace_writer,
+                bus,
+                client,
+                recordings_root,
+                org_rx,
+                status_tx,
+                trace_id,
+                uploads,
+            )
+            .await;
+            return;
+        }
+        Ok(_) => {}
+        Err(error) => {
+            tracing::warn!(%error, trace_id, "failed to load stored multipart uploads");
+            return;
+        }
+    }
     let trace = match store.get_trace(trace_id).await {
         Ok(Some(trace)) => trace,
         Ok(None) => {
@@ -610,6 +638,207 @@ async fn upload_single(
         serde_json::json!({
             "outcome": "ok",
             "file_count": session_uris.len(),
+            "bytes_uploaded": total_uploaded,
+        }),
+    );
+    finalise_upload(store, bus, status_tx, &trace, total_uploaded).await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn upload_multipart(
+    store: &Arc<SqliteStateStore>,
+    trace_writer: &TraceWriteHandle,
+    bus: &EventBus,
+    client: &Arc<ApiClient>,
+    recordings_root: &Arc<PathBuf>,
+    org_rx: &OrgIdRx,
+    status_tx: &tokio::sync::mpsc::UnboundedSender<StatusUpdate>,
+    trace_id: &str,
+    uploads: MultipartUploads,
+) {
+    let trace = match store.get_trace(trace_id).await {
+        Ok(Some(trace)) => trace,
+        Ok(None) => {
+            tracing::warn!(trace_id, "uploader could not find trace row");
+            return;
+        }
+        Err(error) => {
+            tracing::warn!(%error, trace_id, "uploader failed to load trace row");
+            return;
+        }
+    };
+    if recording_cloud_id(store, trace.recording_index)
+        .await
+        .is_none()
+    {
+        tracing::warn!(
+            trace_id,
+            recording_index = trace.recording_index,
+            "recording has no cloud recording_id yet; deferring upload"
+        );
+        return;
+    }
+    let Some(org_id) = org_rx.borrow().clone() else {
+        tracing::warn!(trace_id, "no current org_id configured; deferring upload");
+        return;
+    };
+
+    // Stops the periodic rescan from starting this upload again.
+    let _ = store
+        .update_trace(
+            trace_id,
+            TraceUpdate {
+                upload_status: Some(TraceUploadStatus::Uploading),
+                ..TraceUpdate::default()
+            },
+        )
+        .await;
+
+    tracing::info!(trace_id, data_type = ?trace.data_type, "starting trace upload");
+    let Some(data_type) = trace.data_type.as_deref() else {
+        tracing::warn!(trace_id, "trace row missing data_type; marking failed");
+        mark_failed_and_emit(store, bus, &trace, "trace missing data_type").await;
+        return;
+    };
+    let trace_dir = TracePath::new(
+        trace.recording_index.to_string(),
+        data_type,
+        trace_id.to_string(),
+    )
+    .directory(recordings_root.as_path());
+    let upload_started = Instant::now();
+    crate::perf_events::emit(
+        "upload",
+        "started",
+        Some(trace.recording_index),
+        Some(trace_id),
+        None,
+        serde_json::json!({
+            "data_type": data_type,
+            "file_count": uploads.len(),
+        }),
+    );
+
+    let mut total_uploaded: i64 = 0;
+    for (filename, upload) in &uploads {
+        let local_path = trace_dir.join(file_basename(filename));
+        let local_len = local_path.metadata().map(|metadata| metadata.len()).ok();
+        if local_len.unwrap_or(0) == 0 {
+            tracing::warn!(
+                trace_id,
+                path = %local_path.display(),
+                bytes = local_len,
+                "expected upload artefact missing or empty; marking trace failed"
+            );
+            mark_failed_and_emit(
+                store,
+                bus,
+                &trace,
+                &format!("missing or empty artefact {filename}"),
+            )
+            .await;
+            emit_upload_failed(
+                &trace,
+                filename,
+                upload_started,
+                total_uploaded,
+                if local_len.is_none() {
+                    "missing_artefact"
+                } else {
+                    "empty_artefact"
+                },
+            );
+            return;
+        }
+        let local_len = local_len.unwrap_or(0) as i64;
+        if upload.completed {
+            total_uploaded = total_uploaded.saturating_add(local_len);
+            continue;
+        }
+
+        let outcome = upload_one_file_multipart(
+            store,
+            client,
+            PartProgress::new(bus, status_tx, trace_writer, &trace),
+            &org_id,
+            &local_path,
+            filename,
+            upload,
+        )
+        .await;
+        match outcome {
+            Ok(()) => {
+                total_uploaded = total_uploaded.saturating_add(local_len);
+                if let Err(error) = store.mark_trace_upload_completed(trace_id, filename).await {
+                    tracing::warn!(%error, trace_id, "failed to mark the file's upload completed");
+                }
+            }
+            Err(MultipartUploadError::UploadMissing(reason)) => {
+                emit_upload_failed(
+                    &trace,
+                    filename,
+                    upload_started,
+                    total_uploaded,
+                    "upload_missing",
+                );
+                if trace.upload_restarts >= MAX_UPLOAD_RESTARTS {
+                    let message = format!(
+                        "uploads restarted {MAX_UPLOAD_RESTARTS} times; last reason: {reason}"
+                    );
+                    tracing::warn!(
+                        trace_id,
+                        message,
+                        "upload restart limit reached; marking trace failed"
+                    );
+                    mark_failed_and_emit(store, bus, &trace, &message).await;
+                } else {
+                    super::restart_trace_uploads(store, trace_id, &reason).await;
+                }
+                return;
+            }
+            Err(MultipartUploadError::TooManyParts(error)) => {
+                tracing::warn!(%error, trace_id, "file needs too many parts; marking trace failed");
+                emit_upload_failed(
+                    &trace,
+                    filename,
+                    upload_started,
+                    total_uploaded,
+                    "too_many_parts",
+                );
+                mark_failed_and_emit(store, bus, &trace, &error).await;
+                return;
+            }
+            Err(MultipartUploadError::Retry(error)) => {
+                tracing::warn!(%error, trace_id, "upload failed; rolling back to retrying");
+                emit_upload_failed(
+                    &trace,
+                    filename,
+                    upload_started,
+                    total_uploaded,
+                    "transfer_failed",
+                );
+                let update = TraceUpdate {
+                    upload_status: Some(TraceUploadStatus::Retrying),
+                    error_message: Some(Some(error)),
+                    ..TraceUpdate::default()
+                };
+                if let Err(error) = store.update_trace(trace_id, update).await {
+                    tracing::warn!(%error, trace_id, "failed to mark trace as retrying");
+                }
+                return;
+            }
+        }
+    }
+
+    crate::perf_events::emit(
+        "upload",
+        "completed",
+        Some(trace.recording_index),
+        Some(trace_id),
+        Some(upload_started.elapsed()),
+        serde_json::json!({
+            "outcome": "ok",
+            "file_count": uploads.len(),
             "bytes_uploaded": total_uploaded,
         }),
     );
@@ -2156,5 +2385,599 @@ mod tests {
             upload_after_full_range_308(200).await,
             TraceUploadStatus::Uploaded
         );
+    }
+}
+
+#[cfg(test)]
+mod multipart_tests {
+    use super::*;
+    use crate::api::auth::StaticAuthProvider;
+    use crate::api::client::ApiClientOptions;
+    use crate::state::store::{NewRecording, TraceUpdate};
+    use crate::state::{
+        MultipartUpload, MultipartUploads, TraceRegistrationStatus, TraceUploadStatus,
+        TraceWriteStatus, UploadedParts,
+    };
+    use crate::storage::paths::{LOSSY_VIDEO_FILENAME, TRACE_JSON_FILENAME};
+    use base64::engine::general_purpose::STANDARD as BASE64;
+    use base64::Engine;
+    use std::time::Duration;
+    use tempfile::TempDir;
+    use tokio::sync::mpsc;
+    use wiremock::matchers::{method, path, path_regex};
+    use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+
+    const JSON_FILEPATH: &str = "JOINT_POSITIONS/arm/trace.json";
+    const PARTS_ROUTE: &str = "/v2/org/org-1/uploads/parts";
+
+    /// A live-org receiver fixed at `org`. Holds the sender so the channel
+    /// stays open while the fixture lives.
+    struct OrgFixture {
+        _tx: tokio::sync::watch::Sender<Option<String>>,
+        rx: OrgIdRx,
+    }
+
+    impl OrgFixture {
+        fn new(org: Option<&str>) -> Self {
+            let (tx, rx) = tokio::sync::watch::channel(org.map(str::to_string));
+            Self { _tx: tx, rx }
+        }
+    }
+
+    async fn open_store() -> (SqliteStateStore, TempDir) {
+        let dir = TempDir::new().unwrap();
+        let store = SqliteStateStore::open(&dir.path().join("state.db"))
+            .await
+            .unwrap();
+        (store, dir)
+    }
+
+    fn client(server: &MockServer) -> Arc<ApiClient> {
+        let auth = Arc::new(StaticAuthProvider::new("t"));
+        let mut options = ApiClientOptions::new(server.uri());
+        options.max_backoff = Duration::from_millis(10);
+        Arc::new(ApiClient::new(options, auth).unwrap())
+    }
+
+    fn upload(server: &MockServer, upload_id: &str, part_size_bytes: u64) -> MultipartUpload {
+        MultipartUpload {
+            upload_id: upload_id.to_string(),
+            part_size_bytes,
+            active_part_url: None,
+            complete_url: format!("{}/complete/{upload_id}", server.uri()),
+            completed: false,
+        }
+    }
+
+    fn crc_base64(contents: &[u8]) -> String {
+        BASE64.encode(crc32c::crc32c(contents).to_be_bytes())
+    }
+
+    /// Seed `trace-1` of a start-notified recording `rec-1`, written and queued
+    /// with `uploads`, and write `on_disk` into its trace directory. Returns the
+    /// recording index.
+    async fn seed_trace(
+        store: &SqliteStateStore,
+        recordings_root: &std::path::Path,
+        (data_type, data_type_name): (&str, &str),
+        uploads: &MultipartUploads,
+        on_disk: &[(&str, &[u8])],
+    ) -> i64 {
+        let recording_index = store
+            .create_recording(NewRecording::default())
+            .await
+            .unwrap()
+            .recording_index;
+        store
+            .mark_recording_start_notified(recording_index, "rec-1")
+            .await
+            .unwrap();
+        store
+            .create_trace(
+                recording_index,
+                "trace-1",
+                Some(data_type),
+                Some(data_type_name),
+            )
+            .await
+            .unwrap();
+        // On-disk artefacts are keyed by the local `recording_index`.
+        let dir = TracePath::new(
+            recording_index.to_string(),
+            data_type,
+            "trace-1".to_string(),
+        )
+        .directory(recordings_root);
+        std::fs::create_dir_all(&dir).unwrap();
+        for (basename, contents) in on_disk {
+            std::fs::write(dir.join(basename), contents).unwrap();
+        }
+        store
+            .mark_trace_registered("trace-1", uploads)
+            .await
+            .unwrap();
+        store
+            .update_trace(
+                "trace-1",
+                TraceUpdate {
+                    write_status: Some(TraceWriteStatus::Written),
+                    upload_status: Some(TraceUploadStatus::Queued),
+                    ..TraceUpdate::default()
+                },
+            )
+            .await
+            .unwrap();
+        recording_index
+    }
+
+    /// Seed a joint trace whose `trace.json` holds `contents` and uploads as
+    /// `upload-1` in parts of `part_size_bytes`.
+    async fn seed_json_trace(
+        server: &MockServer,
+        store: &SqliteStateStore,
+        recordings_root: &std::path::Path,
+        contents: &[u8],
+        part_size_bytes: u64,
+    ) -> i64 {
+        let uploads = MultipartUploads::from([(
+            JSON_FILEPATH.to_string(),
+            upload(server, "upload-1", part_size_bytes),
+        )]);
+        seed_trace(
+            store,
+            recordings_root,
+            ("JOINT_POSITIONS", "arm"),
+            &uploads,
+            &[(TRACE_JSON_FILENAME, contents)],
+        )
+        .await
+    }
+
+    /// Answer the parts route with a URL on `server` for every requested part,
+    async fn mount_parts_route(server: &MockServer) {
+        let base_url = server.uri();
+        Mock::given(method("POST"))
+            .and(path(PARTS_ROUTE))
+            .respond_with(move |request: &Request| {
+                let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                let uploads: Vec<serde_json::Value> = body["uploads"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|upload| {
+                        let upload_id = upload["upload_id"].as_str().unwrap();
+                        let part_urls: serde_json::Map<String, serde_json::Value> = upload
+                            ["part_numbers"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .map(|number| {
+                                let url = format!("{base_url}/part/{upload_id}/{number}");
+                                (number.to_string(), url.into())
+                            })
+                            .collect();
+                        serde_json::json!({
+                            "upload_id": upload_id,
+                            "part_urls": part_urls,
+                            "uploaded_parts": [],
+                        })
+                    })
+                    .collect();
+                ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({"uploads": uploads, "missing_upload_ids": []}),
+                )
+            })
+            .mount(server)
+            .await;
+    }
+
+    /// The ETag the part store returns for `/part/{upload_id}/{part_number}`:
+    /// `"{upload_id}-{part_number}"`, with the quotes.
+    fn store_etag(upload_id: &str, part_number: u32) -> String {
+        format!("\"{upload_id}-{part_number}\"")
+    }
+
+    async fn mount_part_store(server: &MockServer) {
+        Mock::given(method("PUT"))
+            .and(path_regex("^/part/"))
+            .respond_with(|request: &Request| {
+                let (upload_id, part_number) = request
+                    .url
+                    .path()
+                    .trim_start_matches("/part/")
+                    .rsplit_once('/')
+                    .unwrap();
+                ResponseTemplate::new(200)
+                    .insert_header("etag", store_etag(upload_id, part_number.parse().unwrap()))
+            })
+            .mount(server)
+            .await;
+    }
+
+    async fn mount_complete(server: &MockServer, upload_id: &str, contents: &[u8]) {
+        Mock::given(method("POST"))
+            .and(path(format!("/complete/{upload_id}")))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("x-amz-checksum-crc32c", crc_base64(contents))
+                    .set_body_string("<CompleteMultipartUploadResult/>"),
+            )
+            .mount(server)
+            .await;
+    }
+
+    fn complete_body(etags: &[String]) -> String {
+        let parts: String = etags
+            .iter()
+            .zip(1..)
+            .map(|(etag, part_number)| {
+                format!("<Part><PartNumber>{part_number}</PartNumber><ETag>{etag}</ETag></Part>")
+            })
+            .collect();
+        format!("<CompleteMultipartUpload>{parts}</CompleteMultipartUpload>")
+    }
+
+    async fn complete_requests(server: &MockServer) -> Vec<(String, String)> {
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|request| request.url.path().starts_with("/complete/"))
+            .map(|request| {
+                (
+                    request.url.path().to_string(),
+                    String::from_utf8(request.body.clone()).unwrap(),
+                )
+            })
+            .collect()
+    }
+
+    /// Paths of the part PUTs `server` received, in order.
+    async fn part_puts(server: &MockServer) -> Vec<String> {
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|request| request.method.as_str() == "PUT")
+            .map(|request| request.url.path().to_string())
+            .collect()
+    }
+
+    /// Drive `upload_single` for `trace-1` with the standard single-trace
+    /// harness: an owned store handle, a fresh trace-event writer (held alive
+    /// for the await), the `recordings_root`, and org `org-1`. The caller owns
+    /// `bus`/`status_tx` so it can observe the emitted events and status updates.
+    async fn run_upload_single(
+        store: &SqliteStateStore,
+        recordings_root: std::path::PathBuf,
+        api: &Arc<ApiClient>,
+        bus: &EventBus,
+        status_tx: &mpsc::UnboundedSender<StatusUpdate>,
+    ) {
+        let store_arc = Arc::new(store.clone());
+        let (trace_writer, _trace_writer_owner) =
+            crate::state::trace_event_database_writer::spawn(store_arc.clone());
+        let recordings_root = Arc::new(recordings_root);
+        let org = OrgFixture::new(Some("org-1"));
+        upload_single(
+            &store_arc,
+            &trace_writer,
+            bus,
+            api,
+            &recordings_root,
+            &org.rx,
+            status_tx,
+            "trace-1",
+        )
+        .await;
+    }
+
+    /// Upload `trace-1` against `server` and return its row and the completion
+    /// status update, if one was sent.
+    async fn upload_trace(
+        server: &MockServer,
+        store: &SqliteStateStore,
+        recordings_root: std::path::PathBuf,
+    ) -> (TraceRecord, Option<StatusUpdate>) {
+        let (status_tx, mut status_rx) = mpsc::unbounded_channel::<StatusUpdate>();
+        run_upload_single(
+            store,
+            recordings_root,
+            &client(server),
+            &EventBus::new(),
+            &status_tx,
+        )
+        .await;
+        let mut completion = None;
+        while let Ok(update) = status_rx.try_recv() {
+            if update.completed {
+                completion = Some(update);
+            }
+        }
+        let trace = store.get_trace("trace-1").await.unwrap().unwrap();
+        (trace, completion)
+    }
+
+    #[tokio::test]
+    async fn every_part_is_sent_then_the_upload_is_completed_with_their_etags() {
+        let server = MockServer::start().await;
+        mount_parts_route(&server).await;
+        mount_part_store(&server).await;
+        let payload = b"ten bytes!";
+        mount_complete(&server, "upload-1", payload).await;
+        let (store, tempdir) = open_store().await;
+        let recordings_root = tempdir.path().join("recordings");
+        seed_json_trace(&server, &store, &recordings_root, payload, 4).await;
+
+        let (trace, completion) = upload_trace(&server, &store, recordings_root).await;
+
+        assert_eq!(trace.upload_status, TraceUploadStatus::Uploaded);
+        assert_eq!(trace.bytes_uploaded, payload.len() as i64);
+        assert_eq!(
+            part_puts(&server).await,
+            ["/part/upload-1/1", "/part/upload-1/2", "/part/upload-1/3"]
+        );
+        let requests = server.received_requests().await.unwrap();
+        assert!(
+            requests
+                .iter()
+                .filter(|request| request.url.path().starts_with("/part/")
+                    || request.url.path().starts_with("/complete/"))
+                .all(|request| !request.headers.contains_key("authorization")),
+            "a presigned request carries no Authorization header"
+        );
+        let etags: Vec<String> = (1..=3)
+            .map(|number| store_etag("upload-1", number))
+            .collect();
+        assert_eq!(
+            complete_requests(&server).await,
+            [("/complete/upload-1".to_string(), complete_body(&etags))]
+        );
+        assert_eq!(
+            store
+                .get_uploaded_parts("trace-1", JSON_FILEPATH)
+                .await
+                .unwrap()
+                .into_values()
+                .collect::<Vec<_>>(),
+            etags,
+            "every part is saved for a restart"
+        );
+        assert!(store.get_trace_uploads("trace-1").await.unwrap()[JSON_FILEPATH].completed);
+        assert!(completion.is_some());
+    }
+
+    async fn save_parts(
+        store: &SqliteStateStore,
+        filepath: &str,
+        etags: &[&str],
+        next_part_url: Option<&str>,
+    ) {
+        for (etag, part_number) in etags.iter().zip(1..) {
+            store
+                .save_uploaded_part("trace-1", filepath, part_number, etag, next_part_url)
+                .await
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_restart_sends_only_the_unsaved_parts_and_completes_with_the_saved_etags() {
+        let server = MockServer::start().await;
+        mount_parts_route(&server).await;
+        mount_part_store(&server).await;
+        let video = b"fake-mp4-bytes";
+        let sidecar = b"[1, 2, 3]";
+        mount_complete(&server, "upload-json", sidecar).await;
+        let (store, tempdir) = open_store().await;
+        let recordings_root = tempdir.path().join("recordings");
+        let mut lossy = upload(&server, "upload-lossy", 4);
+        lossy.completed = true;
+        let json_filepath = format!("RGB_IMAGES/cam0/{TRACE_JSON_FILENAME}");
+        let uploads = MultipartUploads::from([
+            (format!("RGB_IMAGES/cam0/{LOSSY_VIDEO_FILENAME}"), lossy),
+            (json_filepath.clone(), upload(&server, "upload-json", 4)),
+        ]);
+        seed_trace(
+            &store,
+            &recordings_root,
+            ("RGB_IMAGES", "cam0"),
+            &uploads,
+            &[
+                (LOSSY_VIDEO_FILENAME, video.as_slice()),
+                (TRACE_JSON_FILENAME, sidecar.as_slice()),
+            ],
+        )
+        .await;
+        let part_2_url = format!("{}/part/upload-json/2", server.uri());
+        save_parts(&store, &json_filepath, &["\"saved-1\""], Some(&part_2_url)).await;
+
+        let (trace, completion) = upload_trace(&server, &store, recordings_root).await;
+
+        assert_eq!(trace.upload_status, TraceUploadStatus::Uploaded);
+        assert_eq!(
+            part_puts(&server).await,
+            ["/part/upload-json/2", "/part/upload-json/3"],
+            "no saved part is sent again"
+        );
+        assert_eq!(
+            parts_requests(&server).await,
+            [serde_json::json!({"uploads": [{"upload_id": "upload-json", "part_numbers": [3]}]})],
+            "part 2 uses the active part URL"
+        );
+        let etags = [
+            "\"saved-1\"".to_string(),
+            store_etag("upload-json", 2),
+            store_etag("upload-json", 3),
+        ];
+        assert_eq!(
+            complete_requests(&server).await,
+            [("/complete/upload-json".to_string(), complete_body(&etags))],
+            "only the file that is not completed is completed"
+        );
+        let stored = &store.get_trace_uploads("trace-1").await.unwrap()[&json_filepath];
+        assert!(stored.completed);
+        assert_eq!(stored.active_part_url, None);
+        assert!(completion.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_failed_part_leaves_the_saved_parts_and_its_url_for_the_resume() {
+        let server = MockServer::start().await;
+        mount_parts_route(&server).await;
+        Mock::given(method("PUT"))
+            .and(path("/part/upload-1/3"))
+            .respond_with(ResponseTemplate::new(400).set_body_string("bad request"))
+            .mount(&server)
+            .await;
+        mount_part_store(&server).await;
+        let (store, tempdir) = open_store().await;
+        let recordings_root = tempdir.path().join("recordings");
+        seed_json_trace(&server, &store, &recordings_root, b"ten bytes!", 4).await;
+
+        let (trace, completion) = upload_trace(&server, &store, recordings_root).await;
+
+        assert_eq!(trace.upload_status, TraceUploadStatus::Retrying);
+        assert!(completion.is_none());
+        assert!(complete_requests(&server).await.is_empty());
+        assert_eq!(
+            store
+                .get_uploaded_parts("trace-1", JSON_FILEPATH)
+                .await
+                .unwrap(),
+            UploadedParts::from([
+                (1, store_etag("upload-1", 1)),
+                (2, store_etag("upload-1", 2))
+            ])
+        );
+        assert_eq!(
+            store.get_trace_uploads("trace-1").await.unwrap()[JSON_FILEPATH].active_part_url,
+            Some(format!("{}/part/upload-1/3", server.uri()))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_restart_with_every_part_saved_only_sends_complete_again() {
+        let server = MockServer::start().await;
+        let payload = b"ten bytes!";
+        mount_complete(&server, "upload-1", payload).await;
+        let (store, tempdir) = open_store().await;
+        let recordings_root = tempdir.path().join("recordings");
+        seed_json_trace(&server, &store, &recordings_root, payload, 4).await;
+        let etags = ["\"saved-1\"", "\"saved-2\"", "\"saved-3\""];
+        save_parts(&store, JSON_FILEPATH, &etags, None).await;
+
+        let (trace, completion) = upload_trace(&server, &store, recordings_root).await;
+
+        assert_eq!(trace.upload_status, TraceUploadStatus::Uploaded);
+        assert!(part_puts(&server).await.is_empty());
+        assert!(parts_requests(&server).await.is_empty());
+        let etags: Vec<String> = etags.iter().map(|etag| etag.to_string()).collect();
+        assert_eq!(
+            complete_requests(&server).await,
+            [("/complete/upload-1".to_string(), complete_body(&etags))]
+        );
+        assert!(completion.is_some());
+    }
+
+    #[tokio::test]
+    async fn bad_server_checksum_restarts_the_trace_uploads() {
+        let server = MockServer::start().await;
+        mount_parts_route(&server).await;
+        mount_part_store(&server).await;
+        mount_complete(&server, "upload-1", b"other bytes").await;
+        let (store, tempdir) = open_store().await;
+        let recordings_root = tempdir.path().join("recordings");
+        seed_json_trace(
+            &server,
+            &store,
+            &recordings_root,
+            b"payload",
+            16 * 1024 * 1024,
+        )
+        .await;
+
+        let (trace, completion) = upload_trace(&server, &store, recordings_root).await;
+
+        assert_restarted(&store, &trace).await;
+        assert!(completion.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_trace_fails_once_its_uploads_reach_the_restart_limit() {
+        let server = MockServer::start().await;
+        mount_parts_route(&server).await;
+        mount_part_store(&server).await;
+        mount_complete(&server, "upload-1", b"other bytes").await;
+        let (store, tempdir) = open_store().await;
+        let recordings_root = tempdir.path().join("recordings");
+        seed_json_trace(
+            &server,
+            &store,
+            &recordings_root,
+            b"payload",
+            16 * 1024 * 1024,
+        )
+        .await;
+        let uploads = MultipartUploads::from([(
+            JSON_FILEPATH.to_string(),
+            upload(&server, "upload-1", 16 * 1024 * 1024),
+        )]);
+
+        for restarts in 1..=MAX_UPLOAD_RESTARTS {
+            let (trace, _) = upload_trace(&server, &store, recordings_root.clone()).await;
+            assert_restarted(&store, &trace).await;
+            assert_eq!(trace.upload_restarts, restarts);
+            store
+                .mark_trace_registered("trace-1", &uploads)
+                .await
+                .unwrap();
+            store
+                .update_trace(
+                    "trace-1",
+                    TraceUpdate {
+                        upload_status: Some(TraceUploadStatus::Queued),
+                        ..TraceUpdate::default()
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        let (trace, completion) = upload_trace(&server, &store, recordings_root).await;
+
+        assert_eq!(trace.upload_status, TraceUploadStatus::Failed);
+        assert_eq!(trace.upload_restarts, MAX_UPLOAD_RESTARTS);
+        assert!(trace
+            .error_message
+            .unwrap()
+            .starts_with("uploads restarted 3 times; last reason: crc32c mismatch"));
+        assert!(completion.is_none());
+    }
+
+    async fn assert_restarted(store: &SqliteStateStore, trace: &TraceRecord) {
+        assert_eq!(
+            (trace.registration_status, trace.upload_status),
+            (TraceRegistrationStatus::Pending, TraceUploadStatus::Pending)
+        );
+        assert!(store.get_trace_uploads("trace-1").await.unwrap().is_empty());
+        assert!(store
+            .get_uploaded_parts("trace-1", JSON_FILEPATH)
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    /// Bodies of the parts requests `server` received, in order.
+    async fn parts_requests(server: &MockServer) -> Vec<serde_json::Value> {
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|request| request.url.path() == PARTS_ROUTE)
+            .map(|request| serde_json::from_slice(&request.body).unwrap())
+            .collect()
     }
 }

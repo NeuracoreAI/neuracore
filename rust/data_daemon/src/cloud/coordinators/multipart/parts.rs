@@ -1,12 +1,16 @@
 //! PUT of each part to its presigned URL.
 
 use std::collections::HashMap;
+use std::io::SeekFrom;
+use std::path::Path;
 use std::time::Duration;
 
-use bytes::Bytes;
-use reqwest::header::ETAG;
-use reqwest::StatusCode;
+use reqwest::header::{CONTENT_LENGTH, ETAG};
+use reqwest::{Body, StatusCode};
+use tokio::fs::File;
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::time::timeout_at;
+use tokio_util::io::ReaderStream;
 
 use super::retry::{emit_part_retry, is_transient_status, wait_to_retry, Transient};
 use super::store_response::StoreResponse;
@@ -31,6 +35,9 @@ const PART_UPLOAD_TIMEOUT: Duration = Duration::from_secs(400);
 /// Latency time for each attempt of a part.
 const PART_LATENCY_FLOOR: Duration = Duration::from_secs(2);
 
+/// Bytes read from the file at a time to hash or send a part.
+pub(super) const READ_BUFFER_BYTES: usize = 256 * 1024;
+
 /// Returns the time limit for one part PUT attempt.
 ///
 /// The limit is the part transfer time at the minimum speed plus the latency
@@ -42,6 +49,24 @@ fn part_timeout(len: usize, attempt: u32) -> Duration {
         (FIRST_ATTEMPT_MIN_SPEED_BPS / 2f64.powi(attempt as i32)).max(RETRY_MIN_SPEED_BPS);
     let transfer = Duration::from_secs_f64(len as f64 * 8.0 / speed_bps);
     (transfer + PART_LATENCY_FLOOR).min(PART_UPLOAD_TIMEOUT)
+}
+
+/// A part's byte range in the file.
+pub(super) struct FilePart<'a> {
+    pub(super) path: &'a Path,
+    pub(super) offset: u64,
+    pub(super) len: usize,
+}
+
+impl FilePart<'_> {
+    /// Streams the range from disk, so an upload holds only a small buffer of
+    /// the part.
+    async fn body(&self) -> std::io::Result<Body> {
+        let mut file = File::open(self.path).await?;
+        file.seek(SeekFrom::Start(self.offset)).await?;
+        let stream = ReaderStream::with_capacity(file.take(self.len as u64), READ_BUFFER_BYTES);
+        Ok(Body::wrap_stream(stream))
+    }
 }
 
 pub(super) struct PartTracker<'a> {
@@ -59,7 +84,7 @@ impl PartTracker<'_> {
     pub(super) async fn send(
         &mut self,
         part_number: u32,
-        part: Bytes,
+        part: FilePart<'_>,
     ) -> Result<String, MultipartUploadError> {
         for _ in 0..MAX_RETRIES {
             if !self.urls.contains_key(&part_number) {
@@ -133,7 +158,7 @@ enum PartAttempt {
 async fn put_part(
     client: &ApiClient,
     url: &str,
-    part: &Bytes,
+    part: &FilePart<'_>,
     file: &FileLabel<'_>,
 ) -> Result<Option<String>, String> {
     let mut attempt: u32 = 0;
@@ -148,11 +173,24 @@ async fn put_part(
     }
 }
 
-async fn attempt_part(client: &ApiClient, url: &str, part: &Bytes, attempt: u32) -> PartAttempt {
-    let deadline = part_timeout(part.len(), attempt);
+async fn attempt_part(
+    client: &ApiClient,
+    url: &str,
+    part: &FilePart<'_>,
+    attempt: u32,
+) -> PartAttempt {
+    let deadline = part_timeout(part.len, attempt);
     let expires_at = tokio::time::Instant::now() + deadline;
+    let body = match part.body().await {
+        Ok(body) => body,
+        Err(error) => return PartAttempt::Rejected(format!("part read failed: {error}")),
+    };
     // No Authorization header. The presigned URL carries its own signature.
-    let send = client.raw_client().put(url).body(part.clone()).send();
+    let request = client
+        .raw_client()
+        .put(url)
+        .header(CONTENT_LENGTH, part.len);
+    let send = request.body(body).send();
     let response = match timeout_at(expires_at, send).await {
         Ok(Ok(response)) => response,
         Ok(Err(error)) => {
@@ -164,7 +202,7 @@ async fn attempt_part(client: &ApiClient, url: &str, part: &Bytes, attempt: u32)
             tracing::warn!(
                 attempt,
                 timeout_ms = deadline.as_millis(),
-                bytes = part.len(),
+                bytes = part.len,
                 "part PUT timed out"
             );
             return PartAttempt::Transient(Transient::Timeout);
@@ -208,8 +246,10 @@ async fn attempt_part(client: &ApiClient, url: &str, part: &Bytes, attempt: u32)
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write;
     use std::time::Instant;
 
+    use tempfile::NamedTempFile;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -221,6 +261,17 @@ mod tests {
 
     fn stored() -> ResponseTemplate {
         ResponseTemplate::new(200).insert_header("etag", ETAG_VALUE)
+    }
+
+    fn source(bytes: &[u8]) -> NamedTempFile {
+        let mut source = NamedTempFile::new().unwrap();
+        source.write_all(bytes).unwrap();
+        source
+    }
+
+    fn part_of(source: &NamedTempFile, offset: u64, len: usize) -> FilePart<'_> {
+        let path = source.path();
+        FilePart { path, offset, len }
     }
 
     #[test]
@@ -257,7 +308,8 @@ mod tests {
             .await;
         let client = client(server.uri());
         let url = format!("{}/upload", server.uri());
-        let part = Bytes::from(vec![0u8; 19_291]);
+        let source = source(&[0u8; 19_291]);
+        let part = part_of(&source, 0, 19_291);
 
         let started = Instant::now();
         let etag = put_part(&client, &url, &part, &file())
@@ -326,8 +378,9 @@ mod tests {
                 .await;
             let url = format!("{}/upload", server.uri());
 
+            let source = source(b"part");
             let attempt =
-                attempt_part(&client(server.uri()), &url, &Bytes::from_static(b"part"), 0).await;
+                attempt_part(&client(server.uri()), &url, &part_of(&source, 0, 4), 0).await;
 
             let actual = match attempt {
                 PartAttempt::Uploaded(etag) => {
@@ -340,5 +393,22 @@ mod tests {
             };
             assert_eq!(actual, expected, "status {label}");
         }
+    }
+
+    #[tokio::test]
+    async fn attempt_part_sends_its_range_of_the_file() {
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .respond_with(stored())
+            .mount(&server)
+            .await;
+        let source = source(b"skip-part-rest");
+        let part = part_of(&source, 5, 4);
+
+        attempt_part(&client(server.uri()), &server.uri(), &part, 0).await;
+
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests[0].body, b"part");
+        assert_eq!(requests[0].headers["content-length"], "4");
     }
 }

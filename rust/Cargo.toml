@@ -58,6 +58,7 @@ tokio = { version = "1", features = [
     "fs",
     "io-util",
 ] }
+tokio-util = { version = "0.7", features = ["io"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 url = "2"
