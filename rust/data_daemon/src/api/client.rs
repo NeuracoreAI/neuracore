@@ -20,7 +20,7 @@ use tokio::time::sleep;
 use crate::api::auth::{AuthError, AuthProvider};
 use crate::api::models::{
     BatchRegisterResponse, RecordingStartResponse, RegisterTraceRequest,
-    ResumableUploadUrlResponse, TraceStatusUpdate,
+    ResumableUploadUrlResponse, TraceStatusUpdate, UploadPartsRequest, UploadPartsResponse,
 };
 
 /// Retry policy constants — match `const.py::BACKEND_API_*`.
@@ -259,6 +259,44 @@ impl ApiClient {
             .await?;
         let bytes = response.bytes().await?;
         serde_json::from_slice::<BatchRegisterResponse>(&bytes).map_err(ApiClientError::Decode)
+    }
+
+    /// `POST /v2/org/{org}/recording/traces/batch-register`.
+    pub async fn batch_register_multipart(
+        &self,
+        org_id: &str,
+        traces: &[RegisterTraceRequest],
+    ) -> Result<BatchRegisterResponse, ApiClientError> {
+        let path = format!("/v2/org/{org_id}/recording/traces/batch-register");
+        #[derive(Serialize)]
+        struct Body<'a> {
+            traces: &'a [RegisterTraceRequest],
+        }
+        let body = Body { traces };
+        let response = self
+            .send_with_retry(Method::POST, &path, |builder| builder.json(&body))
+            .await?;
+        let bytes = response.bytes().await?;
+        serde_json::from_slice::<BatchRegisterResponse>(&bytes).map_err(ApiClientError::Decode)
+    }
+
+    /// `POST /v2/org/{org}/uploads/parts`.
+    pub async fn upload_parts(
+        &self,
+        org_id: &str,
+        uploads: &[UploadPartsRequest],
+    ) -> Result<UploadPartsResponse, ApiClientError> {
+        let path = format!("/v2/org/{org_id}/uploads/parts");
+        #[derive(Serialize)]
+        struct Body<'a> {
+            uploads: &'a [UploadPartsRequest],
+        }
+        let body = Body { uploads };
+        let response = self
+            .send_with_retry(Method::POST, &path, |builder| builder.json(&body))
+            .await?;
+        let bytes = response.bytes().await?;
+        serde_json::from_slice::<UploadPartsResponse>(&bytes).map_err(ApiClientError::Decode)
     }
 
     /// `GET /org/{org}/recording/{rec}/resumable_upload_url`.
@@ -692,6 +730,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn batch_register_round_trips_multipart_uploads() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v2/org/org-1/recording/traces/batch-register"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "registered_traces": [{
+                    "trace_id": "trace-1",
+                    "uploads": [{
+                        "filepath": "rgb/cam_0/lossy.mp4",
+                        "upload_id": "upload-1",
+                        "part_size_bytes": 16_777_216,
+                        "complete_url": "https://upload.example/complete"
+                    }]
+                }],
+                "failed_traces": []
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = client(&server);
+
+        let traces = vec![RegisterTraceRequest {
+            recording_id: "rec-1".to_string(),
+            data_type: "RGB_IMAGES".to_string(),
+            trace_id: "trace-1".to_string(),
+            cloud_files: vec![],
+            codec: Some(LossyVideoCodec::LosslessPlusPreview),
+            daemon_id: "daemon-1".to_string(),
+        }];
+        let outcome = client
+            .batch_register_multipart("org-1", &traces)
+            .await
+            .unwrap();
+        assert_eq!(outcome.registered_traces.len(), 1);
+        assert_eq!(outcome.registered_traces[0].trace_id, "trace-1");
+    }
+
+    #[tokio::test]
     async fn expected_trace_count_body_carries_the_daemon_id() {
         let server = MockServer::start().await;
         Mock::given(method("PUT"))
@@ -776,6 +852,56 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(url, "https://upload.example/abc");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn upload_parts_reloads_auth_on_401() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v2/org/org-1/uploads/parts"))
+            .respond_with(ResponseTemplate::new(401))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v2/org/org-1/uploads/parts"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "uploads": [], "missing_upload_ids": ["upload-1"]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        struct CountingProvider {
+            calls: Arc<AtomicUsize>,
+        }
+        #[async_trait::async_trait]
+        impl AuthProvider for CountingProvider {
+            async fn bearer_token(&self) -> Result<String, AuthError> {
+                Ok("token".to_string())
+            }
+            async fn reload(&self) -> Result<(), AuthError> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+        let auth = Arc::new(CountingProvider {
+            calls: Arc::clone(&calls),
+        });
+        let client = ApiClient::new(options(server.uri()), auth).unwrap();
+        let response = client
+            .upload_parts(
+                "org-1",
+                &[UploadPartsRequest {
+                    upload_id: "upload-1".to_string(),
+                    part_numbers: vec![1],
+                }],
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.missing_upload_ids, vec!["upload-1"]);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
