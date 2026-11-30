@@ -4,6 +4,31 @@ on:
   schedule:
     - cron: "0 4 * * *"  # 4 hours after training starts
   workflow_dispatch:
+    inputs:
+      CNNMLP:
+        description: "CNNMLP training job UUID. Fill only the boxes of the algorithms to evaluate. Leave every box blank to evaluate all algorithms from the Start Training cache."
+        required: false
+        default: ""
+      ACT:
+        description: "ACT training job UUID"
+        required: false
+        default: ""
+      DiffusionPolicy:
+        description: "DiffusionPolicy training job UUID"
+        required: false
+        default: ""
+      Pi0:
+        description: "Pi0 training job UUID"
+        required: false
+        default: ""
+      Pi05:
+        description: "Pi05 training job UUID"
+        required: false
+        default: ""
+      Groot:
+        description: "Groot training job UUID"
+        required: false
+        default: ""
 
 jobs:
   discover-algorithms:
@@ -31,12 +56,15 @@ jobs:
       id: list
       env:
         LATEST_RELEASE_TAG: ${{ steps.release-tag.outputs.latest_release_tag }}
+        DISPATCH_INPUTS_JSON: ${{ toJSON(inputs) }}
       run: |
         pip install pyyaml -q
         python3 << 'EOF' >> $GITHUB_OUTPUT
         import json
         import os
         import subprocess
+        import sys
+        import uuid
 
         import yaml
 
@@ -53,14 +81,73 @@ jobs:
             )
         )
 
+        configured_algorithm_names = [
+            algorithm["name"] for algorithm in production_config["algorithms"]
+        ]
+
+        dispatch_inputs = json.loads(os.environ.get("DISPATCH_INPUTS_JSON") or "{}") or {}
+        dispatch_input_by_lowercase_name = {
+            input_name.lower(): str(input_value or "").strip()
+            for input_name, input_value in dispatch_inputs.items()
+        }
+
+        manual_training_job_id_by_algorithm = {}
+        for algorithm_name in configured_algorithm_names:
+            lowercase_algorithm_name = algorithm_name.lower()
+            if lowercase_algorithm_name not in dispatch_input_by_lowercase_name:
+                if dispatch_inputs:
+                    print(
+                        f"::warning::{algorithm_name} has no training job ID box in "
+                        "this workflow's workflow_dispatch inputs",
+                        file=sys.stderr,
+                    )
+                continue
+            training_job_id = dispatch_input_by_lowercase_name[lowercase_algorithm_name]
+            if not training_job_id:
+                continue
+            try:
+                uuid.UUID(training_job_id)
+            except ValueError:
+                sys.exit(
+                    f"::error::Training job ID for {algorithm_name} is not a UUID: "
+                    f"{training_job_id!r}"
+                )
+            manual_training_job_id_by_algorithm[algorithm_name] = training_job_id
+
+        lowercase_configured_algorithm_names = {
+            name.lower() for name in configured_algorithm_names
+        }
+        for input_name, input_value in dispatch_inputs.items():
+            if (
+                str(input_value or "").strip()
+                and input_name.lower() not in lowercase_configured_algorithm_names
+            ):
+                sys.exit(
+                    f"::error::{input_name} is not in algorithm_configs.yaml. "
+                    f"Valid names: {', '.join(configured_algorithm_names)}"
+                )
+
+        algorithm_names_to_evaluate = (
+            [
+                name
+                for name in configured_algorithm_names
+                if name in manual_training_job_id_by_algorithm
+            ]
+            if manual_training_job_id_by_algorithm
+            else configured_algorithm_names
+        )
+
         matrix = [
             {
-                "algorithm": algorithm["name"],
+                "algorithm": algorithm_name,
                 "environment": "production",
                 "python-version": "3.11",
                 "test-harness-ref": latest_release_tag,
+                "training-job-id": str(
+                    manual_training_job_id_by_algorithm.get(algorithm_name, "")
+                ),
             }
-            for algorithm in production_config["algorithms"]
+            for algorithm_name in algorithm_names_to_evaluate
         ]
 
         print("matrix=" + json.dumps(matrix))
@@ -76,6 +163,7 @@ jobs:
 
     steps:
     - name: Restore training metadata from cache
+      if: matrix.training-job-id == ''
       uses: actions/cache/restore@v4
       with:
         path: |
@@ -88,7 +176,14 @@ jobs:
 
     - name: Read training metadata
       id: training-metadata
+      env:
+        MANUAL_TRAINING_JOB_ID: ${{ matrix.training-job-id }}
+        MANUAL_TEST_HARNESS_REF: ${{ matrix.test-harness-ref }}
       run: |
+        if [ -n "$MANUAL_TRAINING_JOB_ID" ]; then
+          echo "$MANUAL_TRAINING_JOB_ID" > training_job_id.txt
+          echo "$MANUAL_TEST_HARNESS_REF" > test_harness_ref.txt
+        fi
         if [ ! -f training_job_id.txt ]; then
           echo "::error::No cached training job ID found for ${{ matrix.algorithm }}/production. Did the Start Training workflow succeed?"
           exit 1
