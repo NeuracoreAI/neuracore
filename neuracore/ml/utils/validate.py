@@ -27,7 +27,6 @@ from torch.utils.data import DataLoader
 
 import neuracore as nc
 from neuracore.ml.logging.json_line_formatter import JsonLineLogFormatter
-from neuracore.ml.logging.log_levels import enable_neuracore_debug_logs
 from neuracore.ml.preprocessing.base import PreprocessingConfiguration
 from neuracore.ml.preprocessing.methods.resize_pad import ResizePad
 from neuracore.ml.utils.device_utils import get_default_device
@@ -77,7 +76,7 @@ def setup_logging(output_dir: Path) -> None:
         handlers=[file_handler],
         force=True,
     )
-    enable_neuracore_debug_logs(console_handlers=[])
+    logging.getLogger("neuracore").setLevel(logging.DEBUG)
 
 
 def run_validation(
