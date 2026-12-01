@@ -114,14 +114,6 @@ class Groot(NeuracoreModel):
     ``finetune_action_expert``, ``finetune_vision_encoder``, and
     ``finetune_top_llm_layer``. By default only the projector MLPs and DiT are
     trained; VLM components are frozen.
-
-    When ``DataType.DONE`` is an output, a lightweight MLP on attention-pooled
-    VLM image-token features also predicts the current-step done flag. It reads
-    the same observation context the DiT cross-attends to, never the noisy
-    action tokens, so training and inference see the same inputs.
-    ``done_use_proprio`` adds the current joint positions and gripper opening.
-    ``detach_done_encoder`` stops the done loss from updating any of those
-    inputs.
     """
 
     def __init__(
