@@ -74,12 +74,6 @@ class ACT(NeuracoreModel):
     The model uses a variational autoencoder framework with separate encoders
     for visual features and action sequences, combined with a transformer
     decoder for action generation.
-
-    When ``DataType.DONE`` is an output, a lightweight MLP on spatially
-    attended vision features also predicts the current-step done flag.
-    ``done_use_proprio`` adds the current joint positions and gripper opening.
-    ``detach_done_encoder`` stops the done loss from updating any of those
-    inputs.
     """
 
     def __init__(
