@@ -90,13 +90,6 @@ class Pi0(NeuracoreModel):
 
     The architecture supports flexible finetuning strategies including
     action-expert-only, vision+action, or full model training.
-
-    When ``DataType.DONE`` is an output, a lightweight MLP on attention-pooled
-    image embeddings from the vision tower also predicts the current-step done
-    flag. It reads observation features only, never the action expert, noisy
-    actions or flow-matching time. ``done_use_proprio`` adds the current joint
-    positions and gripper opening. ``detach_done_encoder`` stops the done loss
-    from updating any of those inputs.
     """
 
     def __init__(
