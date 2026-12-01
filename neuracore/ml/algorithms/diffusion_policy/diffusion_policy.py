@@ -105,12 +105,6 @@ class DiffusionPolicy(NeuracoreModel):
 
     This implements the Diffusion Policy model for Visuomotor Policy Learning
     via Action Diffusion as described in the original paper.
-
-    When ``DataType.DONE`` is an output, a lightweight MLP on spatially
-    attended backbone features also predicts the current-step done flag.
-    ``done_use_proprio`` adds the current joint positions and gripper opening.
-    ``detach_done_encoder`` stops the done loss from updating any of those
-    inputs.
     """
 
     def __init__(
