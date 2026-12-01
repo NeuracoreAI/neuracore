@@ -29,6 +29,7 @@ from neuracore.core.const import (
 )
 from neuracore.core.exceptions import InsufficientSynchronizedPointError
 from neuracore.ml.logging.json_line_formatter import JsonLineLogFormatter
+from neuracore.ml.logging.log_levels import enable_neuracore_debug_logs
 from neuracore.ml.preprocessing.base import PreprocessingConfiguration
 from neuracore.ml.utils.preprocessing import resolve_preprocessing_config
 
@@ -50,8 +51,13 @@ class CheckpointRequest(BaseModel):
 
 
 def setup_server_logging(log_level: str, log_file_path: str | None = None) -> None:
-    """Configure structured logging for the server process."""
-    handlers: list[logging.Handler] = [logging.StreamHandler()]
+    """Configure structured logging for the server process.
+
+    ``log_level`` sets the root and console level. neuracore DEBUG records
+    are always written to the log file.
+    """
+    stream_handler = logging.StreamHandler()
+    handlers: list[logging.Handler] = [stream_handler]
     if log_file_path is not None:
         path = Path(log_file_path)
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -64,6 +70,7 @@ def setup_server_logging(log_level: str, log_file_path: str | None = None) -> No
 
     level = getattr(logging, log_level.upper(), logging.INFO)
     logging.basicConfig(level=level, handlers=handlers, force=True)
+    enable_neuracore_debug_logs([stream_handler], console_level=level)
 
 
 def write_startup_status(

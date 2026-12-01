@@ -44,6 +44,7 @@ from neuracore.ml.datasets.pytorch_synchronized_dataset import (
 from neuracore.ml.logging.cloud_log_streamer import CloudLogStreamer
 from neuracore.ml.logging.cloud_training_logger import CloudTrainingLogger
 from neuracore.ml.logging.json_line_formatter import JsonLineLogFormatter
+from neuracore.ml.logging.log_levels import enable_neuracore_debug_logs
 from neuracore.ml.logging.stream_handlers import build_stream_handlers
 from neuracore.ml.logging.training_logger import TrainingLogger
 from neuracore.ml.preprocessing.base import PreprocessingConfiguration
@@ -211,12 +212,13 @@ def setup_logging(output_dir: str, rank: int = 0) -> None:
         file_handler = logging.FileHandler(output_path / f"train-rank{rank}.log")
     file_handler.setFormatter(JsonLineLogFormatter())
 
-    handlers: list[logging.Handler] = [file_handler, *build_stream_handlers()]
+    stream_handlers = build_stream_handlers()
     logging.basicConfig(
         level=logging.INFO,
-        handlers=handlers,
+        handlers=[file_handler, *stream_handlers],
         force=True,
     )
+    enable_neuracore_debug_logs(stream_handlers)
 
 
 def get_model_and_algorithm_config(

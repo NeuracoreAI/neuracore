@@ -606,6 +606,8 @@ class TestSetupLogging:
         root = logging.getLogger()
         original_handlers = root.handlers[:]
         original_level = root.level
+        neuracore_logger = logging.getLogger("neuracore")
+        original_neuracore_level = neuracore_logger.level
         # Detach rather than close, since setup_logging(force=True) closes
         # every handler still attached to the root logger.
         root.handlers.clear()
@@ -614,12 +616,12 @@ class TestSetupLogging:
             handler.close()
         root.handlers[:] = original_handlers
         root.setLevel(original_level)
+        neuracore_logger.setLevel(original_neuracore_level)
 
     def test_output_routed_by_level(
         self, temp_output_dir, isolated_root_logger, capsys
     ):
         setup_logging(str(temp_output_dir), rank=0)
-        isolated_root_logger.setLevel(logging.DEBUG)
         logger = logging.getLogger("neuracore.test")
 
         logger.debug("debug message")
@@ -634,7 +636,6 @@ class TestSetupLogging:
 
         captured = capsys.readouterr()
         assert captured.out.splitlines() == [
-            "DEBUG:neuracore.test:debug message",
             "INFO:neuracore.test:info message",
         ]
         err_lines = captured.err.splitlines()
@@ -646,6 +647,29 @@ class TestSetupLogging:
         ]
         assert err_lines[4] == "Traceback (most recent call last):"
         assert err_lines[-1] == "ValueError: boom"
+
+    def test_neuracore_debug_written_to_file_only(
+        self, temp_output_dir, isolated_root_logger, capsys
+    ):
+        setup_logging(str(temp_output_dir), rank=0)
+
+        logging.getLogger("neuracore.test").debug("neuracore debug")
+        logging.getLogger("third_party").debug("third party debug")
+        logging.getLogger("third_party").info("third party info")
+        for handler in isolated_root_logger.handlers:
+            handler.flush()
+
+        records = [
+            json.loads(line)
+            for line in (temp_output_dir / "train.log").read_text().splitlines()
+        ]
+        assert [(r["severity"], r["message"]) for r in records] == [
+            ("DEBUG", "neuracore debug"),
+            ("INFO", "third party info"),
+        ]
+        captured = capsys.readouterr()
+        assert "debug" not in captured.out
+        assert "debug" not in captured.err
 
 
 class TestTrainingConfigMerge:
