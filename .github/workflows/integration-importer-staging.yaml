@@ -1,15 +1,9 @@
 name: Integration PF - Importer / Exporter (Staging)
 
 on:
-  schedule:
-    - cron: "0 0 * * *"
-  workflow_dispatch:
-    inputs:
-      ref:
-        description: "Commit SHA, tag, or branch to test. Leave empty to use the current branch."
-        required: false
-        type: string
-        default: ""
+  push:
+    branches:
+      - ci/test-importer-ffmpeg-from-our-bucket
 
 env:
   IMPORTER_DATASETS_REPO: NeuracoreAI/integration_test_data
@@ -94,7 +88,7 @@ jobs:
           echo "Importer datasets commit: $(git -C "${repo_root}" rev-parse HEAD)"
 
       - name: Set up neuracore with Rust data daemon
-        uses: NeuracoreAI/shared-workflows/actions/setup-neuracore-from-source@main
+        uses: NeuracoreAI/shared-workflows/actions/setup-neuracore-from-source@ci/load-ffmpeg-from-our-bucket
         with:
           checkout: "false"
           path: "."
@@ -106,7 +100,7 @@ jobs:
       # supplies the 8.1 shared libraries that torchcodec loads.
       - name: Install FFmpeg 8.1 for torchcodec
         if: matrix.suite == 'lerobot'
-        uses: NeuracoreAI/shared-workflows/actions/setup-ffmpeg@main
+        uses: NeuracoreAI/shared-workflows/actions/setup-ffmpeg@ci/load-ffmpeg-from-our-bucket
         with:
           version: "8.1"
 
