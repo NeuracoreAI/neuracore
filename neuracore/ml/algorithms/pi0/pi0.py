@@ -62,13 +62,6 @@ IMAGE_RESIZE_SHAPE = (224, 224)
 # weight is exact down to a ~2% positive rate.
 MAX_DONE_POS_WEIGHT = 50.0
 
-_ACTION_OUTPUT_DATA_TYPES = frozenset({
-    DataType.JOINT_TARGET_POSITIONS,
-    DataType.JOINT_POSITIONS,
-    DataType.PARALLEL_GRIPPER_TARGET_OPEN_AMOUNTS,
-    DataType.PARALLEL_GRIPPER_OPEN_AMOUNTS,
-})
-
 
 class GemmaVariant(str, Enum):
     """Gemma model size. gemma_tiny is a test-scale model."""
@@ -264,7 +257,7 @@ class Pi0(NeuracoreModel):
         self.action_output_data_types = [
             data_type
             for data_type in self.ordered_output_data_types
-            if data_type in _ACTION_OUTPUT_DATA_TYPES
+            if data_type != DataType.DONE
         ]
         if not self.action_output_data_types:
             raise ValueError(
