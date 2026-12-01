@@ -102,12 +102,6 @@ class CNNMLP(NeuracoreModel):
     The model processes current observations and outputs a fixed-length
     sequence of future actions, making it suitable for action chunking
     approaches in robot manipulation.
-
-    When ``DataType.DONE`` is an output, a lightweight MLP on spatially
-    attended image features also predicts the current-step done flag.
-    ``done_use_proprio`` adds the current joint positions and gripper opening.
-    ``detach_done_encoder`` stops the done loss from updating any of those
-    inputs.
     """
 
     @staticmethod
