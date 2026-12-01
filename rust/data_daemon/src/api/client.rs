@@ -100,20 +100,20 @@ impl ApiClientError {
     /// True when the backend answered `410 Gone` with `RECORDING_CANCELLED`.
     ///
     /// The only response that means the recording's data should be discarded:
-    /// a plain 404 carries no error code, so it cannot tell a cancelled
+    /// a plain 404 carries no error type, so it cannot tell a cancelled
     /// recording from a saved or reaped one, or from an unrelated 404.
     pub fn is_recording_cancelled(&self) -> bool {
-        self.error_code(StatusCode::GONE).as_deref() == Some("RECORDING_CANCELLED")
+        self.error_type(StatusCode::GONE).as_deref() == Some("RECORDING_CANCELLED")
     }
 
     /// True when a cancel lost the race with upload completion (409
     /// `RECORDING_ALREADY_UPLOADED`). Other conflicts are not terminal.
     pub fn is_recording_already_uploaded(&self) -> bool {
-        self.error_code(StatusCode::CONFLICT).as_deref() == Some("RECORDING_ALREADY_UPLOADED")
+        self.error_type(StatusCode::CONFLICT).as_deref() == Some("RECORDING_ALREADY_UPLOADED")
     }
 
-    /// The backend's `detail.error_code` when it responded with `expected`.
-    fn error_code(&self, expected: StatusCode) -> Option<String> {
+    /// The backend's `detail.error_type` when it responded with `expected`.
+    fn error_type(&self, expected: StatusCode) -> Option<String> {
         let ApiClientError::Status { status, body } = self else {
             return None;
         };
@@ -123,7 +123,7 @@ impl ApiClientError {
         serde_json::from_str::<serde_json::Value>(body)
             .ok()?
             .get("detail")?
-            .get("error_code")?
+            .get("error_type")?
             .as_str()
             .map(str::to_owned)
     }
@@ -320,7 +320,8 @@ impl ApiClient {
 
     /// `POST /org/{org}/recording/stop` with a JSON body carrying
     /// `recording_id`, the producer-captured `end_timestamp_us` and the same
-    /// instant in seconds as `end_time`.
+    /// instant in seconds as `end_time`. Non-empty `tags` are sent as the
+    /// `tags` field; empty ones are left out of the body.
     ///
     /// The end is the recording window's real upper bound captured by the
     /// producer, so the backend reports the true duration even for recordings
@@ -330,6 +331,7 @@ impl ApiClient {
         org_id: &str,
         recording_id: &str,
         end_timestamp_us: i64,
+        tags: &[String],
     ) -> Result<(), ApiClientError> {
         self.recording_lifecycle_post(
             org_id,
@@ -337,13 +339,14 @@ impl ApiClient {
             recording_id,
             microseconds_to_seconds(end_timestamp_us),
             Some(end_timestamp_us),
+            tags,
         )
         .await
     }
 
     /// Shared body/send for the `/recording/stop` and `/recording/cancel`
     /// POSTs. They differ in the trailing URL segment (`action`) and in
-    /// `end_timestamp_us`, which only the stop carries.
+    /// `end_timestamp_us` and `tags`, which only the stop carries.
     async fn recording_lifecycle_post(
         &self,
         org_id: &str,
@@ -351,6 +354,7 @@ impl ApiClient {
         recording_id: &str,
         end_time: f64,
         end_timestamp_us: Option<i64>,
+        tags: &[String],
     ) -> Result<(), ApiClientError> {
         let path = format!("/org/{org_id}/recording/{action}");
         #[derive(Serialize)]
@@ -359,11 +363,14 @@ impl ApiClient {
             end_time: f64,
             #[serde(skip_serializing_if = "Option::is_none")]
             end_timestamp_us: Option<i64>,
+            #[serde(skip_serializing_if = "<[String]>::is_empty")]
+            tags: &'a [String],
         }
         let body = Body {
             recording_id,
             end_time,
             end_timestamp_us,
+            tags,
         };
         let _ = self
             .send_with_retry(Method::POST, &path, |builder| builder.json(&body))
@@ -390,6 +397,7 @@ impl ApiClient {
             recording_id,
             microseconds_to_seconds(end_timestamp_us),
             None,
+            &[],
         )
         .await
     }
@@ -448,14 +456,17 @@ impl ApiClient {
         org_id: &str,
         recording_id: &str,
         expected_trace_count: i64,
+        daemon_id: &str,
     ) -> Result<(), ApiClientError> {
         let path = format!("/org/{org_id}/recording/{recording_id}/expected-trace-count");
         #[derive(Serialize)]
-        struct Body {
+        struct Body<'a> {
             expected_trace_count: i64,
+            daemon_id: &'a str,
         }
         let body = Body {
             expected_trace_count,
+            daemon_id,
         };
         let _ = self
             .send_with_retry(Method::PUT, &path, |builder| builder.json(&body))
@@ -603,7 +614,7 @@ mod tests {
     use crate::api::auth::StaticAuthProvider;
     use crate::encoding::video_encoder::LossyVideoCodec;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use wiremock::matchers::{method, path};
+    use wiremock::matchers::{body_json, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     fn options(base_url: String) -> ApiClientOptions {
@@ -673,10 +684,32 @@ mod tests {
             trace_id: "trace-1".to_string(),
             cloud_files: vec![],
             codec: Some(LossyVideoCodec::LosslessPlusPreview),
+            daemon_id: "daemon-1".to_string(),
         }];
         let outcome = client.batch_register("org-1", &traces).await.unwrap();
         assert_eq!(outcome.registered_traces.len(), 1);
         assert_eq!(outcome.registered_traces[0].trace_id, "trace-1");
+    }
+
+    #[tokio::test]
+    async fn expected_trace_count_body_carries_the_daemon_id() {
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .and(path("/org/org-1/recording/rec-1/expected-trace-count"))
+            .and(body_json(serde_json::json!({
+                "expected_trace_count": 3,
+                "daemon_id": "daemon-1"
+            })))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = client(&server);
+
+        client
+            .put_expected_trace_count("org-1", "rec-1", 3, "daemon-1")
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
@@ -822,7 +855,7 @@ mod tests {
     fn a_cancelled_410_is_told_apart_from_a_404() {
         let cancelled = status_error(
             410,
-            serde_json::json!({ "detail": { "error_code": "RECORDING_CANCELLED" } }),
+            serde_json::json!({ "detail": { "error_type": "RECORDING_CANCELLED" } }),
         );
         assert!(cancelled.is_recording_cancelled());
         assert!(!cancelled.is_not_found());
@@ -841,7 +874,7 @@ mod tests {
 
         let wrong_status = status_error(
             404,
-            serde_json::json!({ "detail": { "error_code": "RECORDING_CANCELLED" } }),
+            serde_json::json!({ "detail": { "error_type": "RECORDING_CANCELLED" } }),
         );
         assert!(!wrong_status.is_recording_cancelled());
     }

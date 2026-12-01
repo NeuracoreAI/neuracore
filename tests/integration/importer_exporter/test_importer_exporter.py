@@ -25,9 +25,13 @@ import neuracore as nc
 from neuracore.core.data.dataset import Dataset
 from neuracore.core.organizations import list_my_orgs
 from tests.integration.platform.data_daemon.shared.runners import online_daemon_running
+from tests.integration.platform.data_daemon.shared.test_infrastructure import (
+    delete_cloud_robot,
+)
 
 ORG_NAME = "Service Account's Project"  # Enter your organization name.
 DATASET_NAME = "Data Upload Integrity Check"
+MAXIMUM_EXPORT_TO_STORED_SIZE_RATIO = 1.1
 
 
 def _depth_scale_m(recording) -> float:
@@ -58,12 +62,13 @@ def _import_config(recording, dataset_name: str, robot_name: str):
         DataType.PARALLEL_GRIPPER_TARGET_OPEN_AMOUNTS: "open_amount",
         DataType.POSES: "pose",
         DataType.END_EFFECTOR_POSES: "pose",
+        DataType.END_EFFECTOR_TARGET_POSES: "pose",
         DataType.CUSTOM_1D: "data",
         DataType.LANGUAGE: "text",
-        # Image messages carry compressed pixels; map the complete message.
-        DataType.RGB_IMAGES: "",
-        DataType.DEPTH_IMAGES: "",
-        DataType.POINT_CLOUDS: "",
+        # The importer fills frame and points from the export attachments.
+        DataType.RGB_IMAGES: "frame",
+        DataType.DEPTH_IMAGES: "frame",
+        DataType.POINT_CLOUDS: "points",
     }
     mappings = {}
     for kind, names in recording.sensor_manifest.items():
@@ -81,7 +86,11 @@ def _import_config(recording, dataset_name: str, robot_name: str):
         }
         if DataType(kind) == DataType.DEPTH_IMAGES:
             mappings[kind.value]["format"] = {"depth_scale_m": depth_scale_m}
-    for kind in (DataType.POSES, DataType.END_EFFECTOR_POSES):
+    for kind in (
+        DataType.POSES,
+        DataType.END_EFFECTOR_POSES,
+        DataType.END_EFFECTOR_TARGET_POSES,
+    ):
         if kind.value in mappings:
             mappings[kind.value]["format"] = {
                 "pose_type": "POSITION_ORIENTATION",
@@ -178,6 +187,17 @@ def test_mcap_dataset_roundtrip(
     assert manifest["status"] == "succeeded"
     assert manifest["completed_recording_ids"] == source_ids
     assert {entry["recording_id"] for entry in manifest["files"]} == set(source_ids)
+    exported_mcap_bytes = sum(
+        mcap_path.stat().st_size for mcap_path in export_dir.glob("*.mcap")
+    )
+    stored_recording_bytes = sum(recording.total_bytes for recording in originals)
+    assert (
+        exported_mcap_bytes
+        <= MAXIMUM_EXPORT_TO_STORED_SIZE_RATIO * stored_recording_bytes
+    ), (
+        f"Export holds {exported_mcap_bytes} bytes against "
+        f"{stored_recording_bytes} bytes stored"
+    )
 
     run_id = uuid.uuid4().hex
     dataset_name = f"mcap_integrity_{run_id}"
@@ -237,4 +257,4 @@ def test_mcap_dataset_roundtrip(
         target = Dataset.get_by_name(dataset_name, non_exist_ok=True)
         if target is not None:
             target.delete()
-        nc.connect_robot(robot_name).delete()
+        delete_cloud_robot(robot_name)

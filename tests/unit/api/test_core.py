@@ -12,10 +12,20 @@ from neuracore.api.globals import GlobalSingleton
 from neuracore.core import robot as core_robot
 from neuracore.core.auth import Auth, get_auth
 from neuracore.core.const import API_URL
-from neuracore.core.exceptions import AuthenticationError, VersionMismatchError
+from neuracore.core.exceptions import (
+    AuthenticationError,
+    RobotArchivedError,
+    RobotError,
+    VersionMismatchError,
+)
 from neuracore.core.robot import Robot
 from neuracore.data_daemon import bridge as recording_context
 from neuracore.data_daemon.daemon_control import DaemonLifecycleError
+
+ARCHIVED_ROBOT_ERROR = (
+    "Robot 'test_robot' is archived. Unarchive it on the Archived Robots "
+    "page of the Neuracore dashboard, then connect again."
+)
 
 
 def test_login_with_api_key(temp_config_dir, monkeypatch):
@@ -317,33 +327,79 @@ def test_connect_robot_raises_when_the_daemon_fails_to_start(
         nc.connect_robot("test_robot", urdf_path=mock_urdf)
 
 
+def test_connect_robot_refuses_an_archived_robot(
+    temp_config_dir,
+    mock_auth_requests,
+    reset_neuracore,
+    mocked_org_id,
+    monkeypatch,
+):
+    """An archived robot gets an actionable error and no session."""
+    ensure_daemon_running = Mock(return_value=1)
+    orchestrator = Mock()
+    monkeypatch.setattr(api_core, "ensure_daemon_running", ensure_daemon_running)
+    monkeypatch.setattr(api_core, "StreamManagerOrchestrator", orchestrator)
+    nc.login("test_api_key")
+    mock_auth_requests.post(
+        f"{API_URL}/org/{mocked_org_id}/robots",
+        json={
+            "detail": {
+                "error": "Server text that the SDK does not show",
+                "status": 409,
+                "error_type": "ROBOT_ARCHIVED",
+            }
+        },
+        status_code=409,
+    )
+
+    with pytest.raises(RobotArchivedError) as raised:
+        nc.connect_robot("test_robot")
+
+    assert str(raised.value) == ARCHIVED_ROBOT_ERROR
+    ensure_daemon_running.assert_not_called()
+    orchestrator.assert_not_called()
+    assert api_core.GlobalSingleton()._active_robot is None
+    assert core_robot._robots == {}
+
+
+def test_connect_robot_conflict_without_archived_code_is_a_generic_error(
+    temp_config_dir, mock_auth_requests, reset_neuracore, mocked_org_id
+):
+    """A 409 without the archived error type gives the generic connect error."""
+    nc.login("test_api_key")
+    mock_auth_requests.post(
+        f"{API_URL}/org/{mocked_org_id}/robots",
+        json={"detail": {"error": "Robot already exists", "status": 409}},
+        status_code=409,
+    )
+
+    with pytest.raises(RobotError, match="Failed to initialize robot"):
+        nc.connect_robot("test_robot")
+
+
 def test_update_robot_name_calls_underlying_and_returns_robot_id(monkeypatch):
     calls: list[tuple] = []
 
     def fake_update_robot_name(
         robot_name: str,
         new_robot_name: str,
-        instance: int = 0,
         shared: bool = False,
     ) -> str:
-        calls.append((robot_name, new_robot_name, instance, shared))
+        calls.append((robot_name, new_robot_name, shared))
         return "robot_id_123"
 
     monkeypatch.setattr(api_core, "_update_robot_name", fake_update_robot_name)
 
-    robot_id = nc.update_robot_name(
-        "old_name_or_id", "new_name", instance=2, shared=True
-    )
+    robot_id = nc.update_robot_name("old_name_or_id", "new_name", shared=True)
 
     assert robot_id == "robot_id_123"
-    assert calls == [("old_name_or_id", "new_name", 2, True)]
+    assert calls == [("old_name_or_id", "new_name", True)]
 
 
 def test_update_robot_name_forwards_arguments(monkeypatch):
     def fake_update_robot_name(
         robot_name: str,
         new_robot_name: str,
-        instance: int = 0,
         shared: bool = False,
     ) -> str:
         return "robot_id_123"
@@ -389,7 +445,10 @@ def test_is_recording_upload_complete_returns_backend_state(
 
     result = api_core.backend_utils.is_recording_upload_complete("recording-123")
 
-    session_factory.assert_called_once_with(retry_read_timeout=True)
+    session_factory.assert_called_once_with(
+        retry_transient=True,
+        retry_read_timeout=True,
+    )
 
     assert result is complete
     session.get.assert_called_once_with(
@@ -436,7 +495,10 @@ def test_is_recording_upload_complete_rejects_invalid_response(
     ):
         api_core.backend_utils.is_recording_upload_complete("recording-123")
 
-    session_factory.assert_called_once_with(retry_read_timeout=True)
+    session_factory.assert_called_once_with(
+        retry_transient=True,
+        retry_read_timeout=True,
+    )
 
 
 def test_stop_recording_forwards_wait_flag_to_robot(monkeypatch) -> None:
@@ -450,7 +512,9 @@ def test_stop_recording_forwards_wait_flag_to_robot(monkeypatch) -> None:
         def get_cloud_recording_id(self) -> str:
             return "rec-123"
 
-        def stop_recording(self, timestamp: float | None = None) -> None:
+        def stop_recording(
+            self, timestamp: float | None = None, tags: list[str] | None = None
+        ) -> None:
             nonlocal stops
             stops += 1
 
@@ -488,7 +552,9 @@ def test_stop_recording_wait_times_out_when_upload_never_completes(
         def get_cloud_recording_id(self) -> str:
             return "rec-123"
 
-        def stop_recording(self, timestamp: float | None = None) -> None:
+        def stop_recording(
+            self, timestamp: float | None = None, tags: list[str] | None = None
+        ) -> None:
             pass
 
     def upload_never_completes(recording_id: str) -> bool:
@@ -588,6 +654,28 @@ def test_recording_lifecycle_passes_microseconds_to_the_daemon(
     assert recording_robot.start_recording.call_args.args[5] == expected_us
     assert recording_robot.stop_recording.call_args.args[2] == expected_us
     assert recording_robot.cancel_recording.call_args.args[2] == expected_us
+
+
+def test_stop_recording_sends_normalized_tags_to_the_daemon(recording_robot) -> None:
+    nc.stop_recording(tags=[" Good Run", "good run", "Edge"])
+
+    assert recording_robot.stop_recording.call_args.args[3] == ["good-run", "edge"]
+
+
+def test_stop_recording_without_tags_sends_an_empty_list(recording_robot) -> None:
+    nc.stop_recording()
+
+    assert recording_robot.stop_recording.call_args.args[3] == []
+
+
+@pytest.mark.parametrize("tags", [["ok", "a,b"], ["  "], "good-run", [None], ["ok", 1]])
+def test_stop_recording_rejects_an_invalid_tag_without_stopping(
+    recording_robot, tags
+) -> None:
+    with pytest.raises(ValueError):
+        nc.stop_recording(tags=tags)
+
+    recording_robot.stop_recording.assert_not_called()
 
 
 def test_start_recording_rejects_a_timestamp_outside_the_microsecond_range(

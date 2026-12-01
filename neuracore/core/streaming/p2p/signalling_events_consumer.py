@@ -5,9 +5,11 @@ connection manager.
 """
 
 import asyncio
+import logging
+from collections.abc import Awaitable, Callable
 from uuid import uuid4
 
-from aiohttp import ClientSession
+from aiohttp import ClientError, ClientSession
 from neuracore_types import (
     HandshakeMessage,
     MessageType,
@@ -17,7 +19,7 @@ from neuracore_types import (
 
 from neuracore.core.auth import Auth, get_auth
 from neuracore.core.config.get_current_org import get_current_org
-from neuracore.core.const import STREAM_API_URL
+from neuracore.core.const import SIGNALLING_URL, STREAM_API_URL
 from neuracore.core.streaming.base_sse_consumer import (
     BaseSSEConsumer,
     EventSourceConfig,
@@ -28,9 +30,16 @@ from neuracore.core.streaming.p2p.base_p2p_connection_manager import (
     ManagerType,
 )
 from neuracore.core.streaming.p2p.enabled_manager import EnabledManager
+from neuracore.core.streaming.p2p.signalling_endpoint import SignallingTarget
+from neuracore.core.streaming.p2p.signalling_session import (
+    LowerEpochError,
+    SignallingSession,
+)
 from neuracore.core.utils.background_coroutine_tracker import BackgroundCoroutineTracker
 
 MAX_QUEUED_MESSAGES = 100
+
+logger = logging.getLogger(__name__)
 
 
 class SignallingEventsConsumer(BaseSSEConsumer):
@@ -49,6 +58,8 @@ class SignallingEventsConsumer(BaseSSEConsumer):
         background_coroutine_tracker: BackgroundCoroutineTracker | None = None,
         client_session: ClientSession | None = None,
         auth: Auth | None = None,
+        signalling_session: SignallingSession | None = None,
+        regions: Callable[[], Awaitable[list[str]]] | None = None,
     ):
         """Initialise the signalling events consumer.
 
@@ -68,6 +79,10 @@ class SignallingEventsConsumer(BaseSSEConsumer):
                 if not provided.
             auth: The auth instance used to connect to the signalling server or
                 defaults to the global auth provider if not provided.
+            signalling_session: In regional mode, the session whose region and
+                token the stream and heartbeats use. None: the legacy service.
+            regions: The organization's signalling regions. A robot session
+                with none uses the legacy service.
         """
         super().__init__(
             loop=loop,
@@ -81,23 +96,159 @@ class SignallingEventsConsumer(BaseSSEConsumer):
         self.connection_managers: dict[str, BaseP2PStreamManager] = {}
         self.message_queue: list[HandshakeMessage] = []
         self.auth = auth or get_auth()
+        self.signalling_session = signalling_session
+        self.regions = regions
+        # Set once the stream knows its service: legacy, or registered.
+        self._decided = asyncio.Event()
+        self._opened = asyncio.Event()
+        self._failed_over = False
+        self.enabled_manager.add_listener(EnabledManager.DISABLED, self._decided.set)
 
     def on_authentication_error(self) -> None:
-        """Propagate terminal authentication failure to the root owner."""
+        """Close this robot's stream, or the orchestrator for the viewer stream."""
+        session = self.signalling_session
+        if session is not None and session.robot_instance is not None:
+            self.close()
+            return
         self.manager_factory.close()
 
-    def get_sse_client_config(self) -> EventSourceConfig:
-        """Used to configure the event client to consume events from the server.
+    async def get_sse_client_config(self) -> EventSourceConfig:
+        """Return the stream configuration; in regional mode, the region's.
 
         Returns:
             the configuration to be used to connect to the client
         """
+        session = self.signalling_session
+        registered = False
+        if (
+            session is not None
+            and session.robot_instance is not None
+            and session.base_url is None
+        ):
+            await self._register_first(session)
+            session = self.signalling_session
+            registered = True
+        self._decided.set()
+        if registered and self._failed_over:
+            # The new region has the registration but not the tracks.
+            self._failed_over = False
+            self.background_tracker.submit_background_coroutine(self._resubmit_tracks())
+        if session is None:
+            return EventSourceConfig(
+                url=f"{STREAM_API_URL}/org/{self.org_id}/signalling/notifications/{self.local_stream_id}",
+                request_options={
+                    "headers": self.auth.get_headers(),
+                },
+            )
         return EventSourceConfig(
-            url=f"{STREAM_API_URL}/org/{self.org_id}/signalling/notifications/{self.local_stream_id}",
-            request_options={
-                "headers": self.auth.get_headers(),
-            },
+            url=f"{self._signalling_url()}/notifications/{self.local_stream_id}",
+            request_options={"headers": await session.headers()},
         )
+
+    async def on_reconnect(self) -> None:
+        """In regional mode, register the robot again and send its tracks.
+
+        The region may have dropped the stream and its tracks meanwhile.
+        """
+        if await self._register_again(fail_over=True):
+            self.background_tracker.submit_background_coroutine(self._resubmit_tracks())
+
+    async def on_close(self, reason: str) -> None:
+        """Log the reason; the stream reconnects.
+
+        Args:
+            reason: Why the region closed the stream.
+        """
+        logger.info(f"Signalling stream closed: {reason}")
+
+    async def on_open(self) -> None:
+        """Mark the stream open: messages to it are delivered."""
+        self._opened.set()
+
+    async def wait_open(self) -> None:
+        """Wait until the stream has opened once."""
+        await self._opened.wait()
+
+    async def endpoint(self) -> tuple[str, dict[str, str]]:
+        """Return this stream's signalling base URL and headers.
+
+        Raises:
+            RuntimeError: If the stream closed before it knew its service.
+        """
+        await self._decided.wait()
+        if self.enabled_manager.is_disabled():
+            raise RuntimeError("signalling stopped")
+        session = self.signalling_session
+        if session is None:
+            return self._signalling_url(), self.auth.get_headers()
+        # Headers first: they wait for a registration that may move the region.
+        headers = await session.headers()
+        return self._signalling_url(), headers
+
+    async def _resubmit_tracks(self) -> None:
+        session = self.signalling_session
+        if session is None or session.robot_id is None:
+            return
+        if session.robot_instance is None:
+            return
+        manager = self.manager_factory.get_manager(
+            type=ManagerType.PROVIDER,
+            robot_id=session.robot_id,
+            robot_instance=session.robot_instance,
+        )
+        await manager.on_stream_resurrected()
+
+    def _signalling_url(self) -> str:
+        session = self.signalling_session
+        if session is None:
+            return f"{STREAM_API_URL}/org/{self.org_id}/signalling"
+        if session.base_url is None:
+            raise RuntimeError("signalling session has no region")
+        return f"{session.base_url}/org/{self.org_id}/signalling"
+
+    async def _register_first(self, session: SignallingSession) -> None:
+        """Register through the shared endpoint, or use legacy without regions."""
+        regions = await self.regions() if self.regions is not None else []
+        if not regions:
+            self.signalling_session = None
+            return
+        try:
+            await session.register(SIGNALLING_URL or regions[0], self.local_stream_id)
+        except LowerEpochError:
+            logger.error(
+                "The region holds this stream at a newer epoch; signalling stops"
+            )
+            self.close()
+            raise
+
+    async def _register_again(self, fail_over: bool = False) -> bool:
+        """Register the robot again; stop if another process holds a newer epoch.
+
+        Returns:
+            Whether the region registered the robot again.
+        """
+        session = self.signalling_session
+        if session is None or session.robot_instance is None:
+            return False
+        if session.base_url is None:
+            return False
+        try:
+            await session.register(session.base_url, self.local_stream_id)
+        except (ClientError, asyncio.TimeoutError):
+            # The region may be down: the next connection goes through the
+            # shared URL. An open stream keeps its region.
+            if fail_over:
+                session.base_url = None
+                self._decided.clear()
+                self._failed_over = True
+            raise
+        except LowerEpochError:
+            logger.error(
+                "The region holds this stream at a newer epoch; signalling stops"
+            )
+            self.close()
+            return False
+        return True
 
     def queue_message(self, message: HandshakeMessage) -> None:
         """Queue a message for a connection we dont have yet.
@@ -138,15 +289,17 @@ class SignallingEventsConsumer(BaseSSEConsumer):
         """Handle heartbeat events by keeping the connection alive."""
         # The response is read within a context manager so the underlying
         # connection is released back to the session pool.
+        base_url, headers = await self.endpoint()
         async with self.client_session.post(
-            f"{STREAM_API_URL}/org/{self.org_id}/signalling/alive/{self.local_stream_id}",
-            headers=self.auth.get_headers(),
+            f"{base_url}/alive/{self.local_stream_id}",
+            headers=headers,
             data="pong",
         ) as raw_response:
             raw_response.raise_for_status()
             response = StreamAliveResponse.model_validate(await raw_response.json())
 
         if response.resurrected:
+            await self._register_again()
             for manager in self.connection_managers.values():
                 if manager.enabled_manager.is_disabled():
                     continue
@@ -179,6 +332,7 @@ class SignallingEventsConsumer(BaseSSEConsumer):
             remote_stream_id=message.from_id,
             connection_id=message.connection_id,
             connection_details=connection_details,
+            target=SignallingTarget(self.local_stream_id, self.endpoint),
         )
 
         @connection_enabled.on(EnabledManager.DISABLED)

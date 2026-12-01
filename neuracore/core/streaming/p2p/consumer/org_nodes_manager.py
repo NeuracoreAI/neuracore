@@ -10,7 +10,7 @@ import json
 import logging
 from collections import defaultdict
 from concurrent.futures import Future
-from typing import TypeAlias
+from typing import Any, TypeAlias
 
 from neuracore_types import (
     AvailableRobot,
@@ -28,6 +28,7 @@ from neuracore_types import (
 from neuracore.core.auth import Auth, get_auth
 from neuracore.core.config.get_current_org import get_current_org
 from neuracore.core.const import STREAM_API_URL
+from neuracore.core.exceptions import AuthenticationError
 from neuracore.core.streaming.base_sse_consumer import (
     BaseSSEConsumer,
     EventSourceConfig,
@@ -36,13 +37,30 @@ from neuracore.core.streaming.event_loop_utils import get_running_loop
 from neuracore.core.streaming.p2p.consumer.client_consumer_stream_manager import (
     ClientConsumerStreamManager,
 )
+from neuracore.core.streaming.p2p.consumer.region_availability_consumer import (
+    RegionAvailabilityConsumer,
+)
+from neuracore.core.streaming.p2p.consumer.regional_availability import (
+    LEGACY_SOURCE,
+    RegionalAvailability,
+    RobotInstanceUnavailableError,
+    connect_to_listed_region,
+)
 from neuracore.core.streaming.p2p.enabled_manager import EnabledManager
+from neuracore.core.streaming.p2p.signalling_events_consumer import (
+    SignallingEventsConsumer,
+)
 from neuracore.core.streaming.p2p.stream_manager_orchestrator import (
     StreamManagerOrchestrator,
 )
 from neuracore.core.utils.background_coroutine_tracker import BackgroundCoroutineTracker
 
 logger = logging.getLogger(__name__)
+
+DROPPED_REGION_KEEP_S = 25.0
+REGIONS_RETRY_MIN_S = 1.0
+REGIONS_RETRY_MAX_S = 30.0
+VIEWER_STREAM_OPEN_TIMEOUT_S = 15.0
 
 
 # Mapping each robot instance to its nodes and a hash over it's connections
@@ -102,10 +120,15 @@ class OrgNodesManager(BaseSSEConsumer):
         self.consumers: dict[RobotInstanceIdentifier, ClientConsumerStreamManager] = {}
 
         self.connections: InstanceConnectionMap = defaultdict(dict)
+        self._pending_connections: dict[tuple[RobotInstanceIdentifier, str], int] = {}
 
         self.last_nodes: InstanceStreamMap = defaultdict(dict)
 
         self.last_update: AvailableRobotCapacityInit | None = None
+        self.availability = RegionalAvailability(keep_seconds=DROPPED_REGION_KEEP_S)
+        self.merged_update: AvailableRobotCapacityInit | None = None
+        self.region_consumers: list[RegionAvailabilityConsumer] = []
+        self.background_tracker.submit_background_coroutine(self._listen_to_regions())
 
         self._logout_listener = self._on_logout
         self.auth.once(Auth.LOGOUT_EVENT, self._logout_listener)
@@ -128,7 +151,7 @@ class OrgNodesManager(BaseSSEConsumer):
         if cached_manager is self:
             _org_node_managers.pop(self.org_id, None)
 
-    def get_sse_client_config(self) -> EventSourceConfig:
+    async def get_sse_client_config(self) -> EventSourceConfig:
         """Used to configure the event client to consume events from the server.
 
         Returns:
@@ -165,7 +188,67 @@ class OrgNodesManager(BaseSSEConsumer):
             logger.warning("Ignoring robot availability update received before init")
             return
 
-        new_nodes = self.get_instance_stream_map(self.last_update)
+        self.availability.apply_init(LEGACY_SOURCE, self.last_update)
+        self._publish()
+
+    async def _listen_to_regions(self) -> None:
+        """Stream every region's robot list, if the organization has regions."""
+        delay = REGIONS_RETRY_MIN_S
+        while True:
+            try:
+                regions = await self.stream_manager_orchestrator.region_endpoints()
+                break
+            except AuthenticationError:
+                return
+            except Exception:
+                logger.warning("Could not list the signalling regions", exc_info=True)
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, REGIONS_RETRY_MAX_S)
+            if self.enabled_manager.is_disabled():
+                return
+        if self.enabled_manager.is_disabled():
+            return
+        for region in regions:
+            self.region_consumers.append(
+                RegionAvailabilityConsumer(
+                    region_url=region,
+                    org_id=self.org_id,
+                    session=self.stream_manager_orchestrator.org_session,
+                    on_event=self._on_region_event,
+                    on_drop=self._on_region_drop,
+                    loop=self.loop,
+                    client_session=self.client_session,
+                    enabled_manager=EnabledManager.derived_manger(
+                        self.enabled_manager, loop=self.loop
+                    ),
+                )
+            )
+
+    def _on_region_event(self, region: str, message_data: str) -> None:
+        """Merge one region's availability event and publish the result."""
+        data = json.loads(message_data)
+        if RobotAvailabilityEventType(data["type"]) == RobotAvailabilityEventType.INIT:
+            self.availability.apply_init(
+                region, AvailableRobotCapacityInit.model_validate(data)
+            )
+        else:
+            self.availability.apply_update(
+                region, AvailableRobotCapacityUpdate.model_validate(data)
+            )
+        self._publish()
+
+    def _on_region_drop(self, region: str) -> None:
+        """Keep the region's robots for a while, then list without them."""
+        self.availability.drop_source(region)
+        if not self.loop.is_closed():
+            self.loop.call_later(DROPPED_REGION_KEEP_S + 0.1, self._publish)
+
+    def _publish(self) -> None:
+        """Apply the merged list to connections and consumers."""
+        if self.enabled_manager.is_disabled():
+            return
+        self.merged_update = self.availability.snapshot()
+        new_nodes = self.get_instance_stream_map(self.merged_update)
         self._apply_stream_changes(self.last_nodes, new_nodes)
         self.last_nodes = new_nodes
 
@@ -265,17 +348,33 @@ class OrgNodesManager(BaseSSEConsumer):
     def _get_last_robot_tracks(
         self, robot_id: str, robot_instance: int
     ) -> AvailableRobotInstance | None:
-        if self.last_update is None:
+        if self.merged_update is None:
             return None
 
         robot = next(
-            (robot for robot in self.last_update.robots if robot.robot_id == robot_id),
+            (
+                robot
+                for robot in self.merged_update.robots
+                if robot.robot_id == robot_id
+            ),
             None,
         )
         if robot is None:
             return None
 
-        return robot.instances.get(robot_instance, None)
+        instance = robot.instances.get(robot_instance, None)
+        if instance is None:
+            return None
+        own_stream_ids = self.stream_manager_orchestrator.own_stream_ids()
+        return instance.model_copy(
+            update={
+                "tracks": {
+                    stream_id: tracks
+                    for stream_id, tracks in instance.tracks.items()
+                    if stream_id not in own_stream_ids
+                }
+            }
+        )
 
     def get_robot_consumer(
         self, robot_id: str, robot_instance: int
@@ -333,16 +432,14 @@ class OrgNodesManager(BaseSSEConsumer):
         Returns:
             InstanceStreamMap: a mapping from each robot to its set of stream ids.
         """
-        local_stream_id = (
-            self.stream_manager_orchestrator.signalling_consumer.local_stream_id
-        )
+        own_stream_ids = self.stream_manager_orchestrator.own_stream_ids()
 
         instance_stream_map: InstanceStreamMap = defaultdict(dict)
         for robot in update.robots:
             for instance in robot.instances.values():
                 nodes = {}
                 for steam_id, track_list in instance.tracks.items():
-                    if steam_id == local_stream_id:
+                    if steam_id in own_stream_ids:
                         continue
                     track_hash = hash(tuple(sorted(track.id for track in track_list)))
                     nodes[steam_id] = track_hash
@@ -361,6 +458,36 @@ class OrgNodesManager(BaseSSEConsumer):
         manager: ClientConsumerStreamManager,
         connection_request: OpenConnectionRequest,
     ) -> None:
+        """Create a new connection, unless one is already opening for these tracks.
+
+        Args:
+            track_hash: a hash over the tracks this connection is setup to handle.
+            manager: the consumer manager that will be responsible for this new
+                connection.
+            connection_request: the details of the connection to be opened.
+        """
+        pending_key = (
+            RobotInstanceIdentifier(
+                robot_id=connection_request.robot_id,
+                robot_instance=connection_request.robot_instance,
+            ),
+            connection_request.to_id,
+        )
+        if self._pending_connections.get(pending_key) == track_hash:
+            return
+        self._pending_connections[pending_key] = track_hash
+        try:
+            await self._open_new_connection(track_hash, manager, connection_request)
+        finally:
+            if self._pending_connections.get(pending_key) == track_hash:
+                del self._pending_connections[pending_key]
+
+    async def _open_new_connection(
+        self,
+        track_hash: int,
+        manager: ClientConsumerStreamManager,
+        connection_request: OpenConnectionRequest,
+    ) -> None:
         """Create a new connection for a specific robot instance.
 
         Requests a connection from the signalling server and registers it with
@@ -372,16 +499,50 @@ class OrgNodesManager(BaseSSEConsumer):
                 connection.
             connection_request: the details of the connection to be opened.
         """
-        # The response is read within a context manager so the underlying
-        # connection is released back to the session pool.
-        async with self.client_session.post(
-            url=f"{STREAM_API_URL}/org/{self.org_id}/signalling/connection?signature=temp",
-            json=connection_request.model_dump(mode="json"),
-            headers=self.auth.get_headers(),
-        ) as response:
-            response.raise_for_status()
-            connection_message = HandshakeMessage.model_validate(await response.json())
+        orchestrator = self.stream_manager_orchestrator
+        used: list[SignallingEventsConsumer] = []
+
+        async def open_connection(owner: str) -> tuple[int, dict[str, Any]]:
+            signalling_consumer = (
+                orchestrator.signalling_consumer
+                if owner == LEGACY_SOURCE
+                else orchestrator.viewer_consumer(owner, connection_request.robot_id)
+            )
+            used[:] = [signalling_consumer]
+            if owner != LEGACY_SOURCE:
+                # The robot's first offer would be lost on a stream not open yet.
+                await asyncio.wait_for(
+                    signalling_consumer.wait_open(), VIEWER_STREAM_OPEN_TIMEOUT_S
+                )
+            base_url, headers = await signalling_consumer.endpoint()
+            request = connection_request.model_copy(
+                update={"from_id": signalling_consumer.local_stream_id}
+            )
+            # Read within a context manager, which releases the connection.
+            async with self.client_session.post(
+                url=f"{base_url}/connection?signature=temp",
+                json=request.model_dump(mode="json"),
+                headers=headers,
+            ) as response:
+                body = await response.json(content_type=None)
+                return response.status, body if isinstance(body, dict) else {}
+
+        try:
+            status, body = await connect_to_listed_region(
+                self.availability,
+                connection_request.robot_id,
+                connection_request.robot_instance,
+                connection_request.to_id,
+                open_connection,
+            )
+        except RobotInstanceUnavailableError:
+            logger.info("Robot %s is no longer listed", connection_request.robot_id)
+            return
+        if status != 200:
+            raise RuntimeError(f"signalling refused the connection: {status} {body}")
+        connection_message = HandshakeMessage.model_validate(body)
         assert connection_message.type == MessageType.OPEN_CONNECTION
+        (signalling_consumer,) = used
 
         robot_identifier = RobotInstanceIdentifier(
             robot_id=connection_request.robot_id,
@@ -401,8 +562,6 @@ class OrgNodesManager(BaseSSEConsumer):
             connection_message.connection_id,
             track_hash,
         )
-
-        signalling_consumer = self.stream_manager_orchestrator.signalling_consumer
 
         connection_enabled = await signalling_consumer.create_new_connection(
             message=connection_message, manager=manager
@@ -502,6 +661,8 @@ class OrgNodesManager(BaseSSEConsumer):
 
         self.consumers[key].close()
         del self.consumers[key]
+        if not any(other.robot_id == robot_id for other in self.consumers):
+            self.stream_manager_orchestrator.close_viewer_consumers(robot_id)
 
     async def close_robot_consumers(self) -> None:
         """Close all active peer-to-peer connections for this org."""
@@ -514,13 +675,18 @@ class OrgNodesManager(BaseSSEConsumer):
         and cleans up resources.
         """
         super()._on_close()
+        for region_consumer in self.region_consumers:
+            region_consumer.close()
+        self.region_consumers.clear()
         for robot_consumer in self.consumers.values():
             robot_consumer.close()
 
         self.consumers.clear()
         self.connections.clear()
+        self._pending_connections.clear()
         self.last_nodes.clear()
         self.last_update = None
+        self.merged_update = None
         self._remove_logout_listener()
         if not self.loop.is_closed():
             self.loop.call_soon_threadsafe(

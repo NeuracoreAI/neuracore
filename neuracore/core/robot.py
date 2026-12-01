@@ -14,7 +14,7 @@ import xml.etree.ElementTree as ET
 import zipfile
 from collections import defaultdict
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import TYPE_CHECKING
 
 import requests
@@ -22,14 +22,19 @@ from neuracore_types import DataType, RobotInstanceIdentifier
 
 from neuracore.core.config.get_current_org import get_current_org
 from neuracore.core.streaming.data_stream import DataStream
-from neuracore.core.utils.http_errors import extract_error_detail
+from neuracore.core.utils.http_errors import extract_error_detail, extract_error_type
 from neuracore.core.utils.http_session import thread_local_session
 from neuracore.core.utils.timestamp_utils import resolve_timestamp_us
 from neuracore.data_daemon import bridge as recording_context
 
 from .auth import Auth, get_auth
 from .const import API_URL, MAX_DATA_STREAMS
-from .exceptions import AuthenticationError, RobotError, ValidationError
+from .exceptions import (
+    AuthenticationError,
+    RobotArchivedError,
+    RobotError,
+    ValidationError,
+)
 
 if TYPE_CHECKING:
     from neuracore.api.logging import JointStreamBinding, ResolvedJointGroup
@@ -38,6 +43,12 @@ logger = logging.getLogger(__name__)
 DaemonRecordingContext = recording_context.RecordingContext
 
 _ROBOTS_LIST_PAGE_SIZE = 30
+_ROBOT_ARCHIVED_ERROR_TYPE = "ROBOT_ARCHIVED"
+_ROBOT_ARCHIVED_MESSAGE = (
+    "Robot '{robot_name}' is archived. Unarchive it on the Archived Robots "
+    "page of the Neuracore dashboard, then connect again."
+)
+_SUPPORTED_MESH_EXTENSIONS = (".stl", ".dae")
 
 
 @dataclass
@@ -99,7 +110,8 @@ class Robot:
 
         Raises:
             ValidationError: If both URDF and MJCF paths are provided,
-                if files don't exist, or if file extensions are incorrect.
+                if files don't exist, if file extensions are incorrect,
+                or if a URDF visual mesh has an unsupported format.
             ImportError: If MJCF conversion is requested but mujoco is not available.
         """
         self.name = robot_name
@@ -131,6 +143,7 @@ class Robot:
                 raise ValidationError(f"URDF file not found: {urdf_path}")
             if not urdf_path.lower().endswith(".urdf"):
                 raise ValidationError("URDF file must have .urdf extension.")
+            self._check_mesh_formats()
         elif mjcf_path:
             mjcf_abs_path = Path(mjcf_path).expanduser().resolve()
 
@@ -171,7 +184,8 @@ class Robot:
         or recording.
 
         Raises:
-            RobotError: If not authenticated or if server communication fails.
+            RobotError: If not authenticated, if the robot is archived or if
+                server communication fails.
             ConfigError: If there is an error trying to get the current org
         """
         if not self._auth.is_authenticated:
@@ -213,6 +227,13 @@ class Robot:
                 raise RobotError(
                     "Unauthorised: no organisation selected. "
                     "Run `neuracore select-org` and try again."
+                )
+            if (
+                e.response is not None
+                and extract_error_type(e.response) == _ROBOT_ARCHIVED_ERROR_TYPE
+            ):
+                raise RobotArchivedError(
+                    _ROBOT_ARCHIVED_MESSAGE.format(robot_name=self.name)
                 )
             raise RobotError(f"Failed to initialize robot: {str(e)}")
         except requests.exceptions.RequestException as e:
@@ -291,6 +312,7 @@ class Robot:
         self,
         recording_id: str | None = None,
         timestamp: float | None = None,
+        tags: list[str] | None = None,
     ) -> None:
         """Stop an active recording session.
 
@@ -304,6 +326,8 @@ class Robot:
                 stop, matching the ``log_*`` methods. It is the reported stop
                 time, not the window's upper bound, which the daemon takes from
                 the publish stamp at the send.
+            tags: Normalized user tag names for the recording, which the daemon
+                sends to the backend with the stop.
 
         Raises:
             RobotError: If the robot is not initialized.
@@ -315,18 +339,19 @@ class Robot:
             raise RobotError("Robot not initialized. Call init() first.")
 
         # The gate closes inside the notify, not here.
-        self._notify_daemon_of_stop(recording_id, timestamp_us=timestamp_us)
+        self._notify_daemon_of_stop(recording_id, timestamp_us=timestamp_us, tags=tags)
 
     def _notify_daemon_of_stop(
         self,
         recording_id: str | None,
         timestamp_us: int,
+        tags: list[str] | None = None,
     ) -> None:
         """Send the recording-stopped IPC message to the daemon."""
         try:
             context = self._get_daemon_recording_context()
             try:
-                context.stop_recording(timestamp_us=timestamp_us)
+                context.stop_recording(timestamp_us=timestamp_us, tags=tags)
             finally:
                 # Runs even if the notify failed.
                 context.flush_source()
@@ -495,6 +520,28 @@ class Robot:
 
         # Create the files dict with the ZIP data
         return {"robot_package": ("robot_package.zip", zip_data, "application/zip")}
+
+    def _check_mesh_formats(self) -> None:
+        """Check that every URDF visual mesh uses a supported file format.
+
+        Raises:
+            ValidationError: If a visual mesh filename has an unsupported extension.
+        """
+        unsupported_filenames: list[str] = []
+        for mesh in self._load_urdf().findall(".//visual//mesh"):
+            filename = mesh.get("filename")
+            if not filename or filename in unsupported_filenames:
+                continue
+            extension = PureWindowsPath(filename).suffix.lower()
+            if extension not in _SUPPORTED_MESH_EXTENSIONS:
+                unsupported_filenames.append(filename)
+        if unsupported_filenames:
+            raise ValidationError(
+                "URDF has unsupported visual mesh formats: "
+                f"{', '.join(unsupported_filenames)}\n"
+                "Convert these meshes to one of: "
+                f"{', '.join(_SUPPORTED_MESH_EXTENSIONS)}"
+            )
 
     def _load_urdf(self) -> ET.Element:
         """Load the URDF contents either from disk or by downloading the package.
@@ -795,19 +842,28 @@ class Robot:
         Archiving hides the robot from the default robots list while keeping the
         robot record and URDF package so recordings can still be visualized.
 
+        Unarchiving works before init(), because the server refuses to connect
+        to an archived robot: the robot is then found by name among the
+        archived robots.
+
         Args:
             archived: True to archive, False to unarchive.
 
         Raises:
-            RobotError: If the robot has not been initialized or the server
-                rejects the update.
+            RobotError: If archiving a robot that has not been initialized, if
+                no archived robot has this name, or if the server rejects the
+                update.
         """
-        if self.id is None:
+        if self.id is not None:
+            robot_id = self.id
+        elif archived:
             raise RobotError("Robot not initialized. Call init() first.")
+        else:
+            robot_id = self._archived_robot_id()
         try:
             session = thread_local_session()
             response = session.put(
-                f"{API_URL}/org/{self.org_id}/robots/{self.id}/archive",
+                f"{API_URL}/org/{self.org_id}/robots/{robot_id}/archive",
                 json={"archived": archived},
                 params={"is_shared": str(self.shared).lower()},
                 headers=self._auth.get_headers(),
@@ -825,6 +881,20 @@ class Robot:
                 detail = extract_error_detail(e.response)
             action = "archive" if archived else "unarchive"
             raise RobotError(f"Failed to {action} robot: {detail or str(e)}")
+
+    def _archived_robot_id(self) -> str:
+        """Find the ID of the archived robot with this robot's name.
+
+        Raises:
+            RobotError: If no archived robot has this name.
+        """
+        archived_robots = list_organization_robots(
+            self.org_id, is_shared=self.shared, mode="archived"
+        )
+        for robot in archived_robots:
+            if robot["name"] == self.name:
+                return robot["id"]
+        raise RobotError(f"No archived robot is named '{self.name}'.")
 
     def list_instance_ids(self) -> list[int]:
         """Return registered instance IDs for this robot.
@@ -1014,15 +1084,13 @@ def _update_local_robot_name_cache(robot_id: str, new_robot_name: str) -> None:
 def update_robot_name(
     robot_key: str,
     new_robot_name: str,
-    instance: int = 0,
     shared: bool = False,
 ) -> str:
     """Update a robot's name on the server.
 
     Args:
-        robot_key: Robot old name or ID to update.
+        robot_key: Robot ID, or name of a robot connected in this session.
         new_robot_name: New display name to set.
-        instance: Robot instance to associate with the update.
         shared: Whether the robot is shared/open-source.
 
     Returns:
@@ -1046,9 +1114,10 @@ def update_robot_name(
     robot_id = _robot_name_id_mapping.get(robot_key, robot_key)
     try:
         session = thread_local_session()
-        response = session.post(
-            f"{API_URL}/org/{resolved_org_id}/robots?is_shared={shared}&robot_id={robot_id}",
-            json={"name": new_robot_name, "instance": instance},
+        response = session.put(
+            f"{API_URL}/org/{resolved_org_id}/robots/{robot_id}/name",
+            json={"name": new_robot_name},
+            params={"is_shared": str(shared).lower()},
             headers=get_auth().get_headers(),
         )
         response.raise_for_status()
@@ -1058,7 +1127,10 @@ def update_robot_name(
             "please check your internet connection and try again."
         )
     except requests.exceptions.RequestException as e:
-        raise RobotError(f"Failed to update robot name: {str(e)}")
+        detail = None
+        if e.response is not None:
+            detail = extract_error_detail(e.response)
+        raise RobotError(f"Failed to update robot name: {detail or str(e)}")
     _update_local_robot_name_cache(robot_id, new_robot_name)
     return robot_id
 

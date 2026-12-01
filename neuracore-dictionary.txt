@@ -91,6 +91,7 @@ concatenator
 concats
 condim
 condvar
+conftest
 connectionstatechange
 Conq
 conq
@@ -445,6 +446,7 @@ quadprog
 qvel
 Qwen
 randn
+randomblob
 randperm
 rawvideo
 rclpy
@@ -636,3 +638,4 @@ yourdfpy
 ZBWs
 zerolatency
 znear
+zstd
