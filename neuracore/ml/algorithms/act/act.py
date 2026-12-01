@@ -63,13 +63,6 @@ RESNET_STD = [0.229, 0.224, 0.225]
 # weight is exact down to a ~2% positive rate.
 MAX_DONE_POS_WEIGHT = 50.0
 
-_ACTION_OUTPUT_DATA_TYPES = frozenset({
-    DataType.JOINT_TARGET_POSITIONS,
-    DataType.JOINT_POSITIONS,
-    DataType.PARALLEL_GRIPPER_TARGET_OPEN_AMOUNTS,
-    DataType.PARALLEL_GRIPPER_OPEN_AMOUNTS,
-})
-
 
 class ACT(NeuracoreModel):
     """Implementation of ACT (Action Chunking Transformer) model.
@@ -209,7 +202,7 @@ class ACT(NeuracoreModel):
         self.action_output_data_types = [
             data_type
             for data_type in self.ordered_output_data_types
-            if data_type in _ACTION_OUTPUT_DATA_TYPES
+            if data_type != DataType.DONE
         ]
         if not self.action_output_data_types:
             raise ValueError(
