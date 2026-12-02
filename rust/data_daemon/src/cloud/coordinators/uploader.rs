@@ -2391,7 +2391,7 @@ mod tests {
 #[cfg(test)]
 mod multipart_tests {
     use super::*;
-    use crate::api::auth::StaticAuthProvider;
+    use crate::api::auth::{AuthError, AuthProvider, StaticAuthProvider};
     use crate::api::client::ApiClientOptions;
     use crate::state::store::{NewRecording, TraceUpdate};
     use crate::state::{
@@ -2401,6 +2401,7 @@ mod multipart_tests {
     use crate::storage::paths::{LOSSY_VIDEO_FILENAME, TRACE_JSON_FILENAME};
     use base64::engine::general_purpose::STANDARD as BASE64;
     use base64::Engine;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
     use tempfile::TempDir;
     use tokio::sync::mpsc;
@@ -2969,6 +2970,258 @@ mod multipart_tests {
             .is_empty());
     }
 
+    #[tokio::test]
+    async fn the_crc_is_read_from_the_complete_header_or_body() {
+        let payload = b"payload";
+        let crc32c = crc_base64(payload);
+        let responses = [
+            (
+                "header",
+                ResponseTemplate::new(200)
+                    .insert_header("x-amz-checksum-crc32c", crc32c.as_str())
+                    .set_body_string("<CompleteMultipartUploadResult/>"),
+            ),
+            (
+                "body",
+                ResponseTemplate::new(200).set_body_string(format!(
+                    "<CompleteMultipartUploadResult><ChecksumCRC32C>{crc32c}</ChecksumCRC32C>\
+                     </CompleteMultipartUploadResult>"
+                )),
+            ),
+        ];
+        for (label, response) in responses {
+            let server = MockServer::start().await;
+            mount_parts_route(&server).await;
+            mount_part_store(&server).await;
+            Mock::given(method("POST"))
+                .and(path("/complete/upload-1"))
+                .respond_with(response)
+                .mount(&server)
+                .await;
+            let (store, tempdir) = open_store().await;
+            let recordings_root = tempdir.path().join("recordings");
+            seed_json_trace(&server, &store, &recordings_root, payload, 16 * 1024 * 1024).await;
+
+            let (trace, completion) = upload_trace(&server, &store, recordings_root).await;
+
+            assert_eq!(trace.upload_status, TraceUploadStatus::Uploaded, "{label}");
+            assert!(completion.is_some(), "{label}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_complete_without_a_valid_crc_restarts_the_trace_uploads() {
+        let responses = [
+            (
+                "no CRC",
+                ResponseTemplate::new(200).set_body_string("<CompleteMultipartUploadResult/>"),
+            ),
+            (
+                "malformed CRC",
+                ResponseTemplate::new(200)
+                    .insert_header("x-amz-checksum-crc32c", "AAAA")
+                    .set_body_string("<CompleteMultipartUploadResult/>"),
+            ),
+        ];
+        for (label, response) in responses {
+            let server = MockServer::start().await;
+            mount_parts_route(&server).await;
+            mount_part_store(&server).await;
+            Mock::given(method("POST"))
+                .and(path("/complete/upload-1"))
+                .respond_with(response)
+                .expect(1)
+                .mount(&server)
+                .await;
+            let (store, tempdir) = open_store().await;
+            let recordings_root = tempdir.path().join("recordings");
+            seed_json_trace(
+                &server,
+                &store,
+                &recordings_root,
+                b"payload",
+                16 * 1024 * 1024,
+            )
+            .await;
+
+            let (trace, completion) = upload_trace(&server, &store, recordings_root).await;
+
+            assert_restarted(&store, &trace).await;
+            assert!(completion.is_none(), "{label}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_complete_with_an_error_body_marks_trace_retrying() {
+        let server = MockServer::start().await;
+        mount_parts_route(&server).await;
+        mount_part_store(&server).await;
+        Mock::given(method("POST"))
+            .and(path("/complete/upload-1"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("x-amz-checksum-crc32c", crc_base64(b"payload"))
+                    .set_body_string("<Error><Code>InternalError</Code></Error>"),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let (store, tempdir) = open_store().await;
+        let recordings_root = tempdir.path().join("recordings");
+        seed_json_trace(
+            &server,
+            &store,
+            &recordings_root,
+            b"payload",
+            16 * 1024 * 1024,
+        )
+        .await;
+
+        let (trace, completion) = upload_trace(&server, &store, recordings_root).await;
+
+        assert_eq!(trace.upload_status, TraceUploadStatus::Retrying);
+        assert!(completion.is_none());
+        assert_eq!(
+            store
+                .get_uploaded_parts("trace-1", JSON_FILEPATH)
+                .await
+                .unwrap()
+                .len(),
+            1,
+            "the saved part is kept"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_transient_complete_failure_is_retried() {
+        let server = MockServer::start().await;
+        mount_parts_route(&server).await;
+        mount_part_store(&server).await;
+        Mock::given(method("POST"))
+            .and(path("/complete/upload-1"))
+            .respond_with(ResponseTemplate::new(503))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        mount_complete(&server, "upload-1", b"payload").await;
+        let (store, tempdir) = open_store().await;
+        let recordings_root = tempdir.path().join("recordings");
+        seed_json_trace(
+            &server,
+            &store,
+            &recordings_root,
+            b"payload",
+            16 * 1024 * 1024,
+        )
+        .await;
+
+        let (trace, completion) = upload_trace(&server, &store, recordings_root).await;
+
+        assert_eq!(trace.upload_status, TraceUploadStatus::Uploaded);
+        assert_eq!(complete_requests(&server).await.len(), 2);
+        assert_eq!(part_puts(&server).await, ["/part/upload-1/1"]);
+        assert!(completion.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_complete_of_a_missing_upload_sends_the_trace_back_to_registration() {
+        for code in ["NoSuchUpload", "NoSuchPart"] {
+            let server = MockServer::start().await;
+            mount_parts_route(&server).await;
+            mount_part_store(&server).await;
+            Mock::given(method("POST"))
+                .and(path("/complete/upload-1"))
+                .respond_with(
+                    ResponseTemplate::new(404)
+                        .set_body_string(format!("<Error><Code>{code}</Code></Error>")),
+                )
+                .expect(1)
+                .mount(&server)
+                .await;
+            let (store, tempdir) = open_store().await;
+            let recordings_root = tempdir.path().join("recordings");
+            seed_json_trace(
+                &server,
+                &store,
+                &recordings_root,
+                b"payload",
+                16 * 1024 * 1024,
+            )
+            .await;
+
+            let (trace, completion) = upload_trace(&server, &store, recordings_root).await;
+
+            assert_restarted(&store, &trace).await;
+            assert!(completion.is_none(), "{code}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_expired_part_url_is_fetched_again() {
+        let gcs_expired_token = ResponseTemplate::new(400).set_body_string(
+            "<Error><Code>ExpiredToken</Code><Message>The provided token has expired.</Message></Error>",
+        );
+        for expired in [ResponseTemplate::new(403), gcs_expired_token] {
+            let server = MockServer::start().await;
+            mount_parts_route(&server).await;
+            Mock::given(method("PUT"))
+                .and(path("/part/upload-1/1"))
+                .respond_with(expired)
+                .up_to_n_times(1)
+                .mount(&server)
+                .await;
+            mount_part_store(&server).await;
+            mount_complete(&server, "upload-1", b"payload").await;
+            let (store, tempdir) = open_store().await;
+            let recordings_root = tempdir.path().join("recordings");
+            seed_json_trace(
+                &server,
+                &store,
+                &recordings_root,
+                b"payload",
+                16 * 1024 * 1024,
+            )
+            .await;
+
+            let (trace, _) = upload_trace(&server, &store, recordings_root).await;
+
+            assert_eq!(trace.upload_status, TraceUploadStatus::Uploaded);
+            assert_eq!(
+                part_puts(&server).await,
+                ["/part/upload-1/1", "/part/upload-1/1"]
+            );
+            let parts_requests = server
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .filter(|request| request.url.path() == PARTS_ROUTE)
+                .count();
+            assert_eq!(parts_requests, 2, "the expired URL fetches fresh URLs");
+        }
+    }
+
+    /// Seed `trace-1` whose `trace.json` holds `contents` and uploads as
+    /// `upload-1`, with the registration URL of part 1 on `server`.
+    async fn seed_json_trace_with_registration_url(
+        server: &MockServer,
+        store: &SqliteStateStore,
+        recordings_root: &std::path::Path,
+        contents: &[u8],
+        part_size_bytes: u64,
+    ) {
+        let mut registered = upload(server, "upload-1", part_size_bytes);
+        registered.active_part_url = Some(format!("{}/part/upload-1/1", server.uri()));
+        seed_trace(
+            store,
+            recordings_root,
+            ("JOINT_POSITIONS", "arm"),
+            &MultipartUploads::from([(JSON_FILEPATH.to_string(), registered)]),
+            &[(TRACE_JSON_FILENAME, contents)],
+        )
+        .await;
+    }
+
     /// Bodies of the parts requests `server` received, in order.
     async fn parts_requests(server: &MockServer) -> Vec<serde_json::Value> {
         server
@@ -2979,5 +3232,697 @@ mod multipart_tests {
             .filter(|request| request.url.path() == PARTS_ROUTE)
             .map(|request| serde_json::from_slice(&request.body).unwrap())
             .collect()
+    }
+
+    #[tokio::test]
+    async fn a_one_part_file_uploads_through_its_registration_url() {
+        let server = MockServer::start().await;
+        mount_parts_route(&server).await;
+        mount_part_store(&server).await;
+        mount_complete(&server, "upload-1", b"payload").await;
+        let (store, tempdir) = open_store().await;
+        let recordings_root = tempdir.path().join("recordings");
+        let payload = b"payload";
+        seed_json_trace_with_registration_url(
+            &server,
+            &store,
+            &recordings_root,
+            payload,
+            16 * 1024 * 1024,
+        )
+        .await;
+
+        let (trace, completion) = upload_trace(&server, &store, recordings_root).await;
+
+        assert_eq!(trace.upload_status, TraceUploadStatus::Uploaded);
+        assert_eq!(part_puts(&server).await, ["/part/upload-1/1"]);
+        assert!(parts_requests(&server).await.is_empty());
+        let stored = &store.get_trace_uploads("trace-1").await.unwrap()[JSON_FILEPATH];
+        assert!(stored.completed);
+        assert_eq!(stored.active_part_url, None, "the used URL is dropped");
+        assert!(completion.is_some());
+    }
+
+    #[tokio::test]
+    async fn parts_after_the_registration_url_come_from_the_parts_route() {
+        let server = MockServer::start().await;
+        mount_parts_route(&server).await;
+        mount_part_store(&server).await;
+        mount_complete(&server, "upload-1", b"ten bytes!").await;
+        let (store, tempdir) = open_store().await;
+        let recordings_root = tempdir.path().join("recordings");
+        seed_json_trace_with_registration_url(&server, &store, &recordings_root, b"ten bytes!", 4)
+            .await;
+
+        let (trace, _) = upload_trace(&server, &store, recordings_root).await;
+
+        assert_eq!(trace.upload_status, TraceUploadStatus::Uploaded);
+        assert_eq!(
+            part_puts(&server).await,
+            ["/part/upload-1/1", "/part/upload-1/2", "/part/upload-1/3"]
+        );
+        let requests = parts_requests(&server).await;
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            requests[0]["uploads"][0]["part_numbers"],
+            serde_json::json!([2, 3])
+        );
+    }
+
+    #[tokio::test]
+    async fn a_registration_url_of_a_missing_upload_sends_the_trace_back_to_registration() {
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .and(path_regex("^/part/"))
+            .respond_with(ResponseTemplate::new(404).set_body_string("NoSuchUpload"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path(PARTS_ROUTE))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "uploads": [],
+                "missing_upload_ids": ["upload-1"]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let (store, tempdir) = open_store().await;
+        let recordings_root = tempdir.path().join("recordings");
+        seed_json_trace_with_registration_url(
+            &server,
+            &store,
+            &recordings_root,
+            b"payload",
+            16 * 1024 * 1024,
+        )
+        .await;
+        store
+            .update_trace(
+                "trace-1",
+                TraceUpdate {
+                    registration_status: Some(TraceRegistrationStatus::Registered),
+                    ..TraceUpdate::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        let (trace, completion) = upload_trace(&server, &store, recordings_root).await;
+
+        assert_eq!(trace.registration_status, TraceRegistrationStatus::Pending);
+        assert!(
+            store.get_trace_uploads("trace-1").await.unwrap().is_empty(),
+            "the old uploads are cleared"
+        );
+        assert!(completion.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_missing_upload_sends_the_trace_back_to_registration() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path(PARTS_ROUTE))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "uploads": [],
+                "missing_upload_ids": ["upload-1"]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let (store, tempdir) = open_store().await;
+        let recordings_root = tempdir.path().join("recordings");
+        seed_json_trace(
+            &server,
+            &store,
+            &recordings_root,
+            b"payload",
+            16 * 1024 * 1024,
+        )
+        .await;
+        store
+            .update_trace(
+                "trace-1",
+                TraceUpdate {
+                    registration_status: Some(TraceRegistrationStatus::Registered),
+                    ..TraceUpdate::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        let (trace, completion) = upload_trace(&server, &store, recordings_root).await;
+
+        assert_eq!(trace.registration_status, TraceRegistrationStatus::Pending);
+        assert_eq!(trace.upload_status, TraceUploadStatus::Pending);
+        assert!(
+            store.get_trace_uploads("trace-1").await.unwrap().is_empty(),
+            "the old uploads are cleared"
+        );
+        assert!(completion.is_none());
+        assert!(part_puts(&server).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_file_needing_more_than_10000_parts_fails_the_trace() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path(PARTS_ROUTE))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let (store, tempdir) = open_store().await;
+        let recordings_root = tempdir.path().join("recordings");
+        seed_json_trace(&server, &store, &recordings_root, &[b'x'; 10_001], 1).await;
+
+        let (trace, completion) = upload_trace(&server, &store, recordings_root).await;
+
+        assert_eq!(trace.upload_status, TraceUploadStatus::Failed);
+        assert!(
+            trace
+                .error_message
+                .as_deref()
+                .is_some_and(|message| message.contains("10001 parts")),
+            "the error names the part count: {:?}",
+            trace.error_message
+        );
+        assert!(completion.is_none());
+    }
+
+    #[tokio::test]
+    async fn transient_5xx_part_is_retried_then_uploaded() {
+        let server = MockServer::start().await;
+        mount_parts_route(&server).await;
+        Mock::given(method("PUT"))
+            .and(path_regex("^/part/"))
+            .respond_with(ResponseTemplate::new(503))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        mount_part_store(&server).await;
+        mount_complete(&server, "upload-1", b"transient-ok").await;
+        let (store, tempdir) = open_store().await;
+        let recordings_root = tempdir.path().join("recordings");
+        seed_json_trace(
+            &server,
+            &store,
+            &recordings_root,
+            b"transient-ok",
+            16 * 1024 * 1024,
+        )
+        .await;
+
+        let (trace, _) = upload_trace(&server, &store, recordings_root).await;
+
+        assert_eq!(trace.upload_status, TraceUploadStatus::Uploaded);
+    }
+
+    #[tokio::test]
+    async fn hard_4xx_part_error_rolls_trace_to_retrying() {
+        let server = MockServer::start().await;
+        mount_parts_route(&server).await;
+        Mock::given(method("PUT"))
+            .and(path_regex("^/part/"))
+            .respond_with(ResponseTemplate::new(400).set_body_string("bad request"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let (store, tempdir) = open_store().await;
+        let recordings_root = tempdir.path().join("recordings");
+        seed_json_trace(
+            &server,
+            &store,
+            &recordings_root,
+            b"hard-error",
+            16 * 1024 * 1024,
+        )
+        .await;
+
+        let (trace, completion) = upload_trace(&server, &store, recordings_root).await;
+
+        assert_eq!(trace.upload_status, TraceUploadStatus::Retrying);
+        assert!(completion.is_none());
+    }
+
+    #[tokio::test]
+    async fn every_transient_part_status_is_retried_then_uploaded() {
+        let request_timeout = ResponseTemplate::new(400)
+            .set_body_string("<Error><Code>RequestTimeout</Code></Error>");
+        let mut statuses = vec![("400 RequestTimeout".to_string(), request_timeout)];
+        for status in [408, 429, 500, 502, 503, 504] {
+            statuses.push((status.to_string(), ResponseTemplate::new(status)));
+        }
+        for (status, response) in statuses {
+            let server = MockServer::start().await;
+            mount_parts_route(&server).await;
+            Mock::given(method("PUT"))
+                .and(path_regex("^/part/"))
+                .respond_with(response)
+                .up_to_n_times(1)
+                .mount(&server)
+                .await;
+            mount_part_store(&server).await;
+            mount_complete(&server, "upload-1", b"transient-ok").await;
+            let (store, tempdir) = open_store().await;
+            let recordings_root = tempdir.path().join("recordings");
+            seed_json_trace(
+                &server,
+                &store,
+                &recordings_root,
+                b"transient-ok",
+                16 * 1024 * 1024,
+            )
+            .await;
+
+            let (trace, _) = upload_trace(&server, &store, recordings_root).await;
+
+            assert_eq!(
+                trace.upload_status,
+                TraceUploadStatus::Uploaded,
+                "status {status}"
+            );
+            assert_eq!(
+                part_puts(&server).await,
+                ["/part/upload-1/1", "/part/upload-1/1"],
+                "status {status} retries the same part"
+            );
+            assert_eq!(
+                parts_requests(&server).await.len(),
+                1,
+                "status {status} keeps the part URL"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn every_expired_url_signal_fetches_fresh_part_urls_then_uploads() {
+        let mut signals = vec![
+            ("403".to_string(), ResponseTemplate::new(403)),
+            ("404".to_string(), ResponseTemplate::new(404)),
+        ];
+        for (label, body) in [
+            (
+                "400 ExpiredToken",
+                "<Error><Code>ExpiredToken</Code></Error>",
+            ),
+            (
+                "400 Request has expired",
+                "<Error><Code>AccessDenied</Code><Message>Request has expired</Message></Error>",
+            ),
+        ] {
+            signals.push((
+                label.to_string(),
+                ResponseTemplate::new(400).set_body_string(body),
+            ));
+        }
+        for (label, expired) in signals {
+            let server = MockServer::start().await;
+            mount_parts_route(&server).await;
+            Mock::given(method("PUT"))
+                .and(path("/part/upload-1/1"))
+                .respond_with(expired)
+                .up_to_n_times(1)
+                .mount(&server)
+                .await;
+            mount_part_store(&server).await;
+            mount_complete(&server, "upload-1", b"payload").await;
+            let (store, tempdir) = open_store().await;
+            let recordings_root = tempdir.path().join("recordings");
+            seed_json_trace(
+                &server,
+                &store,
+                &recordings_root,
+                b"payload",
+                16 * 1024 * 1024,
+            )
+            .await;
+
+            let (trace, _) = upload_trace(&server, &store, recordings_root).await;
+
+            assert_eq!(trace.upload_status, TraceUploadStatus::Uploaded, "{label}");
+            assert_eq!(
+                part_puts(&server).await,
+                ["/part/upload-1/1", "/part/upload-1/1"],
+                "{label}"
+            );
+            assert_eq!(
+                parts_requests(&server).await.len(),
+                2,
+                "{label} fetches fresh URLs"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn every_status_that_is_not_retried_rolls_trace_to_retrying() {
+        let rejections = [
+            (
+                "400 unrelated body",
+                ResponseTemplate::new(400).set_body_string("bad request"),
+            ),
+            ("401", ResponseTemplate::new(401)),
+            ("409", ResponseTemplate::new(409)),
+            ("422", ResponseTemplate::new(422)),
+        ];
+        for (label, rejection) in rejections {
+            let server = MockServer::start().await;
+            mount_parts_route(&server).await;
+            Mock::given(method("PUT"))
+                .and(path_regex("^/part/"))
+                .respond_with(rejection)
+                .mount(&server)
+                .await;
+            let (store, tempdir) = open_store().await;
+            let recordings_root = tempdir.path().join("recordings");
+            seed_json_trace(
+                &server,
+                &store,
+                &recordings_root,
+                b"hard-error",
+                16 * 1024 * 1024,
+            )
+            .await;
+
+            let (trace, completion) = upload_trace(&server, &store, recordings_root).await;
+
+            assert_eq!(trace.upload_status, TraceUploadStatus::Retrying, "{label}");
+            assert!(completion.is_none(), "{label}");
+            assert_eq!(part_puts(&server).await.len(), 1, "{label} is not retried");
+            assert_eq!(parts_requests(&server).await.len(), 1, "{label}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_401_on_the_parts_route_reloads_the_token_once_then_uploads() {
+        struct CountingProvider {
+            reloads: Arc<AtomicUsize>,
+        }
+        #[async_trait::async_trait]
+        impl AuthProvider for CountingProvider {
+            async fn bearer_token(&self) -> Result<String, AuthError> {
+                Ok("token".to_string())
+            }
+            async fn reload(&self) -> Result<(), AuthError> {
+                self.reloads.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path(PARTS_ROUTE))
+            .respond_with(ResponseTemplate::new(401))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        mount_parts_route(&server).await;
+        mount_part_store(&server).await;
+        mount_complete(&server, "upload-1", b"payload").await;
+        let reloads = Arc::new(AtomicUsize::new(0));
+        let auth = Arc::new(CountingProvider {
+            reloads: Arc::clone(&reloads),
+        });
+        let mut options = ApiClientOptions::new(server.uri());
+        options.max_backoff = Duration::from_millis(10);
+        let api = Arc::new(ApiClient::new(options, auth).unwrap());
+        let (store, tempdir) = open_store().await;
+        let recordings_root = tempdir.path().join("recordings");
+        seed_json_trace(
+            &server,
+            &store,
+            &recordings_root,
+            b"payload",
+            16 * 1024 * 1024,
+        )
+        .await;
+        let (status_tx, _status_rx) = mpsc::unbounded_channel::<StatusUpdate>();
+
+        run_upload_single(&store, recordings_root, &api, &EventBus::new(), &status_tx).await;
+
+        let trace = store.get_trace("trace-1").await.unwrap().unwrap();
+        assert_eq!(trace.upload_status, TraceUploadStatus::Uploaded);
+        assert_eq!(reloads.load(Ordering::SeqCst), 1);
+        assert_eq!(parts_requests(&server).await.len(), 2);
+        assert_eq!(part_puts(&server).await, ["/part/upload-1/1"]);
+    }
+
+    #[tokio::test]
+    async fn missing_data_type_emits_terminal_failure_and_unblocks_progress() {
+        // A trace registered without a data_type cannot be located on
+        // disk. The uploader must mark it Failed *and* emit an
+        // UploadComplete so the progress reporter's "all settled" gate
+        // moves on — otherwise the recording sits as `pending` forever.
+        let server = MockServer::start().await;
+        let (store, tempdir) = open_store().await;
+        let recordings_root = tempdir.path().join("recordings");
+
+        let recording = store
+            .create_recording(NewRecording::default())
+            .await
+            .unwrap();
+        let recording_index = recording.recording_index;
+        // Stamp a cloud id so the uploader's cloud-id resolution passes and it
+        // reaches the missing-data-type branch (not the deferral path).
+        store
+            .mark_recording_start_notified(recording_index, "rec-1")
+            .await
+            .unwrap();
+        // Insert directly with NULL data_type so the uploader hits the
+        // missing-data-type branch.
+        store
+            .create_trace(recording_index, "trace-1", None, None)
+            .await
+            .unwrap();
+        let uploads =
+            MultipartUploads::from([("dummy".to_string(), upload(&server, "upload-1", 1))]);
+        store
+            .mark_trace_registered("trace-1", &uploads)
+            .await
+            .unwrap();
+        store
+            .update_trace(
+                "trace-1",
+                TraceUpdate {
+                    write_status: Some(TraceWriteStatus::Written),
+                    upload_status: Some(TraceUploadStatus::Queued),
+                    ..TraceUpdate::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        let bus = EventBus::new();
+        let mut subscriber = bus.subscribe();
+        let (status_tx, mut status_rx) = mpsc::unbounded_channel::<StatusUpdate>();
+        run_upload_single(&store, recordings_root, &client(&server), &bus, &status_tx).await;
+
+        let trace = store.get_trace("trace-1").await.unwrap().unwrap();
+        assert_eq!(trace.upload_status, TraceUploadStatus::Failed);
+        // UploadComplete fires so the recording's progress report can
+        // proceed — otherwise a stray no-data-type trace would deadlock
+        // the whole recording.
+        match subscriber.try_recv() {
+            Ok(DaemonEvent::UploadComplete { trace_id, .. }) => {
+                assert_eq!(trace_id, "trace-1");
+            }
+            other => panic!("expected UploadComplete event, got {other:?}"),
+        }
+        assert!(!completed_status_sent(&mut status_rx));
+    }
+
+    #[tokio::test]
+    async fn missing_cloud_recording_id_defers_upload() {
+        // The recording row has no cloud id yet (start not notified). The
+        // uploader must defer (leave the trace queued), never marking it
+        // Uploading, so the periodic rescan re-enters once the id lands.
+        let server = MockServer::start().await;
+        let (store, tempdir) = open_store().await;
+        let recordings_root = tempdir.path().join("recordings");
+        let recording = store
+            .create_recording(NewRecording::default())
+            .await
+            .unwrap();
+        // Deliberately NOT start-notified, so recording_id is None.
+        store
+            .create_trace(
+                recording.recording_index,
+                "trace-1",
+                Some("JOINT_POSITIONS"),
+                Some("arm"),
+            )
+            .await
+            .unwrap();
+        let uploads = MultipartUploads::from([(
+            JSON_FILEPATH.to_string(),
+            upload(&server, "upload-1", 16 * 1024 * 1024),
+        )]);
+        store
+            .mark_trace_registered("trace-1", &uploads)
+            .await
+            .unwrap();
+        store
+            .update_trace(
+                "trace-1",
+                TraceUpdate {
+                    upload_status: Some(TraceUploadStatus::Queued),
+                    ..TraceUpdate::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        let (trace, _) = upload_trace(&server, &store, recordings_root).await;
+        assert_eq!(
+            trace.upload_status,
+            TraceUploadStatus::Queued,
+            "no cloud id → upload deferred, not started"
+        );
+    }
+
+    #[tokio::test]
+    async fn missing_artefact_marks_trace_failed() {
+        // Uploads + data_type present, but the on-disk file is gone. The
+        // uploader marks the trace Failed and emits UploadComplete so the
+        // recording's progress gate isn't wedged on a vanished file, but never
+        // reports it completed to the backend.
+        let server = MockServer::start().await;
+        let (store, tempdir) = open_store().await;
+        let recordings_root = tempdir.path().join("recordings");
+        let uploads = MultipartUploads::from([(
+            JSON_FILEPATH.to_string(),
+            upload(&server, "upload-1", 16 * 1024 * 1024),
+        )]);
+        // Deliberately do NOT create the on-disk artefact.
+        seed_trace(
+            &store,
+            &recordings_root,
+            ("JOINT_POSITIONS", "arm"),
+            &uploads,
+            &[],
+        )
+        .await;
+
+        let bus = EventBus::new();
+        let mut subscriber = bus.subscribe();
+        let (status_tx, mut status_rx) = mpsc::unbounded_channel::<StatusUpdate>();
+        run_upload_single(&store, recordings_root, &client(&server), &bus, &status_tx).await;
+
+        let trace = store.get_trace("trace-1").await.unwrap().unwrap();
+        assert_eq!(trace.upload_status, TraceUploadStatus::Failed);
+        assert!(matches!(
+            subscriber.try_recv(),
+            Ok(DaemonEvent::UploadComplete { .. })
+        ));
+        assert!(!completed_status_sent(&mut status_rx));
+    }
+
+    /// Upload a written RGB trace for `cam0` with an upload for `lossy.mp4` and
+    /// `trace.json`, against a store that accepts every part. Only the files in
+    /// `on_disk` are written to the trace directory.
+    async fn upload_rgb_trace(
+        server: &MockServer,
+        on_disk: &[(&str, &[u8])],
+    ) -> (SqliteStateStore, TempDir, Option<StatusUpdate>) {
+        mount_parts_route(server).await;
+        mount_part_store(server).await;
+        for (basename, contents) in on_disk {
+            let upload_id = if *basename == LOSSY_VIDEO_FILENAME {
+                "upload-lossy"
+            } else {
+                "upload-json"
+            };
+            mount_complete(server, upload_id, contents).await;
+        }
+        let (store, tempdir) = open_store().await;
+        let recordings_root = tempdir.path().join("recordings");
+        let uploads = MultipartUploads::from([
+            (
+                format!("RGB_IMAGES/cam0/{LOSSY_VIDEO_FILENAME}"),
+                upload(server, "upload-lossy", 16 * 1024 * 1024),
+            ),
+            (
+                format!("RGB_IMAGES/cam0/{TRACE_JSON_FILENAME}"),
+                upload(server, "upload-json", 16 * 1024 * 1024),
+            ),
+        ]);
+        seed_trace(
+            &store,
+            &recordings_root,
+            ("RGB_IMAGES", "cam0"),
+            &uploads,
+            on_disk,
+        )
+        .await;
+        let (_, completion) = upload_trace(server, &store, recordings_root).await;
+        (store, tempdir, completion)
+    }
+
+    fn completed_status_sent(status_rx: &mut mpsc::UnboundedReceiver<StatusUpdate>) -> bool {
+        let mut completed = false;
+        while let Ok(update) = status_rx.try_recv() {
+            completed |= update.completed;
+        }
+        completed
+    }
+
+    #[tokio::test]
+    async fn every_registered_file_is_uploaded_before_uploaded() {
+        let server = MockServer::start().await;
+        let (store, _tempdir, completion) = upload_rgb_trace(
+            &server,
+            &[
+                (LOSSY_VIDEO_FILENAME, b"fake-mp4-bytes"),
+                (TRACE_JSON_FILENAME, b"[]"),
+            ],
+        )
+        .await;
+
+        let trace = store.get_trace("trace-1").await.unwrap().unwrap();
+        assert_eq!(trace.upload_status, TraceUploadStatus::Uploaded);
+        assert!(completion.is_some());
+        let mut completes: Vec<String> = complete_requests(&server)
+            .await
+            .into_iter()
+            .map(|(path, _)| path)
+            .collect();
+        completes.sort();
+        assert_eq!(
+            completes,
+            ["/complete/upload-json", "/complete/upload-lossy"]
+        );
+        let mut puts = part_puts(&server).await;
+        puts.sort();
+        assert_eq!(puts, ["/part/upload-json/1", "/part/upload-lossy/1"]);
+    }
+
+    #[tokio::test]
+    async fn zero_byte_sidecar_fails_trace_without_completion() {
+        let server = MockServer::start().await;
+        let (store, _tempdir, completion) = upload_rgb_trace(
+            &server,
+            &[
+                (LOSSY_VIDEO_FILENAME, b"fake-mp4-bytes"),
+                (TRACE_JSON_FILENAME, b""),
+            ],
+        )
+        .await;
+
+        let trace = store.get_trace("trace-1").await.unwrap().unwrap();
+        assert_eq!(trace.upload_status, TraceUploadStatus::Failed);
+        assert!(completion.is_none());
+        assert!(!part_puts(&server)
+            .await
+            .contains(&"/part/upload-json/1".to_string()));
+    }
+
+    #[tokio::test]
+    async fn missing_sidecar_fails_trace_without_completion() {
+        let server = MockServer::start().await;
+        let (store, _tempdir, completion) =
+            upload_rgb_trace(&server, &[(LOSSY_VIDEO_FILENAME, b"fake-mp4-bytes")]).await;
+
+        let trace = store.get_trace("trace-1").await.unwrap().unwrap();
+        assert_eq!(trace.upload_status, TraceUploadStatus::Failed);
+        assert!(completion.is_none());
     }
 }
