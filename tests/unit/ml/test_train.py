@@ -606,6 +606,7 @@ class TestSetupLogging:
         root = logging.getLogger()
         original_handlers = root.handlers[:]
         original_level = root.level
+        original_neuracore_level = logging.getLogger("neuracore").level
         # Detach rather than close, since setup_logging(force=True) closes
         # every handler still attached to the root logger.
         root.handlers.clear()
@@ -614,12 +615,12 @@ class TestSetupLogging:
             handler.close()
         root.handlers[:] = original_handlers
         root.setLevel(original_level)
+        logging.getLogger("neuracore").setLevel(original_neuracore_level)
 
     def test_output_routed_by_level(
         self, temp_output_dir, isolated_root_logger, capsys
     ):
         setup_logging(str(temp_output_dir), rank=0)
-        isolated_root_logger.setLevel(logging.DEBUG)
         logger = logging.getLogger("neuracore.test")
 
         logger.debug("debug message")

@@ -64,6 +64,7 @@ def setup_server_logging(log_level: str, log_file_path: str | None = None) -> No
 
     level = getattr(logging, log_level.upper(), logging.INFO)
     logging.basicConfig(level=level, handlers=handlers, force=True)
+    logging.getLogger("neuracore").setLevel(logging.DEBUG)
 
 
 def write_startup_status(
