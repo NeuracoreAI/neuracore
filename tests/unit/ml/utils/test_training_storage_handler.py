@@ -11,6 +11,7 @@ import torch
 from neuracore_types import TrainingProgress
 
 from neuracore.core.const import API_URL
+from neuracore.core.utils import multipart_upload
 from neuracore.ml.utils import upload_storage_mixin
 from neuracore.ml.utils.training_storage_handler import TrainingStorageHandler
 
@@ -18,6 +19,7 @@ ORG_ID = "test-org-id"
 JOB_ID = "test-job-id"
 BASE_JOB_URL = f"{API_URL}/org/{ORG_ID}/training/jobs/{JOB_ID}"
 SIGNED_URL = "https://storage.example.com/signed-url"
+START_URL = f"{API_URL}/v2/org/{ORG_ID}/training/jobs/{JOB_ID}/uploads"
 INPUT_CROSS_EMBODIMENT_DESCRIPTION = {"robot": {"joints": {"0": {"name": "j0"}}}}
 OUTPUT_CROSS_EMBODIMENT_DESCRIPTION = {"robot": {"actions": {"0": {"name": "a0"}}}}
 
@@ -26,6 +28,12 @@ OUTPUT_CROSS_EMBODIMENT_DESCRIPTION = {"robot": {"actions": {"0": {"name": "a0"}
 def _no_real_sleeps(monkeypatch):
     """Skip real backoff sleeps so retry-triggering tests run fast."""
     monkeypatch.setattr(upload_storage_mixin.time, "sleep", lambda *_: None)
+
+
+@pytest.fixture(autouse=True)
+def _upload_v1(monkeypatch):
+    """Use v1 uploads unless a test sets ``NEURACORE_UPLOAD_V2``."""
+    monkeypatch.delenv("NEURACORE_UPLOAD_V2", raising=False)
 
 
 @pytest.fixture
@@ -237,6 +245,30 @@ class TestSaveCheckpoint:
         loaded = torch.load(tmp_path / "checkpoint_1.pt", weights_only=True)
         assert loaded["config"] == {"optimizer": {"lr": 0.001, "betas": [0.9, 0.999]}}
         assert isinstance(loaded["config"]["optimizer"], dict)
+
+
+class TestSaveCheckpointUploadV2:
+    def test_save_checkpoint_uploads_through_the_jobs_v2_start_route(
+        self, handler, requests_mock, monkeypatch, tmp_path
+    ):
+        monkeypatch.setenv("NEURACORE_UPLOAD_V2", "true")
+        monkeypatch.setattr(multipart_upload, "get_auth", MagicMock())
+        start = requests_mock.post(
+            START_URL,
+            json={
+                "upload_id": "upload-1",
+                "part_size_bytes": 16 * 1024 * 1024,
+                "part_urls": {"1": SIGNED_URL},
+                "complete_url": f"{SIGNED_URL}/complete",
+            },
+        )
+        requests_mock.put(SIGNED_URL, status_code=403)
+
+        handler.save_checkpoint({"epoch": 2}, Path("checkpoint_2.pt"))
+        handler.wait_for_pending_uploads()
+
+        assert start.last_request.json()["filepath"] == "checkpoints/checkpoint_2.pt"
+        assert (tmp_path / "checkpoint_2.pt").exists()
 
 
 class TestSaveCheckpointConcurrencyGuard:

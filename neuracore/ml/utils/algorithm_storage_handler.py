@@ -127,3 +127,8 @@ class AlgorithmStorageHandler(UploadStorageMixin):
                 f"Failed to get upload URL for {filepath}: {response.text}"
             )
         return response.json()["url"]
+
+    def _upload_start_url(self) -> str:
+        """Return the algorithm's v2 upload start route."""
+        assert self.algorithm_id is not None, "Algorithm ID not provided"
+        return f"{self._upload_base_url()}/algorithms/{self.algorithm_id}/uploads"
