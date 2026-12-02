@@ -101,16 +101,18 @@ jobs:
           extras: dev,import,export
           pytorch-cpu: "true"
 
-      # torchcodec dlopens libavutil etc. directly (never the ffmpeg CLI, left at 9.1), so only these shared libs need to be an older version.
-      - name: Install FFmpeg 8.1 shared libraries for torchcodec
-        run: |
-          set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/ffmpeg-shared-libs"
-          curl -sL "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n8.1-latest-linux64-gpl-shared-8.1.tar.xz" \
-            | tar -xJ -C "$RUNNER_TEMP/ffmpeg-shared-libs" --strip-components 2 --wildcards '*/lib/*.so*'
-          echo "LD_LIBRARY_PATH=$RUNNER_TEMP/ffmpeg-shared-libs${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
-          LD_LIBRARY_PATH="$RUNNER_TEMP/ffmpeg-shared-libs${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
-            python3 -c "import ctypes; ctypes.CDLL('libavutil.so.60')"
+      # Only the LeRobot suite decodes video with torchcodec, and torchcodec 0.10
+      # cannot load FFmpeg 9. This override changes the ffmpeg CLI to 8.1 and
+      # supplies the 8.1 shared libraries that torchcodec loads.
+      - name: Install FFmpeg 8.1 for torchcodec
+        if: matrix.suite == 'lerobot'
+        uses: NeuracoreAI/shared-workflows/actions/setup-ffmpeg@main
+        with:
+          version: "8.1"
+
+      - name: Check that the FFmpeg 8.1 shared libraries load
+        if: matrix.suite == 'lerobot'
+        run: python3 -c "import ctypes; ctypes.CDLL('libavutil.so.60')"
 
       - name: Run Importer / Exporter Integration Tests
         env:
