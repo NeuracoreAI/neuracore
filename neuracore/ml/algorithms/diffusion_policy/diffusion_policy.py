@@ -226,7 +226,7 @@ class DiffusionPolicy(NeuracoreModel):
                 self.proprio_dims[data_type] = (current_dim, current_dim + dim)
                 current_dim += dim
 
-        global_cond_dim = current_dim
+        global_cond_dim = current_dim * self.input_observation_horizon
 
         # Setup output data
         self.max_output_size = 0
@@ -299,7 +299,11 @@ class DiffusionPolicy(NeuracoreModel):
                     )
                 )
 
-            global_cond_dim += self.image_encoders[0].feature_dim * max_cameras
+            global_cond_dim += (
+                self.image_encoders[0].feature_dim
+                * max_cameras
+                * self.input_observation_horizon
+            )
 
         self.global_cond_dim = global_cond_dim
         self.unet = DiffusionConditionalUnet1d(
@@ -379,7 +383,11 @@ class DiffusionPolicy(NeuracoreModel):
                 start_idx, end_idx = self.proprio_dims[data_type]
                 proprio_list.append(
                     torch.zeros(
-                        (len(batch), end_idx - start_idx),
+                        (
+                            len(batch),
+                            self.input_observation_horizon,
+                            end_idx - start_idx,
+                        ),
                         dtype=torch.float32,
                         device=self.device,
                     )
@@ -402,8 +410,7 @@ class DiffusionPolicy(NeuracoreModel):
                     [bjd.value for bjd in batched_joint_data], dim=-1
                 )
 
-            last_proprio = proprio_data[:, -1, :]  # (B, num_features)
-            masked_proprio = last_proprio * mask
+            masked_proprio = proprio_data * mask.unsqueeze(1)
             proprio_list.append(masked_proprio)
 
         # If no proprioception data is available, return None
@@ -411,16 +418,18 @@ class DiffusionPolicy(NeuracoreModel):
         if not proprio_list:
             return None
 
-        # Concatenate all proprio together: (B, total_proprio_dim)
+        # Concatenate all proprio together: (B, T, total_proprio_dim)
         all_proprio = torch.cat(proprio_list, dim=-1)
+        batch_size, time_steps, proprio_dim = all_proprio.shape
 
-        # Normalize once on all proprio
         # Check if normalizer exists (it should if we have proprio data)
         if self.proprio_normalizer is None:
             raise ValueError(
                 "Proprioception inputs were provided but no normalizer was available."
             )
-        normalized_proprio = self.proprio_normalizer.normalize(all_proprio)
+        normalized_proprio = self.proprio_normalizer.normalize(
+            all_proprio.reshape(batch_size * time_steps, proprio_dim)
+        ).view(batch_size, time_steps * proprio_dim)
 
         return normalized_proprio
 
@@ -534,15 +543,16 @@ class DiffusionPolicy(NeuracoreModel):
             # Get batch size from image data
             batch_size = batched_rgb_data[0].frame.shape[0]
 
-        # Extract image features.
+        # Extract image features across the observation horizon.
         for cam_id, (normalizer, encoder, input_rgb) in enumerate(
             zip(self.image_normalizers, self.image_encoders, batched_rgb_data)
         ):
-            last_frame = input_rgb.frame[:, -1, :, :, :]  # (B, 3, H, W)
-            transformed = normalizer(last_frame)
-            features = encoder(transformed)
-            features = features * camera_images_mask[:, cam_id].view(batch_size, 1)
-            global_cond_feats.append(features)
+            frames = input_rgb.frame  # (B, T, 3, H, W)
+            time_steps = frames.shape[1]
+            flat = frames.reshape(batch_size * time_steps, *frames.shape[2:])
+            features = encoder(normalizer(flat)).view(batch_size, time_steps, -1)
+            features = features * camera_images_mask[:, cam_id].view(batch_size, 1, 1)
+            global_cond_feats.append(features.reshape(batch_size, -1))
 
         # Concatenate features then flatten to (B, global_cond_dim).
         return torch.cat(global_cond_feats, dim=-1).flatten(start_dim=1)

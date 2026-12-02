@@ -9,9 +9,10 @@ import logging
 import time
 import traceback
 from pathlib import Path
+from typing import Annotated
 
 import uvicorn
-from fastapi import FastAPI, HTTPException
+from fastapi import Body, FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from neuracore_types import (
     BatchedNCDataUnion,
@@ -23,6 +24,7 @@ from omegaconf import OmegaConf
 from pydantic import BaseModel
 
 from neuracore.core.const import (
+    MODEL_INFO_ENDPOINT,
     PING_ENDPOINT,
     PREDICT_ENDPOINT,
     SET_CHECKPOINT_ENDPOINT,
@@ -154,23 +156,36 @@ class ModelServer:
             logger.debug("Health check request received.")
             return {"status": "healthy", "timestamp": time.time()}
 
+        @app.get(MODEL_INFO_ENDPOINT)
+        async def model_info() -> dict:
+            return {
+                "input_observation_horizon": (
+                    self.policy_inference.input_observation_horizon
+                ),
+                "frequency": self.policy_inference.observation_frequency,
+                "output_prediction_horizon": self.policy_inference.prediction_horizon,
+            }
+
         # Main prediction endpoint
         @app.post(
             PREDICT_ENDPOINT,
             response_model=dict[DataType, dict[str, BatchedNCDataUnion]],
         )
         async def predict(
-            sync_point: SynchronizedPoint,
+            sync_points: Annotated[list[SynchronizedPoint], Body()],
         ) -> dict[DataType, dict[str, BatchedNCDataUnion]]:
             try:
                 logger.info("Received prediction request.")
-                return self.policy_inference(sync_point)
+                return self.policy_inference(sync_points)
             except InsufficientSynchronizedPointError:
                 logger.error("Insufficient sync point data.")
                 raise HTTPException(
                     status_code=422,
                     detail="Insufficient sync point data for inference.",
                 )
+            except ValueError as e:
+                logger.error("Prediction validation error: %s", str(e))
+                raise HTTPException(status_code=400, detail=str(e))
             except Exception as e:
                 logger.error("Prediction error: %s", str(e), exc_info=True)
                 raise HTTPException(

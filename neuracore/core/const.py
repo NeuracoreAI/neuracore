@@ -101,3 +101,4 @@ CONSUME_LIVE_DATA = (
 PING_ENDPOINT = "/ping"
 PREDICT_ENDPOINT = "/predict"
 SET_CHECKPOINT_ENDPOINT = "/set_checkpoint"
+MODEL_INFO_ENDPOINT = "/model_info"

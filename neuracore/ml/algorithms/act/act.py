@@ -486,28 +486,29 @@ class ACT(NeuracoreModel):
         batched_rgb_data = cast(list[BatchedRGBData], batched_nc_data)
         batch_size = latent.shape[0]
 
-        # Process images
-        image_features = []
-        image_pos = []
-        for cam_id, (normalizer, encoder, input_rgb) in enumerate(
-            zip(self.image_normalizers, self.image_encoders, batched_rgb_data)
-        ):
-            last_frame = input_rgb.frame[:, -1, :, :, :]  # (B, 3, H, W)
-            transformed = normalizer(last_frame)
-            features, pos = encoder(
-                transformed
-            )  # Vision backbone provides features and pos
-            features *= camera_images_mask[:, cam_id].view(batch_size, 1, 1, 1)
-            image_features.append(features)
-            image_pos.append(pos)
+        # Process images across the observation horizon as extra visual tokens.
+        timestep_tokens = []
+        timestep_pos = []
+        time_steps = batched_rgb_data[0].frame.shape[1]
+        for step in range(time_steps):
+            image_features = []
+            image_pos = []
+            for cam_id, (normalizer, encoder, input_rgb) in enumerate(
+                zip(self.image_normalizers, self.image_encoders, batched_rgb_data)
+            ):
+                frame = input_rgb.frame[:, step, :, :, :]  # (B, 3, H, W)
+                transformed = normalizer(frame)
+                features, pos = encoder(transformed)
+                features *= camera_images_mask[:, cam_id].view(batch_size, 1, 1, 1)
+                image_features.append(features)
+                image_pos.append(pos)
+            combined_features = torch.cat(image_features, dim=3)  # [B, C, H, W]
+            combined_pos = torch.cat(image_pos, dim=3)  # [B, C, H, W]
+            timestep_tokens.append(combined_features.flatten(2).permute(2, 0, 1))
+            timestep_pos.append(combined_pos.flatten(2).permute(2, 0, 1))
 
-        # Combine image features and positions
-        combined_features = torch.cat(image_features, dim=3)  # [B, C, H, W]
-        combined_pos = torch.cat(image_pos, dim=3)  # [B, C, H, W]
-
-        # Convert to sequence [H*W, B, C]
-        src = combined_features.flatten(2).permute(2, 0, 1)
-        pos = combined_pos.flatten(2).permute(2, 0, 1)
+        src = torch.cat(timestep_tokens, dim=0)
+        pos = torch.cat(timestep_pos, dim=0)
 
         # Process joint positions and latent
         # If no proprioception, create zero tensor with same shape as latent

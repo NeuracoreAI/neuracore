@@ -678,7 +678,8 @@ class Groot(NeuracoreModel):
             and DataType.RGB_IMAGES in batch.inputs
         ):
             rgb_data = cast(list[BatchedRGBData], batch.inputs[DataType.RGB_IMAGES])
-            num_cameras = len(rgb_data)
+            time_steps = rgb_data[0].frame.shape[1]
+            num_cameras = len(rgb_data) * time_steps
             pixel_values = self.image_processor.preprocess_images(rgb_data)
         else:
             # No camera input: substitute a single black image so the VLM/DiT

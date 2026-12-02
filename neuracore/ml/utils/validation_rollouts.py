@@ -235,7 +235,7 @@ def _read_image_frames(
                     f"{data_type.value} trace {trace_name!r} must be camera data "
                     f"to save a validation rollout image, got {type(data).__name__}."
                 )
-            frames[data_type][trace_name] = data.frame[batch_index, 0]
+            frames[data_type][trace_name] = data.frame[batch_index, -1]
     return frames
 
 
@@ -247,7 +247,7 @@ def _convert_traces_to_json(
 ) -> dict[str, JsonValue]:
     """Build ``data type -> trace name -> JSON value`` for one sample.
 
-    ``horizon`` false keeps the single input timestep. ``horizon`` true keeps
+    ``horizon`` false keeps the last input timestep. ``horizon`` true keeps
     every timestep, as a list.
     """
     document: dict[str, JsonValue] = {}
@@ -258,7 +258,7 @@ def _convert_traces_to_json(
         for trace_name, data in traces.items():
             tensor = _payload_tensor(data)[batch_index]
             if not horizon:
-                tensor = tensor[0]
+                tensor = tensor[-1]
             if tensor.ndim > 0 and tensor.shape[-1] == 1:
                 tensor = tensor.squeeze(-1)
             if tensor.ndim == 0:

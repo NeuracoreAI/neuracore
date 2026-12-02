@@ -698,6 +698,7 @@ def test_should_initialize_with_correct_args(
         synchronized_dataset=mock_synchronized_dataset,
         input_cross_embodiment_description=input_embodiment_description,
         output_cross_embodiment_description=output_embodiment_description,
+        input_observation_horizon=1,
         output_prediction_horizon=5,
         input_preprocessing_config=_default_preprocessing_config(),
         output_preprocessing_config=_default_preprocessing_config(),
@@ -734,6 +735,7 @@ def test_should_throw_error_with_missing_robot_id(
             synchronized_dataset=mock_synchronized_dataset,
             input_cross_embodiment_description=input_description,
             output_cross_embodiment_description=output_description,
+            input_observation_horizon=1,
             output_prediction_horizon=5,
             input_preprocessing_config=_default_preprocessing_config(),
             output_preprocessing_config=_default_preprocessing_config(),
@@ -763,6 +765,7 @@ def test_should_throw_error_with_missing_data_type(
             synchronized_dataset=mock_synchronized_dataset,
             input_cross_embodiment_description=input_description,
             output_cross_embodiment_description=output_description,
+            input_observation_horizon=1,
             output_prediction_horizon=5,
             input_preprocessing_config=_default_preprocessing_config(),
             output_preprocessing_config=_default_preprocessing_config(),
@@ -788,6 +791,7 @@ def test_initialization_invalid_synchronized_dataset():
                     )
                 }
             },
+            input_observation_horizon=1,
             output_prediction_horizon=5,
             input_preprocessing_config=_default_preprocessing_config(),
             output_preprocessing_config=_default_preprocessing_config(),
@@ -937,6 +941,7 @@ class TestDataLoading:
             synchronized_dataset=mock_synchronized_dataset,
             input_cross_embodiment_description=input_description,
             output_cross_embodiment_description=output_description,
+            input_observation_horizon=1,
             output_prediction_horizon=3,
             input_preprocessing_config=_default_preprocessing_config(),
             output_preprocessing_config=_default_preprocessing_config(),
@@ -955,6 +960,43 @@ class TestDataLoading:
 
         # Check that login was called
         mock_login.assert_called_once()
+
+    @patch("neuracore.login")
+    def test_load_sample_stacks_observation_horizon(
+        self, mock_login, mock_synchronized_dataset
+    ):
+        """Input tensors span H_obs timesteps, left-repeating at episode start."""
+        input_description: CrossEmbodimentDescription = {
+            ROBOT_ID: {
+                DataType.JOINT_POSITIONS: _indexed_names(DataType.JOINT_POSITIONS, 3),
+            }
+        }
+        output_description: CrossEmbodimentDescription = {
+            ROBOT_ID: {
+                DataType.JOINT_TARGET_POSITIONS: _indexed_names(
+                    DataType.JOINT_TARGET_POSITIONS, 3
+                )
+            }
+        }
+        dataset = PytorchSynchronizedDataset(
+            synchronized_dataset=mock_synchronized_dataset,
+            input_cross_embodiment_description=input_description,
+            output_cross_embodiment_description=output_description,
+            input_observation_horizon=3,
+            output_prediction_horizon=3,
+            input_preprocessing_config=_default_preprocessing_config(),
+            output_preprocessing_config=_default_preprocessing_config(),
+            sample_cache=False,
+        )
+
+        with patch.object(dataset, "_memory_monitor"):
+            start = dataset.load_sample(episode_idx=0, timestep=0)
+            later = dataset.load_sample(episode_idx=0, timestep=2)
+
+        joint = start.inputs[DataType.JOINT_POSITIONS][0]
+        assert joint.value.shape[1] == 3
+        later_joint = later.inputs[DataType.JOINT_POSITIONS][0]
+        assert later_joint.value.shape[1] == 3
 
     @patch("neuracore.login")
     def test_load_sample_requests_input_types_then_output_types(
@@ -978,6 +1020,7 @@ class TestDataLoading:
             synchronized_dataset=mock_synchronized_dataset,
             input_cross_embodiment_description=input_description,
             output_cross_embodiment_description=output_description,
+            input_observation_horizon=1,
             output_prediction_horizon=3,
             input_preprocessing_config=_default_preprocessing_config(),
             output_preprocessing_config=_default_preprocessing_config(),
@@ -1016,6 +1059,7 @@ class TestDataLoading:
             synchronized_dataset=mock_synchronized_dataset,
             input_cross_embodiment_description=input_description,
             output_cross_embodiment_description=output_description,
+            input_observation_horizon=1,
             output_prediction_horizon=3,
             input_preprocessing_config=_default_preprocessing_config(),
             output_preprocessing_config=_default_preprocessing_config(),
@@ -1060,6 +1104,7 @@ class TestDataLoading:
             synchronized_dataset=mock_synchronized_dataset_with_depth,
             input_cross_embodiment_description=input_description,
             output_cross_embodiment_description=output_description,
+            input_observation_horizon=1,
             output_prediction_horizon=3,
             input_preprocessing_config=input_preprocessing_config,
             output_preprocessing_config=_default_preprocessing_config(),
@@ -1104,6 +1149,7 @@ class TestDataLoading:
             synchronized_dataset=mock_synchronized_dataset_with_depth,
             input_cross_embodiment_description=input_description,
             output_cross_embodiment_description=output_description,
+            input_observation_horizon=1,
             output_prediction_horizon=3,
             input_preprocessing_config=_default_preprocessing_config(),
             output_preprocessing_config=output_preprocessing_config,
@@ -1144,6 +1190,7 @@ class TestDataTypeProcessing:
             synchronized_dataset=mock_synchronized_dataset,
             input_cross_embodiment_description=input_description,
             output_cross_embodiment_description=output_description,
+            input_observation_horizon=1,
             output_prediction_horizon=2,
             input_preprocessing_config=_default_preprocessing_config(),
             output_preprocessing_config=_default_preprocessing_config(),
@@ -1291,6 +1338,7 @@ class TestOutputTimestepAlignment:
             synchronized_dataset=synchronized_dataset,
             input_cross_embodiment_description=input_description,
             output_cross_embodiment_description=output_description,
+            input_observation_horizon=1,
             output_prediction_horizon=1,
             input_preprocessing_config=_default_preprocessing_config(),
             output_preprocessing_config=PreprocessingConfiguration(),
@@ -1356,6 +1404,7 @@ class TestOutputTimestepAlignment:
             synchronized_dataset=synchronized_dataset,
             input_cross_embodiment_description=input_description,
             output_cross_embodiment_description=output_description,
+            input_observation_horizon=1,
             output_prediction_horizon=1,
             input_preprocessing_config=_default_preprocessing_config(),
             output_preprocessing_config=PreprocessingConfiguration(),
@@ -1396,6 +1445,7 @@ class TestDatasetIntegration:
             synchronized_dataset=mock_synchronized_dataset,
             input_cross_embodiment_description=input_description,
             output_cross_embodiment_description=output_description,
+            input_observation_horizon=1,
             output_prediction_horizon=3,
             input_preprocessing_config=_default_preprocessing_config(),
             output_preprocessing_config=_default_preprocessing_config(),
@@ -1430,6 +1480,7 @@ class TestDatasetIntegration:
             synchronized_dataset=mock_synchronized_dataset,
             input_cross_embodiment_description=input_description,
             output_cross_embodiment_description=output_description,
+            input_observation_horizon=1,
             output_prediction_horizon=3,
             input_preprocessing_config=_default_preprocessing_config(),
             output_preprocessing_config=_default_preprocessing_config(),
@@ -1461,6 +1512,7 @@ class TestDatasetIntegration:
             synchronized_dataset=mock_synchronized_dataset,
             input_cross_embodiment_description=input_description,
             output_cross_embodiment_description=output_description,
+            input_observation_horizon=1,
             output_prediction_horizon=3,
             input_preprocessing_config=_default_preprocessing_config(),
             output_preprocessing_config=_default_preprocessing_config(),
@@ -1493,6 +1545,7 @@ class TestDatasetIntegration:
             synchronized_dataset=mock_synchronized_dataset,
             input_cross_embodiment_description=input_description,
             output_cross_embodiment_description=output_description,
+            input_observation_horizon=1,
             output_prediction_horizon=3,
             input_preprocessing_config=_default_preprocessing_config(),
             output_preprocessing_config=_default_preprocessing_config(),
@@ -1522,6 +1575,7 @@ class TestDatasetIntegration:
             synchronized_dataset=mock_synchronized_dataset,
             input_cross_embodiment_description=input_description,
             output_cross_embodiment_description=output_description,
+            input_observation_horizon=1,
             output_prediction_horizon=3,
             input_preprocessing_config=_default_preprocessing_config(),
             output_preprocessing_config=_default_preprocessing_config(),
@@ -1558,6 +1612,7 @@ class TestPerformanceAndOptimization:
             synchronized_dataset=mock_synchronized_dataset,
             input_cross_embodiment_description=input_description,
             output_cross_embodiment_description=output_description,
+            input_observation_horizon=1,
             output_prediction_horizon=3,
             input_preprocessing_config=_default_preprocessing_config(),
             output_preprocessing_config=_default_preprocessing_config(),
@@ -1585,6 +1640,7 @@ class TestPerformanceAndOptimization:
             synchronized_dataset=mock_synchronized_dataset,
             input_cross_embodiment_description=input_description,
             output_cross_embodiment_description=output_description,
+            input_observation_horizon=1,
             output_prediction_horizon=3,
             input_preprocessing_config=_default_preprocessing_config(),
             output_preprocessing_config=_default_preprocessing_config(),
@@ -1636,6 +1692,7 @@ class TestPerformanceAndOptimization:
             synchronized_dataset=mock_synchronized_dataset,
             input_cross_embodiment_description=input_description,
             output_cross_embodiment_description=output_description,
+            input_observation_horizon=1,
             output_prediction_horizon=3,
             input_preprocessing_config=_default_preprocessing_config(),
             output_preprocessing_config=_default_preprocessing_config(),
@@ -1684,6 +1741,7 @@ class TestIntegrationWithPyTorchDataLoader:
             synchronized_dataset=mock_synchronized_dataset,
             input_cross_embodiment_description=input_description,
             output_cross_embodiment_description=output_description,
+            input_observation_horizon=1,
             output_prediction_horizon=3,
             input_preprocessing_config=_default_preprocessing_config(),
             output_preprocessing_config=_default_preprocessing_config(),
@@ -1729,6 +1787,7 @@ class TestDatasetStatistics:
             synchronized_dataset=mock_synchronized_dataset,
             input_cross_embodiment_description=input_description,
             output_cross_embodiment_description=output_description,
+            input_observation_horizon=1,
             output_prediction_horizon=3,
             input_preprocessing_config=_default_preprocessing_config(),
             output_preprocessing_config=_default_preprocessing_config(),
@@ -1781,6 +1840,7 @@ class TestDatasetStatistics:
             synchronized_dataset=mock_synchronized_dataset,
             input_cross_embodiment_description=input_description,
             output_cross_embodiment_description=output_description,
+            input_observation_horizon=1,
             output_prediction_horizon=3,
             input_preprocessing_config=_default_preprocessing_config(),
             output_preprocessing_config=_default_preprocessing_config(),
@@ -1823,6 +1883,7 @@ class TestDatasetStatistics:
             synchronized_dataset=mock_synchronized_dataset,
             input_cross_embodiment_description=input_description,
             output_cross_embodiment_description=output_description,
+            input_observation_horizon=1,
             output_prediction_horizon=3,
             input_preprocessing_config=_default_preprocessing_config(),
             output_preprocessing_config=_default_preprocessing_config(),
@@ -1862,6 +1923,7 @@ class TestSampleCache:
                     )
                 }
             },
+            input_observation_horizon=1,
             output_prediction_horizon=horizon,
             input_preprocessing_config=PreprocessingConfiguration({
                 DataType.RGB_IMAGES: [ResizePad(size=resize)],
@@ -1891,6 +1953,7 @@ class TestSampleCache:
                         )
                     }
                 },
+                input_observation_horizon=1,
                 output_prediction_horizon=3,
                 input_preprocessing_config=_default_preprocessing_config(),
                 output_preprocessing_config=_default_preprocessing_config(),

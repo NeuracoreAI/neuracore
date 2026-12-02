@@ -209,7 +209,9 @@ class CNNMLP(NeuracoreModel):
             combined_stats = self._get_combined_input_stats(data_type)
             self.input_combined_stats[data_type] = combined_stats
             stats = self.input_dataset_statistics[data_type]
-            self.encoder_output_dims[data_type] = cnn_output_dim
+            self.encoder_output_dims[data_type] = (
+                cnn_output_dim * self.input_observation_horizon
+            )
             self.encoders[data_type] = nn.Linear(len(stats), cnn_output_dim)
 
         if DataType.RGB_IMAGES in self.input_data_types:
@@ -219,7 +221,9 @@ class CNNMLP(NeuracoreModel):
             )
             max_cameras = len(stats)
             self.rgb_normalizers = nn.ModuleList()
-            self.encoder_output_dims[DataType.RGB_IMAGES] = max_cameras * cnn_output_dim
+            self.encoder_output_dims[DataType.RGB_IMAGES] = (
+                max_cameras * cnn_output_dim * self.input_observation_horizon
+            )
             self.encoders[DataType.RGB_IMAGES] = nn.ModuleList()
             for i in range(max_cameras):
                 if use_resnet_stats:
@@ -241,7 +245,7 @@ class CNNMLP(NeuracoreModel):
             )
             max_cameras = len(stats)
             self.encoder_output_dims[DataType.DEPTH_IMAGES] = (
-                max_cameras * cnn_output_dim
+                max_cameras * cnn_output_dim * self.input_observation_horizon
             )
             self.encoders[DataType.DEPTH_IMAGES] = nn.ModuleList()
             for i in range(max_cameras):
@@ -255,7 +259,9 @@ class CNNMLP(NeuracoreModel):
                 self.input_dataset_statistics[DataType.POINT_CLOUDS],
             )
             max_pcs = len(stats)
-            self.encoder_output_dims[DataType.POINT_CLOUDS] = max_pcs * cnn_output_dim
+            self.encoder_output_dims[DataType.POINT_CLOUDS] = (
+                max_pcs * cnn_output_dim * self.input_observation_horizon
+            )
             self.encoders[DataType.POINT_CLOUDS] = nn.ModuleList()
             for i in range(max_pcs):
                 encoder = PointCloudEncoder(output_dim=cnn_output_dim)
@@ -266,7 +272,9 @@ class CNNMLP(NeuracoreModel):
             stats = self.input_dataset_statistics[DataType.POSES]
             stats = cast(list[DataItemStats], stats)
             max_poses = len(stats)
-            self.encoder_output_dims[DataType.POSES] = cnn_output_dim
+            self.encoder_output_dims[DataType.POSES] = (
+                cnn_output_dim * self.input_observation_horizon
+            )
             self.encoders[DataType.POSES] = PoseEncoder(
                 output_dim=cnn_output_dim,
                 max_poses=max_poses,
@@ -415,15 +423,16 @@ class CNNMLP(NeuracoreModel):
             encoders
         ), "Number of camera inputs does not match number of encoders."
         feats = []
-        for normalizer, encoder, input in zip(
-            self.rgb_normalizers, encoders, batched_rgb_data
+        for cam_id, (normalizer, encoder, input) in enumerate(
+            zip(self.rgb_normalizers, encoders, batched_rgb_data)
         ):
-            last_frame = input.frame[:, -1, :, :, :]  # (B, 3, H, W)
-            feats.append(encoder(normalizer(last_frame)))
-        combined_feats = torch.stack(feats, dim=1)  # (B, num_cams, feat_dim)
-        combined_feats *= mask.unsqueeze(-1)
-        # (B, num_cams, feat_dim) -> (B, num_cams * feat_dim)
-        return combined_feats.view(combined_feats.shape[0], -1)
+            frames = input.frame  # (B, T, 3, H, W)
+            batch_size, time_steps = frames.shape[:2]
+            flat = frames.reshape(batch_size * time_steps, *frames.shape[2:])
+            encoded = encoder(normalizer(flat)).reshape(batch_size, time_steps, -1)
+            encoded = encoded * mask[:, cam_id].view(batch_size, 1, 1)
+            feats.append(encoded.reshape(batch_size, -1))
+        return torch.cat(feats, dim=-1)
 
     def _encode_depth_data(
         self,
@@ -436,13 +445,14 @@ class CNNMLP(NeuracoreModel):
             encoders
         ), "Number of camera inputs does not match number of encoders."
         feats = []
-        for encoder, input in zip(encoders, batched_depth_data):
-            last_frame = input.frame[:, -1, :, :, :]  # (B, 1, H, W)
-            feats.append(encoder(last_frame))
-        combined_feats = torch.stack(feats, dim=1)  # (B, num_cams, feat_dim)
-        combined_feats *= mask.unsqueeze(-1)
-        # (B, num_cams, feat_dim) -> (B, num_cams * feat_dim)
-        return combined_feats.view(combined_feats.shape[0], -1)
+        for cam_id, (encoder, input) in enumerate(zip(encoders, batched_depth_data)):
+            frames = input.frame  # (B, T, 1, H, W)
+            batch_size, time_steps = frames.shape[:2]
+            flat = frames.reshape(batch_size * time_steps, *frames.shape[2:])
+            encoded = encoder(flat).reshape(batch_size, time_steps, -1)
+            encoded = encoded * mask[:, cam_id].view(batch_size, 1, 1)
+            feats.append(encoded.reshape(batch_size, -1))
+        return torch.cat(feats, dim=-1)
 
     def _encode_proprio(
         self,
@@ -458,7 +468,11 @@ class CNNMLP(NeuracoreModel):
                 start_idx, end_idx = self.proprio_dims[data_type]
                 proprio_list.append(
                     torch.zeros(
-                        (len(batch), end_idx - start_idx),
+                        (
+                            len(batch),
+                            self.input_observation_horizon,
+                            end_idx - start_idx,
+                        ),
                         dtype=torch.float32,
                         device=self.device,
                     )
@@ -481,31 +495,34 @@ class CNNMLP(NeuracoreModel):
                     [bjd.value for bjd in batched_joint_data], dim=-1
                 )
 
-            last_proprio = proprio_data[:, -1, :]  # (B, num_features)
-            masked_proprio = last_proprio * mask
+            masked_proprio = proprio_data * mask.unsqueeze(1)
             proprio_list.append(masked_proprio)
 
-        # Concatenate all proprio together: (B, total_proprio_dim)
+        # Concatenate all proprio together: (B, T, total_proprio_dim)
         if not proprio_list:
             return {}
 
-        # Shape is (B, total_proprio_dim)
         all_proprio = torch.cat(proprio_list, dim=-1)
+        batch_size, time_steps, proprio_dim = all_proprio.shape
 
-        # Normalize once on all proprio
         # Check if normalizer exists (it should if we have proprio data)
         if self.proprio_normalizer is None:
             raise ValueError(
                 "Proprioception inputs were provided but no normalizer was available."
             )
-        normalized_proprio = self.proprio_normalizer.normalize(all_proprio)
+        normalized_proprio = self.proprio_normalizer.normalize(
+            all_proprio.reshape(batch_size * time_steps, proprio_dim)
+        ).view(batch_size, time_steps, proprio_dim)
 
-        # Split and encode each part
+        # Split and encode each part across T, then flatten.
         features = {}
         for data_type, (start_idx, end_idx) in self.proprio_dims.items():
             if data_type in batch.inputs:
-                proprio_slice = normalized_proprio[:, start_idx:end_idx]
-                features[data_type] = self.encoders[data_type](proprio_slice)
+                proprio_slice = normalized_proprio[:, :, start_idx:end_idx]
+                encoded = self.encoders[data_type](
+                    proprio_slice.reshape(batch_size * time_steps, -1)
+                ).view(batch_size, time_steps, -1)
+                features[data_type] = encoded.reshape(batch_size, -1)
 
         return features
 
@@ -516,12 +533,14 @@ class CNNMLP(NeuracoreModel):
         encoder: nn.Module,
     ) -> torch.Tensor:
         batched_pose_data = cast(list[BatchedPoseData], batched_nc_data)
-        # Gives (B, num_poses, pose_dim)
-        pose_data = torch.stack([bpd.pose[:, -1] for bpd in batched_pose_data], dim=1)
-        masked_pose_data = pose_data * mask.unsqueeze(-1)
-        # PoseEncoder expects flat (B, num_poses * pose_dim) input
-        batch_size = masked_pose_data.shape[0]
-        return encoder(masked_pose_data.reshape(batch_size, -1))  # (B, feat_dim)
+        # (B, T, num_poses, pose_dim)
+        pose_data = torch.stack([bpd.pose for bpd in batched_pose_data], dim=2)
+        batch_size, time_steps = pose_data.shape[:2]
+        masked_pose_data = pose_data * mask.view(batch_size, 1, -1, 1)
+        encoded = encoder(masked_pose_data.reshape(batch_size * time_steps, -1)).view(
+            batch_size, time_steps, -1
+        )
+        return encoded.reshape(batch_size, -1)
 
     def _encode_point_cloud_data(
         self,
@@ -534,13 +553,14 @@ class CNNMLP(NeuracoreModel):
             encoders
         ), "Number of point cloud inputs does not match number of encoders."
         feats = []
-        for encoder, input in zip(encoders, batched_pc_data):
-            last_points = input.points[:, -1, :, :]  # (B, 3, N)
-            feats.append(encoder(last_points))
-        combined_feats = torch.stack(feats, dim=1)  # (B, feat_dim, N)
-        combined_feats *= mask.unsqueeze(-1)
-        #  (B, num_points, feat_dim) -> (B, num_points * feat_dim)
-        return combined_feats.view(combined_feats.shape[0], -1)
+        for pc_id, (encoder, input) in enumerate(zip(encoders, batched_pc_data)):
+            points = input.points  # (B, T, 3, N)
+            batch_size, time_steps = points.shape[:2]
+            flat = points.reshape(batch_size * time_steps, *points.shape[2:])
+            encoded = encoder(flat).reshape(batch_size, time_steps, -1)
+            encoded = encoded * mask[:, pc_id].view(batch_size, 1, 1)
+            feats.append(encoded.reshape(batch_size, -1))
+        return torch.cat(feats, dim=-1)
 
     def _encode_language_data(
         self,

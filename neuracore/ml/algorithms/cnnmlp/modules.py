@@ -61,5 +61,5 @@ class ImageEncoder(nn.Module):
         """
         batch = x.shape[0]
         x = self.backbone(x)
-        x = self.proj_2d(x).view(batch, -1)
+        x = self.proj_2d(x).reshape(batch, -1)
         return self.linear(x)

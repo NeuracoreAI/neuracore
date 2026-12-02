@@ -27,11 +27,15 @@ def main(args):
     num_episodes = args["num_episodes"]
 
     if record:
+        nc.set_video_encoding_options(codec=args["codec"])
         nc.create_dataset(
-            name="My Example Dataset",
-            description="This is an example dataset",
+            name=args["dataset_name"],
+            description=args["dataset_description"],
         )
-        print("Created Dataset...")
+        print(
+            f"Created Dataset {args['dataset_name']!r} "
+            f"(video codec {args['codec']})..."
+        )
 
     try:
         for episode_idx in range(num_episodes):
@@ -106,6 +110,25 @@ if __name__ == "__main__":
         action="store_true",
         help="Whether to record with neuracore",
         default=False,
+    )
+    parser.add_argument(
+        "--dataset_name",
+        type=str,
+        default="My Example Dataset",
+        help="Name of the dataset created when --record is set",
+    )
+    parser.add_argument(
+        "--dataset_description",
+        type=str,
+        default="This is an example dataset",
+        help="Description of the dataset created when --record is set",
+    )
+    parser.add_argument(
+        "--codec",
+        type=str,
+        default=nc.Codec.H264_FAST.value,
+        help="RGB video codec. Lossy options: h264_fast, h264_medium. "
+        "Lossless: h264_lossless.",
     )
 
     main(vars(parser.parse_args()))

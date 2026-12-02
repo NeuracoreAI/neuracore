@@ -31,6 +31,8 @@ def _make_policy_inference(
     policy_inference.model = None
     policy_inference.input_dataset_statistics = {}
     policy_inference.prediction_horizon = 1
+    policy_inference.input_observation_horizon = 1
+    policy_inference.observation_frequency = 10.0
     policy_inference.model = SimpleNamespace(
         model_init_description=SimpleNamespace(
             input_data_types=[],
@@ -377,3 +379,31 @@ class TestGetLatestCheckpointUrl:
 
         with pytest.raises(ValueError, match="No checkpoints found"):
             policy_inference._get_latest_checkpoint_url()
+
+
+def test_stack_observations_requires_exact_horizon() -> None:
+    policy_inference = _make_policy_inference()
+    policy_inference.input_observation_horizon = 3
+    policy_inference.observation_frequency = 10.0
+    policy_inference.input_embodiment_description = {
+        DataType.JOINT_POSITIONS: {0: "j0"}
+    }
+    policy_inference.input_dataset_statistics = {DataType.JOINT_POSITIONS: [object()]}
+
+    points = [
+        SynchronizedPoint(
+            timestamp=0.1 * index,
+            data={
+                DataType.JOINT_POSITIONS: {
+                    "j0": JointData(timestamp=0.1 * index, value=float(index)),
+                }
+            },
+        )
+        for index in range(3)
+    ]
+    stacked = policy_inference.stack_observations(points)
+    joint = stacked.inputs[DataType.JOINT_POSITIONS][0]
+    assert joint.value.shape[1] == 3
+
+    with pytest.raises(ValueError, match="input_observation_horizon"):
+        policy_inference.stack_observations(points[:1])
