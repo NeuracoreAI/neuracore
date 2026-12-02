@@ -14,12 +14,11 @@ use std::collections::btree_map::Entry;
 use std::sync::Arc;
 use std::time::Instant;
 
-use bytes::Bytes;
 use tokio::fs::File;
 use tokio::io::AsyncReadExt;
 
 use self::complete::complete_upload;
-use self::parts::PartTracker;
+use self::parts::{FilePart, PartTracker, READ_BUFFER_BYTES};
 use super::status::StatusUpdate;
 use crate::api::ApiClient;
 use crate::state::{
@@ -179,14 +178,16 @@ pub(crate) async fn upload_one_file_multipart(
     let mut offset: u64 = 0;
     for part_number in 1..=parts.part_count {
         let part_len = part_size.min(total_bytes - offset) as usize;
-        let mut buffer = vec![0u8; part_len];
-        file.read_exact(&mut buffer)
+        // The CRC includes the saved parts.
+        crc = append_crc32c(&mut file, part_len, crc)
             .await
             .map_err(|error| format!("read {} failed: {error}", local_path.display()))?;
-        let part = Bytes::from(buffer);
-        // The CRC includes the saved parts.
-        crc = crc32c::crc32c_append(crc, &part);
         if let Entry::Vacant(unsaved) = saved.entry(part_number) {
+            let part = FilePart {
+                path: local_path,
+                offset,
+                len: part_len,
+            };
             let etag = parts.send(part_number, part).await?;
             let next_part_url = parts.urls.get(&(part_number + 1)).map(String::as_str);
             store
@@ -215,6 +216,18 @@ pub(crate) async fn upload_one_file_multipart(
         "file upload complete"
     );
     Ok(())
+}
+
+/// Reads the next `len` bytes of `file` and appends them to `crc`.
+async fn append_crc32c(file: &mut File, mut len: usize, mut crc: u32) -> std::io::Result<u32> {
+    let mut buffer = vec![0u8; READ_BUFFER_BYTES.min(len)];
+    while len > 0 {
+        let chunk = &mut buffer[..READ_BUFFER_BYTES.min(len)];
+        file.read_exact(chunk).await?;
+        crc = crc32c::crc32c_append(crc, chunk);
+        len -= chunk.len();
+    }
+    Ok(crc)
 }
 
 /// The file a part belongs to, for logs and performance events.
