@@ -1,4 +1,4 @@
-//! Cloud-side coordinators: batch registration, resumable uploads,
+//! Cloud-side coordinators: batch registration, resumable or multipart uploads,
 //! debounced status updates, and the periodic progress reporter.
 //!
 //! Every coordinator is spawned by the daemon launch routine and subscribes
@@ -7,9 +7,11 @@
 //! 1. Per-trace actor finishes writing → emits `TraceWritten`.
 //! 2. Registration coordinator claims up to `registration::BATCH_SIZE` traces
 //!    (or whatever is ready after `registration::MAX_WAIT`), batch-registers,
-//!    persists the resumable session URIs, emits `ReadyForUpload`.
-//! 3. Upload coordinator opens each on-disk artefact and PUTs it resumably,
-//!    emitting `UploadProgress` and `UploadComplete` events as it goes.
+//!    persists the resumable session URIs (or, with [`upload_v2_enabled`], the
+//!    multipart uploads), emits `ReadyForUpload`.
+//! 3. Upload coordinator opens each on-disk artefact and PUTs it with the
+//!    protocol the trace registered with, emitting `UploadProgress` and
+//!    `UploadComplete` events as it goes.
 //! 4. Status updater debounces `UploadProgress` / `UploadComplete` into
 //!    batched backend updates.
 //! 5. Progress reporter ticks every `intervals::PROGRESS_TICK` and posts a
@@ -44,6 +46,13 @@ pub use watchers::recording_reaper::spawn_recording_reaper;
 use std::path::Path;
 
 use serde::Deserialize;
+
+/// Whether new traces register for S3 multipart uploads: `NEURACORE_UPLOAD_V2`
+/// is `true` (any case) or `1`.
+pub(crate) fn upload_v2_enabled() -> bool {
+    std::env::var("NEURACORE_UPLOAD_V2")
+        .is_ok_and(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+}
 
 /// Read the `current_org_id` field from `~/.neuracore/config.json` (blocking).
 ///

@@ -98,6 +98,7 @@ jobs:
         NEURACORE_API_URL: https://staging.api.neuracore.com/api
         NEURACORE_API_KEY: ${{ secrets.STAGING_SERVICE_API_KEY }}
         NEURACORE_ORG_ID: ${{ vars.STAGING_SERVICE_ORG_ID }}
+        NEURACORE_UPLOAD_V2: "true"
         NEURACORE_PROVIDE_LIVE_DATA: false
 
       # --import-mode=importlib keeps the repo root off sys.path. log_cli_format
@@ -232,6 +233,7 @@ jobs:
         NEURACORE_API_URL: https://staging.api.neuracore.com/api
         NEURACORE_API_KEY: ${{ secrets.STAGING_SERVICE_API_KEY }}
         NEURACORE_ORG_ID: ${{ vars.STAGING_SERVICE_ORG_ID }}
+        NEURACORE_UPLOAD_V2: "true"
         NEURACORE_PROVIDE_LIVE_DATA: false
 
       # --import-mode=importlib keeps the repo root off sys.path. log_cli_format
