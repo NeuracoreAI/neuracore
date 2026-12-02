@@ -22,3 +22,5 @@ The data daemon keeps the tag names of a stop in its state store and sends them 
 Breaking change: `nc.connect_robot` raises `ValidationError` if the URDF has a visual mesh that is not STL or DAE, because the web viewer shows only these formats. The error lists each unsupported mesh file. Convert these meshes to STL or DAE before you connect the robot.
 
 Resuming a multi-GPU training job downloads the checkpoint on rank 0 only, then the other ranks load that local file, so they cannot truncate it while another rank is reading it.
+
+ACT can now predict the episode done flag logged with `nc.log_done()`. Add `DONE` to the output data types (RGB images are required) and ACT trains a small classifier on attention-pooled image features with a class-balanced BCE loss next to its action loss; `done_loss_weight`, `done_max_pos_weight`, `detach_done_encoder` and `done_use_proprio` control it. At inference the model also returns the done probability for the current step. Without `DONE` ACT is unchanged and existing checkpoints still load.
