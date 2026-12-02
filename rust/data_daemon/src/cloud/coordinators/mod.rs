@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use crate::state::{DaemonEvent, EventBus, RecordingTimestamp, SqliteStateStore, StateStore};
 
+mod multipart;
 pub mod progress;
 pub mod registration;
 pub mod status;

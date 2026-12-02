@@ -42,8 +42,8 @@ pub const CHUNK_SIZE: usize = 16 * 1024 * 1024;
 /// (`parse_resume_offset`) re-derives the committed offset from the server on
 /// restart, so a stale DB offset only costs re-sending at most this many chunks.
 const PROGRESS_PERSIST_EVERY_CHUNKS: u32 = 4;
-/// Maximum retries for a single chunk.
-const MAX_RETRIES: u32 = 5;
+/// Maximum retries for a single chunk, part or Complete request.
+pub(crate) const MAX_RETRIES: u32 = 5;
 /// Hard deadline for a single chunk PUT. Belt-and-braces over the reqwest
 /// client-level timeout, which can silently fail to fire for direct GCS
 /// resumable session URI uploads. A retry of a full chunk gets all of this time.
@@ -53,9 +53,9 @@ const CHUNK_LATENCY_FLOOR: Duration = Duration::from_secs(2);
 /// Chunks smaller than this are small files: one request sends the whole file.
 const SMALL_CHUNK_BYTES: usize = 1024 * 1024;
 /// Minimum transfer speed for the first attempt, in bits per second.
-const FIRST_ATTEMPT_MIN_SPEED_BPS: f64 = 1_000_000.0;
+pub(crate) const FIRST_ATTEMPT_MIN_SPEED_BPS: f64 = 1_000_000.0;
 /// Lowest minimum transfer speed for a retry, in bits per second.
-const RETRY_MIN_SPEED_BPS: f64 = 500_000.0;
+pub(crate) const RETRY_MIN_SPEED_BPS: f64 = 500_000.0;
 
 /// Returns the time limit for one chunk PUT attempt.
 ///
@@ -671,7 +671,7 @@ fn emit_upload_retry(
 /// client's configured `max_backoff`. At [`MAX_RETRIES`] the cap never binds in
 /// production (the largest delay reached is 8s), but exposing it lets tests
 /// drive the retry path without real-time sleeps.
-fn backoff(attempt: u32, max: Duration) -> Duration {
+pub(crate) fn backoff(attempt: u32, max: Duration) -> Duration {
     let secs = 2u64.saturating_pow(attempt.saturating_sub(1));
     Duration::from_secs(secs).min(max)
 }
