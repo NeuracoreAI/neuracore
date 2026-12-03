@@ -13,7 +13,7 @@ pub mod trace_event_database_writer;
 pub use events::{ConnectionState, DaemonEvent, EventBus};
 #[allow(unused_imports)]
 pub use schema::{
-    DatasetRow, MultipartUpload, MultipartUploads, ProgressReportStatus, RecordingRow,
+    DatasetRow, ImportItem, MultipartUpload, MultipartUploads, ProgressReportStatus, RecordingRow,
     ResolutionReason, ResolutionStatus, RobotRow, TraceErrorCode, TraceRecord,
     TraceRegistrationStatus, TraceUploadStatus, TraceWriteStatus, UploadedParts,
 };

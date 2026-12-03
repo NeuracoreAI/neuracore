@@ -237,6 +237,8 @@ struct AnnouncedRecording {
     start_timestamp_us: i64,
     /// The recording this announcement opened, once it has.
     recording_index: Option<i64>,
+    /// The organization an import uploads to, captured when it started.
+    import_org_id: Option<String>,
 }
 
 /// A recording lifecycle event the *backend* originated, delivered over the
@@ -591,12 +593,22 @@ impl Dispatcher {
                 dataset_index,
                 publish_timestamp_ns,
                 timestamp_us,
+                import_org_id,
                 ..
             } => {
+                if source.is_import() != import_org_id.is_some() {
+                    tracing::warn!(
+                        %source,
+                        has_import_org = import_org_id.is_some(),
+                        "start carries an organization only for an import; ignoring it"
+                    );
+                    return;
+                }
                 self.announce_recording(
                     source.clone(),
                     dataset_index,
                     None,
+                    import_org_id,
                     publish_timestamp_ns,
                     timestamp_us,
                 )
@@ -774,6 +786,7 @@ impl Dispatcher {
         source: Source,
         dataset_index: Option<i64>,
         recording_id: Option<String>,
+        import_org_id: Option<String>,
         publish_timestamp_ns: i64,
         timestamp_us: i64,
     ) {
@@ -797,6 +810,7 @@ impl Dispatcher {
             open_at_ns: publish_timestamp_ns,
             start_timestamp_us: timestamp_us,
             recording_index: None,
+            import_org_id,
         };
         tracing::debug!(%source, "recording announced");
         self.announced.0.insert(source, announced);
@@ -815,10 +829,15 @@ impl Dispatcher {
         // returns, and the echo can arrive first. The row is read, not the
         // announcement, because a stop or a cancel removes the announcement
         // while the POST is still in flight.
+        // Only the backend's stream announces with a cloud id, and it
+        // announces robot recordings only.
         let Source::RobotInstance {
             robot_index,
             instance,
-        } = source;
+        } = source
+        else {
+            return false;
+        };
         match self
             .store
             .recording_index_for_known_recording(
@@ -896,17 +915,30 @@ impl Dispatcher {
         // window opens on the *publish* clock below.
         // The robot's row labels its logged data and is what the recording
         // points at; `robot_id` is only for recordings from before the rows.
-        let Source::RobotInstance {
-            robot_index,
-            instance,
-        } = source;
-        let new = NewRecording {
-            robot_index: Some(robot_index),
-            dataset_index: announced.dataset_index,
-            robot_id: None,
-            robot_instance: Some(instance),
-            dataset_id: None,
-            start: caller_timestamp(announced.open_at_ns, announced.start_timestamp_us),
+        let start = caller_timestamp(announced.open_at_ns, announced.start_timestamp_us);
+        let new = match &source {
+            Source::RobotInstance {
+                robot_index,
+                instance,
+            } => NewRecording {
+                robot_index: Some(*robot_index),
+                robot_instance: Some(*instance),
+                dataset_index: announced.dataset_index,
+                start,
+                ..NewRecording::default()
+            },
+            Source::ImportSession {
+                import_session_id,
+                item_key,
+                ..
+            } => NewRecording {
+                import_session_id: Some(import_session_id),
+                item_key: Some(item_key),
+                import_org_id: announced.import_org_id.as_deref(),
+                dataset_index: announced.dataset_index,
+                start,
+                ..NewRecording::default()
+            },
         };
         let recording_index = match self.store.create_recording(new).await {
             Ok(row) => row.recording_index,
@@ -1038,6 +1070,7 @@ impl Dispatcher {
                     Source::robot_instance(robot_index, robot_instance),
                     dataset_index,
                     Some(recording_id),
+                    None,
                     start_timestamp_ns,
                     start_timestamp_us,
                 )
@@ -1489,7 +1522,9 @@ impl Dispatcher {
             let Some(last_seen) = windows.last_seen else {
                 continue;
             };
-            let Source::RobotInstance { robot_index, .. } = *source;
+            let Source::RobotInstance { robot_index, .. } = *source else {
+                continue;
+            };
             let due = self
                 .robots_marked_used
                 .get(&robot_index)
@@ -2206,7 +2241,7 @@ mod tests {
     use super::*;
     use crate::cloud::ConfigRefreshRequest;
     use crate::encoding::video_encoder::VideoEncoder;
-    use crate::state::{SqliteStateStore, TraceWriteStatus};
+    use crate::state::{ImportItem, RecordingRow, SqliteStateStore, TraceWriteStatus};
     use crate::storage::budget::{StorageBudget, StoragePolicy};
     use crate::storage::paths::TracePath;
     use std::path::PathBuf;
@@ -2293,6 +2328,7 @@ mod tests {
             dataset_name: None,
             publish_timestamp_ns,
             timestamp_us,
+            import_org_id: None,
         }
     }
 
@@ -2318,8 +2354,17 @@ mod tests {
     /// A datum published at `publish_ts` with `capture_us` as its own
     /// (decoupled) capture timestamp.
     fn datum_full(robot: i64, publish_ts: i64, capture_us: i64, value: i64) -> Envelope {
+        datum_from(
+            Source::robot_instance(robot, 0),
+            publish_ts,
+            capture_us,
+            value,
+        )
+    }
+
+    fn datum_from(source: Source, publish_ts: i64, capture_us: i64, value: i64) -> Envelope {
         Envelope::Data {
-            source: Source::robot_instance(robot, 0),
+            source,
             data_type: "joints".into(),
             sensor_name: Some("waist".into()),
             publish_timestamp_ns: publish_ts,
@@ -2461,6 +2506,7 @@ mod tests {
             dataset_name: None,
             publish_timestamp_ns: 100,
             timestamp_us: 0,
+            import_org_id: None,
         })
         .await
         .unwrap();
@@ -3501,6 +3547,414 @@ mod tests {
             !matches!(sub.try_recv(), Ok(DaemonEvent::RecordingCancelled { .. })),
             "an unknown recording id must not cancel anything"
         );
+    }
+
+    fn import_start(source: &Source, org: Option<&str>, publish_timestamp_ns: i64) -> Envelope {
+        Envelope::StartRecording {
+            source: source.clone(),
+            robot_name: None,
+            dataset_index: None,
+            dataset_name: None,
+            publish_timestamp_ns,
+            timestamp_us: publish_timestamp_ns / NANOSECONDS_PER_MICROSECOND,
+            import_org_id: org.map(str::to_string),
+        }
+    }
+
+    fn source_stop(source: &Source, publish_timestamp_ns: i64) -> Envelope {
+        Envelope::StopRecording {
+            source: source.clone(),
+            publish_timestamp_ns,
+            timestamp_us: publish_timestamp_ns / NANOSECONDS_PER_MICROSECOND,
+            tags: Vec::new(),
+        }
+    }
+
+    async fn robot_rows(store: &SqliteStateStore) -> i64 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM robots")
+            .fetch_one(store.pool())
+            .await
+            .unwrap()
+    }
+
+    async fn recordings_of(store: &SqliteStateStore, source: &Source) -> Vec<RecordingRow> {
+        match source {
+            Source::RobotInstance {
+                robot_index,
+                instance,
+            } => store
+                .recordings_for_source(*robot_index, *instance)
+                .await
+                .unwrap(),
+            Source::ImportSession {
+                import_session_id,
+                item_key,
+                ..
+            } => {
+                let item = ImportItem {
+                    import_session_id: import_session_id.clone(),
+                    item_key: item_key.clone(),
+                };
+                store
+                    .list_recordings()
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .filter(|row| row.import_item.as_ref() == Some(&item))
+                    .collect()
+            }
+        }
+    }
+
+    fn only_recording(rows: Vec<RecordingRow>) -> RecordingRow {
+        assert_eq!(rows.len(), 1);
+        rows.into_iter().next().unwrap()
+    }
+
+    fn written_trace_json(
+        store: &SqliteStateStore,
+        root: &std::path::Path,
+        recording_index: i64,
+    ) -> impl std::future::Future<Output = serde_json::Value> {
+        let store = store.clone();
+        let root = root.to_path_buf();
+        async move {
+            let traces = store
+                .list_traces_for_recording(recording_index)
+                .await
+                .unwrap();
+            assert_eq!(traces.len(), 1);
+            assert_eq!(traces[0].write_status, TraceWriteStatus::Written);
+            let trace_dir = TracePath::new(
+                recording_index.to_string(),
+                "joints",
+                traces[0].trace_id.clone(),
+            )
+            .directory(root.as_path());
+            let bytes = std::fs::read(trace_dir.join("trace.json")).unwrap();
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_imports_and_a_live_robot_keep_separate_recordings() {
+        fast_holdback();
+        let (store, dir) = open_store().await;
+        let context = test_context(dir.path().join("recordings"), store.clone());
+        let (_shutdown_tx, shutdown_rx) = broadcast::channel(8);
+        let (tx, handle) = spawn(store.clone(), context.clone(), shutdown_rx);
+
+        let saved = Source::import_item("session-1", "episode-0", "attempt-1");
+        let cancelled = Source::import_item("session-1", "episode-1", "attempt-1");
+        let live = Source::robot_instance(1, 0);
+
+        tx.send(import_start(&saved, Some("org-1"), 100))
+            .await
+            .unwrap();
+        tx.send(start(1, 105)).await.unwrap();
+        tx.send(import_start(&cancelled, Some("org-1"), 110))
+            .await
+            .unwrap();
+        for index in 0..3i64 {
+            let publish_ts = 120 + index;
+            let capture_us = publish_ts / NANOSECONDS_PER_MICROSECOND;
+            tx.send(datum_from(saved.clone(), publish_ts, capture_us, index))
+                .await
+                .unwrap();
+            tx.send(datum_from(
+                cancelled.clone(),
+                publish_ts,
+                capture_us,
+                50 + index,
+            ))
+            .await
+            .unwrap();
+            tx.send(datum(1, publish_ts, 100 + index)).await.unwrap();
+        }
+        tx.send(Envelope::CancelRecording {
+            source: cancelled.clone(),
+            timestamp_us: 150,
+        })
+        .await
+        .unwrap();
+        tx.send(source_stop(&saved, 200)).await.unwrap();
+        tx.send(stop(1, 210)).await.unwrap();
+
+        drop(tx);
+        timeout(Duration::from_secs(5), handle.shutdown())
+            .await
+            .expect("dispatcher shut down in time");
+
+        let saved_row = only_recording(recordings_of(&store, &saved).await);
+        let cancelled_row = only_recording(recordings_of(&store, &cancelled).await);
+        let live_row = only_recording(recordings_of(&store, &live).await);
+
+        assert_eq!(saved_row.robot_index, None);
+        assert_eq!(saved_row.robot_instance, None);
+        assert_eq!(
+            saved_row.import_item,
+            Some(ImportItem {
+                import_session_id: "session-1".into(),
+                item_key: "episode-0".into(),
+            })
+        );
+        assert!(saved_row.cancelled_at.is_none());
+        assert_eq!(cancelled_row.robot_instance, None);
+        assert_eq!(
+            cancelled_row.import_item,
+            Some(ImportItem {
+                import_session_id: "session-1".into(),
+                item_key: "episode-1".into(),
+            })
+        );
+        assert!(cancelled_row.cancelled_at.is_some());
+        assert_eq!(live_row.robot_index, Some(1));
+        assert_eq!(live_row.robot_instance, Some(0));
+        assert_eq!(live_row.import_item, None);
+        assert!(live_row.cancelled_at.is_none());
+
+        let root = context.recordings_root.clone();
+        assert_eq!(
+            written_trace_json(&store, &root, saved_row.recording_index).await,
+            serde_json::json!([{"i": 0}, {"i": 1}, {"i": 2}])
+        );
+        assert_eq!(
+            written_trace_json(&store, &root, live_row.recording_index).await,
+            serde_json::json!([{"i": 100}, {"i": 101}, {"i": 102}])
+        );
+    }
+
+    /// The rows of an import item, keyed by the publish time each attempt started at.
+    async fn attempt_rows(store: &SqliteStateStore, source: &Source) -> HashMap<i64, RecordingRow> {
+        recordings_of(store, source)
+            .await
+            .into_iter()
+            .map(|row| (row.start_publish_timestamp_ns.unwrap(), row))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn two_attempts_at_one_import_item_keep_their_own_data_and_stops() {
+        fast_holdback();
+        let (store, dir) = open_store().await;
+        let context = test_context(dir.path().join("recordings"), store.clone());
+        let (_shutdown_tx, shutdown_rx) = broadcast::channel(8);
+        let (tx, handle) = spawn(store.clone(), context.clone(), shutdown_rx);
+
+        let first = Source::import_item("session-1", "episode-0", "attempt-a");
+        let second = Source::import_item("session-1", "episode-0", "attempt-b");
+        tx.send(import_start(&first, Some("org-1"), 100))
+            .await
+            .unwrap();
+        tx.send(import_start(&second, Some("org-1"), 110))
+            .await
+            .unwrap();
+        for index in 0..3i64 {
+            let publish_ts = 120 + 2 * index;
+            tx.send(datum_from(first.clone(), publish_ts, 0, index))
+                .await
+                .unwrap();
+            tx.send(datum_from(second.clone(), publish_ts + 1, 0, 50 + index))
+                .await
+                .unwrap();
+        }
+        // The first attempt stops while the second is still recording.
+        tx.send(source_stop(&first, 130)).await.unwrap();
+        for index in 3..5i64 {
+            tx.send(datum_from(second.clone(), 140 + index, 0, 50 + index))
+                .await
+                .unwrap();
+        }
+        tx.send(source_stop(&second, 200)).await.unwrap();
+
+        drop(tx);
+        timeout(Duration::from_secs(5), handle.shutdown())
+            .await
+            .expect("dispatcher shut down in time");
+
+        let rows = attempt_rows(&store, &first).await;
+        assert_eq!(rows.len(), 2);
+        let first_row = &rows[&100];
+        let second_row = &rows[&110];
+        for row in [first_row, second_row] {
+            assert!(row.cancelled_at.is_none());
+            assert_eq!(row.robot_index, None);
+            assert_eq!(
+                row.import_item,
+                Some(ImportItem {
+                    import_session_id: "session-1".into(),
+                    item_key: "episode-0".into(),
+                })
+            );
+        }
+        assert_eq!(first_row.stop_publish_timestamp_ns, Some(130));
+        assert_eq!(second_row.stop_publish_timestamp_ns, Some(200));
+
+        let root = context.recordings_root.clone();
+        assert_eq!(
+            written_trace_json(&store, &root, first_row.recording_index).await,
+            serde_json::json!([{"i": 0}, {"i": 1}, {"i": 2}])
+        );
+        assert_eq!(
+            written_trace_json(&store, &root, second_row.recording_index).await,
+            serde_json::json!([{"i": 50}, {"i": 51}, {"i": 52}, {"i": 53}, {"i": 54}])
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelling_one_attempt_at_an_import_item_leaves_the_other_intact() {
+        fast_holdback();
+        let (store, dir) = open_store().await;
+        let context = test_context(dir.path().join("recordings"), store.clone());
+        let (_shutdown_tx, shutdown_rx) = broadcast::channel(8);
+        let (tx, handle) = spawn(store.clone(), context.clone(), shutdown_rx);
+
+        let kept = Source::import_item("session-1", "episode-0", "attempt-a");
+        let cancelled = Source::import_item("session-1", "episode-0", "attempt-b");
+        // Both attempts start at the same instant.
+        tx.send(import_start(&kept, Some("org-1"), 100))
+            .await
+            .unwrap();
+        tx.send(import_start(&cancelled, Some("org-1"), 100))
+            .await
+            .unwrap();
+        for index in 0..3i64 {
+            let publish_ts = 120 + index;
+            tx.send(datum_from(cancelled.clone(), publish_ts, 0, 50 + index))
+                .await
+                .unwrap();
+            tx.send(datum_from(kept.clone(), publish_ts, 0, index))
+                .await
+                .unwrap();
+        }
+        tx.send(Envelope::CancelRecording {
+            source: cancelled.clone(),
+            timestamp_us: 0,
+        })
+        .await
+        .unwrap();
+        tx.send(datum_from(kept.clone(), 150, 0, 3)).await.unwrap();
+        tx.send(source_stop(&kept, 200)).await.unwrap();
+
+        drop(tx);
+        timeout(Duration::from_secs(5), handle.shutdown())
+            .await
+            .expect("dispatcher shut down in time");
+
+        let rows = recordings_of(&store, &kept).await;
+        assert_eq!(rows.len(), 2);
+        let (cancelled_rows, kept_rows): (Vec<_>, Vec<_>) =
+            rows.into_iter().partition(|row| row.cancelled_at.is_some());
+        let kept_row = only_recording(kept_rows);
+        only_recording(cancelled_rows);
+        assert_eq!(kept_row.stop_publish_timestamp_ns, Some(200));
+        assert_eq!(
+            written_trace_json(&store, &context.recordings_root, kept_row.recording_index).await,
+            serde_json::json!([{"i": 0}, {"i": 1}, {"i": 2}, {"i": 3}])
+        );
+    }
+
+    #[tokio::test]
+    async fn two_import_sessions_keep_their_data_lifecycles_and_orgs_apart() {
+        fast_holdback();
+        let (store, dir) = open_store().await;
+        let robots_before = robot_rows(&store).await;
+        let context = test_context(dir.path().join("recordings"), store.clone());
+        let (_shutdown_tx, shutdown_rx) = broadcast::channel(8);
+        let (tx, handle) = spawn(store.clone(), context.clone(), shutdown_rx);
+
+        // The same item key in two sessions: only the session tells them apart.
+        let first = Source::import_item("session-1", "episode-0", "attempt-1");
+        let second = Source::import_item("session-2", "episode-0", "attempt-1");
+        tx.send(import_start(&first, Some("org-a"), 100))
+            .await
+            .unwrap();
+        tx.send(import_start(&second, Some("org-b"), 105))
+            .await
+            .unwrap();
+        for index in 0..3i64 {
+            let publish_ts = 120 + index;
+            let capture_us = publish_ts / NANOSECONDS_PER_MICROSECOND;
+            tx.send(datum_from(first.clone(), publish_ts, capture_us, index))
+                .await
+                .unwrap();
+            tx.send(datum_from(
+                second.clone(),
+                publish_ts,
+                capture_us,
+                50 + index,
+            ))
+            .await
+            .unwrap();
+        }
+        tx.send(Envelope::CancelRecording {
+            source: second.clone(),
+            timestamp_us: 150,
+        })
+        .await
+        .unwrap();
+        tx.send(source_stop(&first, 200)).await.unwrap();
+
+        drop(tx);
+        timeout(Duration::from_secs(5), handle.shutdown())
+            .await
+            .expect("dispatcher shut down in time");
+
+        let first_row = only_recording(recordings_of(&store, &first).await);
+        let second_row = only_recording(recordings_of(&store, &second).await);
+        assert_ne!(first_row.recording_index, second_row.recording_index);
+
+        assert!(first_row.cancelled_at.is_none());
+        assert_eq!(first_row.stop_publish_timestamp_ns, Some(200));
+        assert!(second_row.cancelled_at.is_some());
+        assert_ne!(second_row.stop_publish_timestamp_ns, Some(200));
+
+        assert_eq!(
+            store
+                .recording_org_id(first_row.recording_index)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("org-a")
+        );
+        assert_eq!(
+            store
+                .recording_org_id(second_row.recording_index)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("org-b")
+        );
+        assert_eq!(robot_rows(&store).await, robots_before);
+
+        assert_eq!(
+            written_trace_json(&store, &context.recordings_root, first_row.recording_index).await,
+            serde_json::json!([{"i": 0}, {"i": 1}, {"i": 2}])
+        );
+    }
+
+    #[tokio::test]
+    async fn a_start_with_an_org_only_one_of_import_and_robot_has_opens_nothing() {
+        fast_holdback();
+        let (store, dir) = open_store().await;
+        let context = test_context(dir.path().join("recordings"), store.clone());
+        let (_shutdown_tx, shutdown_rx) = broadcast::channel(8);
+        let (tx, handle) = spawn(store.clone(), context, shutdown_rx);
+
+        let import = Source::import_item("session-1", "episode-0", "attempt-1");
+        let robot = Source::robot_instance(1, 0);
+        tx.send(import_start(&import, None, 100)).await.unwrap();
+        tx.send(import_start(&robot, Some("org-1"), 100))
+            .await
+            .unwrap();
+
+        drop(tx);
+        timeout(Duration::from_secs(5), handle.shutdown())
+            .await
+            .expect("dispatcher shut down in time");
+
+        assert!(recordings_of(&store, &import).await.is_empty());
+        assert!(recordings_of(&store, &robot).await.is_empty());
     }
 
     #[tokio::test]

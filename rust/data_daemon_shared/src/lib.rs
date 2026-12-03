@@ -458,12 +458,22 @@ pub mod service_name {
 ///
 /// The one identity the producer and the daemon both speak: every [`Envelope`]
 /// and [`RecordingStateQuery`] carries it, and the daemon keys its windows by
-/// it. An enum so that sources other than a live robot instance can be added
-/// without changing every message that carries one.
+/// it. An import item is its own source rather than a robot instance, so
+/// concurrent imports on one host never share a window with each other or with
+/// a live robot, and an import needs no robot row.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Source {
     /// A live robot instance. `robot_index` is the daemon's row for the robot.
     RobotInstance { robot_index: i64, instance: i64 },
+    /// One item of a backend import session.
+    ImportSession {
+        import_session_id: String,
+        item_key: String,
+        /// Unique per recording attempt. Two processes importing the same item
+        /// would otherwise share one source, and one attempt's start, data and
+        /// stop would land in the other's window.
+        attempt: String,
+    },
 }
 
 impl Source {
@@ -474,15 +484,44 @@ impl Source {
         }
     }
 
+    pub fn import_item(
+        import_session_id: impl Into<String>,
+        item_key: impl Into<String>,
+        attempt: impl Into<String>,
+    ) -> Self {
+        Source::ImportSession {
+            import_session_id: import_session_id.into(),
+            item_key: item_key.into(),
+            attempt: attempt.into(),
+        }
+    }
+
+    pub fn is_import(&self) -> bool {
+        matches!(self, Source::ImportSession { .. })
+    }
+
     /// The source's video spool directory relative to the spool root. The
     /// producer and the daemon both build spool paths from this, so they agree
     /// byte-for-byte.
+    ///
+    /// Import identifiers are arbitrary caller strings (an item key may hold
+    /// `/` or `..`, or exceed a filename's length), so they are hashed into a
+    /// fixed-width segment. A collision only shares a directory: chunk
+    /// filenames are already unique per producer thread and open time.
     pub fn spool_subdir(&self) -> std::path::PathBuf {
         match self {
             Source::RobotInstance {
                 robot_index,
                 instance,
             } => std::path::Path::new(&robot_index.to_string()).join(instance.to_string()),
+            Source::ImportSession {
+                import_session_id,
+                item_key,
+                ..
+            } => std::path::Path::new("import").join(format!(
+                "{:016x}",
+                fnv1a_64(&[import_session_id.as_bytes(), item_key.as_bytes()])
+            )),
         }
     }
 }
@@ -494,8 +533,29 @@ impl std::fmt::Display for Source {
                 robot_index,
                 instance,
             } => write!(formatter, "robot {robot_index}/{instance}"),
+            Source::ImportSession {
+                import_session_id,
+                item_key,
+                ..
+            } => write!(formatter, "import {import_session_id}/{item_key}"),
         }
     }
+}
+
+/// FNV-1a over `parts`, each followed by a NUL so `("ab", "c")` and
+/// `("a", "bc")` differ. Stable across processes and releases, unlike
+/// [`std::hash::DefaultHasher`].
+fn fnv1a_64(parts: &[&[u8]]) -> u64 {
+    const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut hash = OFFSET_BASIS;
+    for part in parts {
+        for byte in part.iter().chain(std::iter::once(&0)) {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(PRIME);
+        }
+    }
+    hash
 }
 
 /// A single message exchanged between the producer and the daemon.
@@ -531,6 +591,11 @@ pub enum Envelope {
         /// caller supplied none. Stored as the row's start and POSTed to the
         /// backend as `start_time`; never used for routing.
         timestamp_us: i64,
+        /// The organisation an import item records into, captured when the
+        /// import started. Present exactly when `source` is an import: an
+        /// import has no robot row to take its organisation from, and the
+        /// daemon's selected organisation may change before it uploads.
+        import_org_id: Option<String>,
     },
     /// Producer announces that the source's active recording has stopped.
     ///
@@ -2240,6 +2305,7 @@ mod tests {
             dataset_name: Some("warehouse".into()),
             publish_timestamp_ns: 1_700_000_000_000_000_000,
             timestamp_us: 1_700_000_000_000_000,
+            import_org_id: None,
         };
         let bytes = original.encode().expect("encode");
         let decoded = Envelope::decode(&bytes).expect("decode");
@@ -2253,6 +2319,72 @@ mod tests {
             Source::robot_instance(1, 3).spool_subdir(),
             std::path::PathBuf::from("1/3")
         );
+    }
+
+    #[test]
+    fn an_import_source_round_trips_on_every_kind_of_envelope() {
+        let source = Source::import_item("session-1", "episodes/0001.mcap", "attempt-1");
+        for original in [
+            Envelope::StartRecording {
+                source: source.clone(),
+                robot_name: None,
+                dataset_index: Some(4),
+                dataset_name: None,
+                publish_timestamp_ns: 1_700_000_000_000_000_000,
+                timestamp_us: 1_700_000_000_000_000,
+                import_org_id: Some("org-1".into()),
+            },
+            Envelope::Data {
+                source: source.clone(),
+                data_type: "JOINT_POSITIONS".into(),
+                sensor_name: Some("waist".into()),
+                publish_timestamp_ns: 1,
+                timestamp_us: 1,
+                payload: vec![1, 2, 3],
+            },
+            Envelope::StopRecording {
+                source: source.clone(),
+                publish_timestamp_ns: 2,
+                timestamp_us: 2,
+                tags: vec!["good-run".into()],
+            },
+        ] {
+            let bytes = original.encode().expect("encode");
+            assert_eq!(Envelope::decode(&bytes).expect("decode"), original);
+        }
+
+        let query = RecordingStateQuery {
+            source: source.clone(),
+        };
+        let bytes = postcard::to_allocvec(&query).expect("encode");
+        assert_eq!(
+            postcard::from_bytes::<RecordingStateQuery>(&bytes).expect("decode"),
+            query
+        );
+    }
+
+    #[test]
+    fn import_items_spool_in_separate_fixed_width_directories() {
+        let first = Source::import_item("session-1", "episode-0", "attempt-1").spool_subdir();
+        let second = Source::import_item("session-1", "episode-1", "attempt-1").spool_subdir();
+        let other_session =
+            Source::import_item("session-2", "episode-0", "attempt-1").spool_subdir();
+        let split_differently =
+            Source::import_item("session-", "1episode-0", "attempt-1").spool_subdir();
+
+        assert_ne!(first, second);
+        assert_ne!(first, other_session);
+        assert_ne!(first, split_differently);
+        assert_eq!(
+            first,
+            Source::import_item("session-1", "episode-0", "attempt-1").spool_subdir()
+        );
+
+        let hostile = Source::import_item("../..", "/".repeat(512), "attempt-1").spool_subdir();
+        let components: Vec<_> = hostile.components().collect();
+        assert_eq!(components.len(), 2);
+        assert_eq!(hostile.parent(), Some(std::path::Path::new("import")));
+        assert_eq!(hostile.file_name().unwrap().len(), 16);
     }
 
     #[test]
