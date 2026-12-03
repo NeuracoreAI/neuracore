@@ -193,17 +193,9 @@ pub struct DispatcherContext {
 pub struct RecordingState(Arc<DashMap<Source, AnnouncedRecording>>);
 
 impl RecordingState {
-    /// What `(robot_index, robot_instance)` currently has open, if anything.
-    pub async fn live(
-        &self,
-        store: &SqliteStateStore,
-        robot_index: i64,
-        robot_instance: i64,
-    ) -> Option<LiveRecording> {
-        let announced = self
-            .0
-            .get(&(robot_index, robot_instance))
-            .map(|entry| entry.clone())?;
+    /// What `source` currently has open, if anything.
+    pub async fn live(&self, store: &SqliteStateStore, source: &Source) -> Option<LiveRecording> {
+        let announced = self.0.get(source).map(|entry| entry.clone())?;
         let recording_id = match (announced.recording_id, announced.recording_index) {
             (Some(recording_id), _) => Some(recording_id),
             (None, Some(recording_index)) => stored_recording_id(store, recording_index).await,
@@ -595,16 +587,14 @@ impl Dispatcher {
     async fn handle_inbound(&mut self, envelope: Envelope, recv_at: Instant) {
         match envelope {
             Envelope::StartRecording {
-                robot_index,
-                robot_instance,
+                source,
                 dataset_index,
                 publish_timestamp_ns,
                 timestamp_us,
                 ..
             } => {
-                let source = (robot_index, robot_instance);
                 self.announce_recording(
-                    source,
+                    source.clone(),
                     dataset_index,
                     None,
                     publish_timestamp_ns,
@@ -618,39 +608,28 @@ impl Dispatcher {
                     .await;
             }
             Envelope::StopRecording {
-                robot_index,
-                robot_instance,
+                source,
                 publish_timestamp_ns,
                 timestamp_us,
                 tags,
             } => {
-                self.handle_stop(
-                    (robot_index, robot_instance),
-                    publish_timestamp_ns,
-                    timestamp_us,
-                    &tags,
-                    recv_at,
-                )
-                .await;
-            }
-            Envelope::CancelRecording {
-                robot_index,
-                robot_instance,
-                timestamp_us,
-            } => {
-                self.handle_cancel((robot_index, robot_instance), timestamp_us)
+                self.handle_stop(source, publish_timestamp_ns, timestamp_us, &tags, recv_at)
                     .await;
             }
+            Envelope::CancelRecording {
+                source,
+                timestamp_us,
+            } => {
+                self.handle_cancel(source, timestamp_us).await;
+            }
             Envelope::Data {
-                robot_index,
-                robot_instance,
+                source,
                 data_type,
                 sensor_name,
                 publish_timestamp_ns,
                 timestamp_us,
                 payload,
             } => {
-                let source = (robot_index, robot_instance);
                 self.touch_source(&source, recv_at);
                 self.held.push_back(Held {
                     source,
@@ -665,14 +644,12 @@ impl Dispatcher {
                 });
             }
             Envelope::BatchedData {
-                robot_index,
-                robot_instance,
+                source,
                 data_type,
                 publish_timestamp_ns,
                 timestamp_us,
                 items,
             } => {
-                let source = (robot_index, robot_instance);
                 self.touch_source(&source, recv_at);
                 self.held.push_back(Held {
                     source,
@@ -686,8 +663,7 @@ impl Dispatcher {
                 });
             }
             Envelope::VideoChunkReady {
-                robot_index,
-                robot_instance,
+                source,
                 data_type,
                 sensor_name,
                 publish_timestamp_ns,
@@ -702,7 +678,6 @@ impl Dispatcher {
                 dtype,
                 frame_publish_offsets_us,
             } => {
-                let source = (robot_index, robot_instance);
                 self.touch_source(&source, recv_at);
                 self.held.push_back(Held {
                     source,
@@ -725,12 +700,10 @@ impl Dispatcher {
                 });
             }
             Envelope::SourceFlushed {
-                robot_index,
-                robot_instance,
+                source,
                 publish_timestamp_ns,
                 producer_pid,
             } => {
-                let source = (robot_index, robot_instance);
                 self.touch_source(&source, recv_at);
                 self.held.push_back(Held {
                     source,
@@ -740,12 +713,10 @@ impl Dispatcher {
                 });
             }
             Envelope::VideoProducerActive {
-                robot_index,
-                robot_instance,
+                source,
                 publish_timestamp_ns,
                 producer_pid,
             } => {
-                let source = (robot_index, robot_instance);
                 self.touch_source(&source, recv_at);
                 // Held for the same reason data is: the claim rides the
                 // producer's port, `StartRecording` the calling thread's.
@@ -789,7 +760,7 @@ impl Dispatcher {
         if let Some(window) = self.windows.get_mut(source) {
             window.last_seen = Some(recv_at);
         } else {
-            self.windows.entry(*source).or_default().last_seen = Some(recv_at);
+            self.windows.entry(source.clone()).or_default().last_seen = Some(recv_at);
         }
     }
 
@@ -813,7 +784,7 @@ impl Dispatcher {
             {
                 tracing::debug!(
                     recording_id,
-                    robot_index = source.0,
+                    %source,
                     "recording already known here; ignoring duplicate start"
                 );
                 return;
@@ -827,7 +798,7 @@ impl Dispatcher {
             start_timestamp_us: timestamp_us,
             recording_index: None,
         };
-        tracing::debug!(robot_index = source.0, "recording announced");
+        tracing::debug!(%source, "recording announced");
         self.announced.0.insert(source, announced);
     }
 
@@ -844,12 +815,16 @@ impl Dispatcher {
         // returns, and the echo can arrive first. The row is read, not the
         // announcement, because a stop or a cancel removes the announcement
         // while the POST is still in flight.
+        let Source::RobotInstance {
+            robot_index,
+            instance,
+        } = source;
         match self
             .store
             .recording_index_for_known_recording(
                 recording_id,
-                source.0,
-                source.1,
+                *robot_index,
+                *instance,
                 start_timestamp_us,
                 ECHO_START_TOLERANCE_US,
             )
@@ -862,7 +837,7 @@ impl Dispatcher {
                 tracing::warn!(
                     %error,
                     recording_id,
-                    robot_index = source.0,
+                    %source,
                     "failed to check for an existing recording; ignoring the start"
                 );
                 true
@@ -898,7 +873,7 @@ impl Dispatcher {
                 }
             }
         }
-        self.open_window(*source, announced, open_at_ns, recv_at)
+        self.open_window(source.clone(), announced, open_at_ns, recv_at)
             .await;
     }
 
@@ -921,22 +896,26 @@ impl Dispatcher {
         // window opens on the *publish* clock below.
         // The robot's row labels its logged data and is what the recording
         // points at; `robot_id` is only for recordings from before the rows.
+        let Source::RobotInstance {
+            robot_index,
+            instance,
+        } = source;
         let new = NewRecording {
-            robot_index: Some(source.0),
+            robot_index: Some(robot_index),
             dataset_index: announced.dataset_index,
             robot_id: None,
-            robot_instance: Some(source.1),
+            robot_instance: Some(instance),
             dataset_id: None,
             start: caller_timestamp(announced.open_at_ns, announced.start_timestamp_us),
         };
         let recording_index = match self.store.create_recording(new).await {
             Ok(row) => row.recording_index,
             Err(error) => {
-                tracing::warn!(%error, robot_index = source.0, "failed to create recording row");
+                tracing::warn!(%error, %source, "failed to create recording row");
                 return;
             }
         };
-        tracing::info!(recording_index, robot_index = source.0, "recording started");
+        tracing::info!(recording_index, %source, "recording started");
         if let Some(mut announcement) = self.announced.0.get_mut(&source) {
             announcement.recording_index = Some(recording_index);
         }
@@ -1056,7 +1035,7 @@ impl Dispatcher {
                     return;
                 };
                 self.announce_recording(
-                    (robot_index, robot_instance),
+                    Source::robot_instance(robot_index, robot_instance),
                     dataset_index,
                     Some(recording_id),
                     start_timestamp_ns,
@@ -1078,7 +1057,7 @@ impl Dispatcher {
                 };
                 tracing::info!(
                     recording_id,
-                    robot_index = source.0,
+                    %source,
                     "closing a recording the backend reported stopped"
                 );
                 // Clock skew can put the backend's end where no window closes.
@@ -1132,7 +1111,7 @@ impl Dispatcher {
                 let recording_id = entry.value().recording_id.as_ref()?;
                 (!open_recording_ids.contains(recording_id)).then(|| {
                     (
-                        *entry.key(),
+                        entry.key().clone(),
                         recording_id.clone(),
                         entry.value().recording_index,
                     )
@@ -1149,7 +1128,7 @@ impl Dispatcher {
             let Some(live_start) = live_start else {
                 tracing::info!(
                     recording_id,
-                    robot_index = source.0,
+                    %source,
                     "dropping the announcement of a recording that stopped while \
                      disconnected from the backend's recording notifications"
                 );
@@ -1158,7 +1137,7 @@ impl Dispatcher {
             };
             tracing::warn!(
                 recording_id,
-                robot_index = source.0,
+                %source,
                 "closing recording {recording_id}: it stopped while this daemon was \
                  disconnected from the backend's recording notifications"
             );
@@ -1179,7 +1158,7 @@ impl Dispatcher {
             .0
             .iter()
             .find(|entry| entry.value().recording_id.as_deref() == Some(recording_id))
-            .map(|entry| *entry.key());
+            .map(|entry| entry.key().clone());
         if let Some(source) = announced {
             return Some(source);
         }
@@ -1200,7 +1179,7 @@ impl Dispatcher {
                     .as_ref()
                     .is_some_and(|window| window.recording_index == recording_index)
             })
-            .map(|(source, _)| *source)
+            .map(|(source, _)| source.clone())
     }
 
     async fn handle_stop(
@@ -1214,7 +1193,7 @@ impl Dispatcher {
         self.announced.0.remove(&source);
 
         let Some(entry) = self.windows.get_mut(&source) else {
-            tracing::debug!(robot_index = source.0, "stop for unknown source; ignoring");
+            tracing::debug!(%source, "stop for unknown source; ignoring");
             return;
         };
         entry.last_seen = Some(recv_at);
@@ -1282,7 +1261,7 @@ impl Dispatcher {
             window.awaiting_flush = true;
             window.flushed_producers.clear();
             tracing::warn!(
-                robot_index = source.0,
+                %source,
                 recording_index,
                 "stop arrived after a later recording started; refining the retired recording's stop"
             );
@@ -1307,7 +1286,7 @@ impl Dispatcher {
             recording_index
         } else {
             tracing::debug!(
-                robot_index = source.0,
+                %source,
                 publish_timestamp_ns,
                 "stop does not belong to any retained recording window; ignoring"
             );
@@ -1341,7 +1320,7 @@ impl Dispatcher {
         };
         let Some(window) = entry.live.take() else {
             tracing::debug!(
-                robot_index = source.0,
+                %source,
                 "cancel with no live window; ignoring"
             );
             return;
@@ -1366,7 +1345,7 @@ impl Dispatcher {
             .0
             .iter()
             .find(|entry| entry.value().recording_id.as_deref() == Some(recording_id))
-            .map(|entry| (*entry.key(), entry.value().recording_index));
+            .map(|entry| (entry.key().clone(), entry.value().recording_index));
         let recording_index = match announced {
             Some((_, Some(index))) => index,
             Some((source, None)) => {
@@ -1425,14 +1404,14 @@ impl Dispatcher {
                 .as_ref()
                 .is_some_and(|window| window.recording_index == recording_index)
             {
-                return entry.live.take().map(|window| (*source, window));
+                return entry.live.take().map(|window| (source.clone(), window));
             }
             if let Some(position) = entry
                 .closing
                 .iter()
                 .position(|window| window.recording_index == recording_index)
             {
-                return Some((*source, entry.closing.remove(position)));
+                return Some((source.clone(), entry.closing.remove(position)));
             }
         }
         None
@@ -1510,7 +1489,7 @@ impl Dispatcher {
             let Some(last_seen) = windows.last_seen else {
                 continue;
             };
-            let robot_index = source.0;
+            let Source::RobotInstance { robot_index, .. } = *source;
             let due = self
                 .robots_marked_used
                 .get(&robot_index)
@@ -1569,7 +1548,7 @@ impl Dispatcher {
                 false
             });
             if entry.is_empty(now) {
-                empty_sources.push(*source);
+                empty_sources.push(source.clone());
             }
         }
         (closing_actors, empty_sources)
@@ -1587,7 +1566,7 @@ impl Dispatcher {
         if window.awaiting_flush && !window.flush_markers_settled() {
             tracing::warn!(
                 recording_index = window.recording_index,
-                robot_index = source.0,
+                %source,
                 elapsed_s = elapsed.as_secs_f64(),
                 outstanding_producers = window
                     .video_producers
@@ -1631,11 +1610,11 @@ impl Dispatcher {
                         .last_seen
                         .is_some_and(|at| now.duration_since(at) >= IDLE_REAP)
             })
-            .map(|(source, _)| *source)
+            .map(|(source, _)| source.clone())
             .collect();
         for source in stale {
             tracing::warn!(
-                robot_index = source.0,
+                %source,
                 "source idle past reap horizon; force-closing window"
             );
             let Some(entry) = self.windows.get_mut(&source) else {
@@ -1896,8 +1875,7 @@ impl Dispatcher {
         // spool filename and the window routing below.
         let spool_nut = paths::spool_chunk_path(
             recordings_root.as_path(),
-            source.0,
-            source.1,
+            source,
             &data_type,
             sensor_name.as_deref(),
             publish_ts,
@@ -2309,8 +2287,7 @@ mod tests {
     /// `publish_timestamp_ns`.
     fn start_timed(robot: i64, publish_timestamp_ns: i64, timestamp_us: i64) -> Envelope {
         Envelope::StartRecording {
-            robot_index: robot,
-            robot_instance: 0,
+            source: Source::robot_instance(robot, 0),
             robot_name: None,
             dataset_index: None,
             dataset_name: None,
@@ -2321,8 +2298,7 @@ mod tests {
 
     fn stop(robot: i64, publish_timestamp_ns: i64) -> Envelope {
         Envelope::StopRecording {
-            robot_index: robot,
-            robot_instance: 0,
+            source: Source::robot_instance(robot, 0),
             publish_timestamp_ns,
             timestamp_us: publish_timestamp_ns / NANOSECONDS_PER_MICROSECOND,
             tags: Vec::new(),
@@ -2333,8 +2309,7 @@ mod tests {
     /// this source's just-stopped window.
     fn source_flushed(robot: i64, publish_timestamp_ns: i64, producer_pid: u32) -> Envelope {
         Envelope::SourceFlushed {
-            robot_index: robot,
-            robot_instance: 0,
+            source: Source::robot_instance(robot, 0),
             publish_timestamp_ns,
             producer_pid,
         }
@@ -2344,8 +2319,7 @@ mod tests {
     /// (decoupled) capture timestamp.
     fn datum_full(robot: i64, publish_ts: i64, capture_us: i64, value: i64) -> Envelope {
         Envelope::Data {
-            robot_index: robot,
-            robot_instance: 0,
+            source: Source::robot_instance(robot, 0),
             data_type: "joints".into(),
             sensor_name: Some("waist".into()),
             publish_timestamp_ns: publish_ts,
@@ -2481,8 +2455,7 @@ mod tests {
             spawn_with_context(store.clone(), context, dispatcher_context, shutdown_rx);
         // The SDK labels its data with the robot's row.
         tx.send(Envelope::StartRecording {
-            robot_index,
-            robot_instance: 0,
+            source: Source::robot_instance(robot_index, 0),
             robot_name: None,
             dataset_index: Some(dataset_index),
             dataset_name: None,
@@ -2873,8 +2846,8 @@ mod tests {
         let context = test_context(dir.path().join("recordings"), store.clone());
         let mut dispatcher = Dispatcher::new(store, context, DispatcherContext::default());
 
-        let source = (1, 0);
-        let entry = dispatcher.windows.entry(source).or_default();
+        let source = Source::robot_instance(1, 0);
+        let entry = dispatcher.windows.entry(source.clone()).or_default();
         for (recording_index, started_at_ns) in [(1, 100), (2, 200)] {
             let mut window = test_window(recording_index, started_at_ns);
             window.stopped_at_ns = Some(started_at_ns + 50);
@@ -3002,8 +2975,7 @@ mod tests {
         publish_offsets_us: &[u32],
     ) -> Envelope {
         Envelope::VideoChunkReady {
-            robot_index: robot,
-            robot_instance: 0,
+            source: Source::robot_instance(robot, 0),
             data_type: "RGB_IMAGES".into(),
             sensor_name: Some("camera_0".into()),
             publish_timestamp_ns: publish_ts,
@@ -3025,8 +2997,7 @@ mod tests {
     fn spool_placeholder_nut(recordings_root: &std::path::Path, publish_ts: i64, thread_id: i64) {
         let path = paths::spool_chunk_path(
             recordings_root,
-            1,
-            0,
+            &Source::robot_instance(1, 0),
             "RGB_IMAGES",
             Some("camera_0"),
             publish_ts,
@@ -3078,8 +3049,7 @@ mod tests {
         );
         let spool_path = paths::spool_chunk_path(
             &recordings_root,
-            1,
-            0,
+            &Source::robot_instance(1, 0),
             "RGB_IMAGES",
             Some("camera_0"),
             publish_ts,
@@ -3102,13 +3072,13 @@ mod tests {
         let context = test_context(recordings_root.clone(), store.clone());
         let mut dispatcher = Dispatcher::new(store.clone(), context, DispatcherContext::default());
 
-        let source = (1, 0);
+        let source = Source::robot_instance(1, 0);
         let opened_at = Instant::now();
         // The chunk opens inside the window and its frames run past the stop.
         let stop_ns = 150 + 25 * 1_000;
         dispatcher.handle_inbound(start(1, 100), opened_at).await;
         dispatcher
-            .handle_stop(source, stop_ns, stop_ns, &[], opened_at)
+            .handle_stop(source.clone(), stop_ns, stop_ns, &[], opened_at)
             .await;
 
         let (publish_ts, thread_id) = (150, 7);
@@ -3145,12 +3115,12 @@ mod tests {
         let context = test_context(recordings_root.clone(), store.clone());
         let mut dispatcher = Dispatcher::new(store.clone(), context, DispatcherContext::default());
 
-        let source = (1, 0);
+        let source = Source::robot_instance(1, 0);
         let opened_at = Instant::now();
         let stop_ns = 150 + 25 * 1_000;
         dispatcher.handle_inbound(start(1, 100), opened_at).await;
         dispatcher
-            .handle_stop(source, stop_ns, stop_ns, &[], opened_at)
+            .handle_stop(source.clone(), stop_ns, stop_ns, &[], opened_at)
             .await;
 
         let (publish_ts, thread_id) = (150, 7);
@@ -3173,8 +3143,7 @@ mod tests {
         assert_eq!(dispatcher.orphan_drops, 1);
         let spool_path = paths::spool_chunk_path(
             &recordings_root,
-            1,
-            0,
+            &Source::robot_instance(1, 0),
             "RGB_IMAGES",
             Some("camera_0"),
             publish_ts,
@@ -3558,8 +3527,7 @@ mod tests {
         tx.send(start(1, 100)).await.unwrap();
         tx.send(datum(1, 110, 1)).await.unwrap();
         tx.send(Envelope::CancelRecording {
-            robot_index: 1,
-            robot_instance: 0,
+            source: Source::robot_instance(1, 0),
             timestamp_us: 120,
         })
         .await
@@ -3604,8 +3572,7 @@ mod tests {
             .await
             .unwrap();
         tx.send(Envelope::StopRecording {
-            robot_index: 1,
-            robot_instance: 0,
+            source: Source::robot_instance(1, 0),
             publish_timestamp_ns: PUBLISH_STOP_NS,
             timestamp_us: CALLER_STOP_US,
             tags: Vec::new(),
@@ -3640,8 +3607,7 @@ mod tests {
             .await
             .unwrap();
         tx.send(Envelope::CancelRecording {
-            robot_index: 1,
-            robot_instance: 0,
+            source: Source::robot_instance(1, 0),
             timestamp_us: CALLER_STOP_US,
         })
         .await
@@ -3724,7 +3690,7 @@ mod tests {
         assert_eq!(recordings.len(), 1);
         assert_eq!(recordings[0].recording_id, Some("rec-a".to_string()));
         assert_eq!(
-            dispatcher.windows[&(1, 0)]
+            dispatcher.windows[&Source::robot_instance(1, 0)]
                 .live
                 .as_ref()
                 .unwrap()
@@ -3757,7 +3723,7 @@ mod tests {
         let (store, dir) = open_store().await;
         let context = test_context(dir.path().join("recordings"), store.clone());
         let mut dispatcher = Dispatcher::new(store.clone(), context, DispatcherContext::default());
-        let source = (1, 0);
+        let source = Source::robot_instance(1, 0);
         let now = Instant::now();
         open_announced(&mut dispatcher, now).await;
 
@@ -3777,7 +3743,7 @@ mod tests {
         let (store, dir) = open_store().await;
         let context = test_context(dir.path().join("recordings"), store.clone());
         let mut dispatcher = Dispatcher::new(store.clone(), context, DispatcherContext::default());
-        let source = (1, 0);
+        let source = Source::robot_instance(1, 0);
         let now = Instant::now();
         open_announced(&mut dispatcher, now).await;
 
@@ -3809,7 +3775,9 @@ mod tests {
             .handle_recording_command(snapshot(&["rec-a"]), now)
             .await;
 
-        assert!(dispatcher.windows[&(1, 0)].live.is_some());
+        assert!(dispatcher.windows[&Source::robot_instance(1, 0)]
+            .live
+            .is_some());
     }
 
     #[tokio::test]
@@ -3825,7 +3793,9 @@ mod tests {
             .handle_recording_command(snapshot(&[]), now)
             .await;
 
-        assert!(dispatcher.windows[&(1, 0)].live.is_some());
+        assert!(dispatcher.windows[&Source::robot_instance(1, 0)]
+            .live
+            .is_some());
     }
 
     #[tokio::test]
@@ -3879,7 +3849,7 @@ mod tests {
 
         let recordings = store.recordings_for_source(1, 0).await.unwrap();
         assert_eq!(recordings.len(), 1, "the replay opened a second recording");
-        let entry = &dispatcher.windows[&(1, 0)];
+        let entry = &dispatcher.windows[&Source::robot_instance(1, 0)];
         assert!(
             entry.closing.is_empty(),
             "the replay retired the live window"
@@ -3912,7 +3882,7 @@ mod tests {
             .await;
 
         let live = recording_state
-            .live(&store, 1, 0)
+            .live(&store, &Source::robot_instance(1, 0))
             .await
             .expect("the recording the backend announced");
         assert_eq!(live.recording_id, Some("rec-a".to_string()));
@@ -3927,7 +3897,7 @@ mod tests {
             .release_due_holdback(now + dispatcher.holdback + Duration::from_millis(1))
             .await;
         let live = recording_state
-            .live(&store, 1, 0)
+            .live(&store, &Source::robot_instance(1, 0))
             .await
             .expect("still open");
         assert!(live.recording_index.is_some());
@@ -3935,7 +3905,10 @@ mod tests {
 
         dispatcher.handle_inbound(stop(1, 120), now).await;
         assert!(
-            recording_state.live(&store, 1, 0).await.is_none(),
+            recording_state
+                .live(&store, &Source::robot_instance(1, 0))
+                .await
+                .is_none(),
             "a stopped recording is not open"
         );
     }
@@ -3960,7 +3933,7 @@ mod tests {
             .handle_inbound(start(1, 100), Instant::now())
             .await;
         let live = recording_state
-            .live(&store, 1, 0)
+            .live(&store, &Source::robot_instance(1, 0))
             .await
             .expect("the recording started here");
         assert_eq!(live.recording_id, None);
@@ -3971,7 +3944,7 @@ mod tests {
             .await
             .unwrap();
         let live = recording_state
-            .live(&store, 1, 0)
+            .live(&store, &Source::robot_instance(1, 0))
             .await
             .expect("still open");
         assert_eq!(live.recording_id, Some("rec-a".to_string()));
@@ -4028,8 +4001,7 @@ mod tests {
         dispatcher
             .handle_inbound(
                 Envelope::CancelRecording {
-                    robot_index: 1,
-                    robot_instance: 0,
+                    source: Source::robot_instance(1, 0),
                     timestamp_us: 211,
                 },
                 now,
@@ -4091,7 +4063,7 @@ mod tests {
             .release_due_holdback(now + dispatcher.holdback + Duration::from_millis(1))
             .await;
 
-        let entry = &dispatcher.windows[&(1, 0)];
+        let entry = &dispatcher.windows[&Source::robot_instance(1, 0)];
         assert_eq!(
             entry.closing[0].stopped_at_ns,
             Some(200),
@@ -4120,7 +4092,7 @@ mod tests {
             .release_due_holdback(now + dispatcher.holdback + Duration::from_millis(1))
             .await;
 
-        let entry = &dispatcher.windows[&(1, 0)];
+        let entry = &dispatcher.windows[&Source::robot_instance(1, 0)];
         assert_eq!(
             entry.live.as_ref().unwrap().started_at_ns,
             5_000_000,
@@ -4152,7 +4124,7 @@ mod tests {
             .release_due_holdback(now + dispatcher.holdback + Duration::from_millis(1))
             .await;
 
-        let entry = &dispatcher.windows[&(1, 0)];
+        let entry = &dispatcher.windows[&Source::robot_instance(1, 0)];
         assert_eq!(entry.closing[0].stopped_at_ns, Some(3_000_000_000));
         assert_eq!(entry.live.as_ref().unwrap().started_at_ns, 3_000_000_000);
     }
@@ -4250,7 +4222,10 @@ mod tests {
             recordings[0].stopped_at.is_some(),
             "the stop left it running"
         );
-        assert!(recording_state.live(&store, 1, 0).await.is_none());
+        assert!(recording_state
+            .live(&store, &Source::robot_instance(1, 0))
+            .await
+            .is_none());
     }
 
     #[tokio::test]
@@ -4366,7 +4341,9 @@ mod tests {
             "B must survive a stop naming its predecessor"
         );
         assert!(
-            dispatcher.windows[&(1, 0)].live.is_some(),
+            dispatcher.windows[&Source::robot_instance(1, 0)]
+                .live
+                .is_some(),
             "B's window must still be live"
         );
     }
@@ -4429,8 +4406,7 @@ mod tests {
         tx.send(start(1, 130)).await.unwrap();
         tx.send(datum(1, 140, 2)).await.unwrap();
         tx.send(Envelope::CancelRecording {
-            robot_index: 1,
-            robot_instance: 0,
+            source: Source::robot_instance(1, 0),
             timestamp_us: 150,
         })
         .await
@@ -4478,7 +4454,7 @@ mod tests {
             },
         );
 
-        let source = (1, 0);
+        let source = Source::robot_instance(1, 0);
         let opened_at = Instant::now();
         dispatcher.handle_inbound(start(1, 100), opened_at).await;
         assert!(dispatcher.windows.get(&source).unwrap().live.is_some());
@@ -4524,7 +4500,7 @@ mod tests {
         let context = test_context(dir.path().join("recordings"), store.clone());
         let mut dispatcher = Dispatcher::new(store.clone(), context, DispatcherContext::default());
 
-        let source = (1, 0);
+        let source = Source::robot_instance(1, 0);
         let opened_at = Instant::now();
         dispatcher.handle_inbound(start(1, 100), opened_at).await;
 
@@ -4551,8 +4527,7 @@ mod tests {
         dispatcher
             .handle_inbound(
                 Envelope::StopRecording {
-                    robot_index: 1,
-                    robot_instance: 0,
+                    source: Source::robot_instance(1, 0),
                     publish_timestamp_ns: 200,
                     timestamp_us: 0,
                     tags: vec!["good-run".into()],
@@ -4632,12 +4607,12 @@ mod tests {
         let context = test_context(dir.path().join("recordings"), store.clone());
         let mut dispatcher = Dispatcher::new(store.clone(), context, DispatcherContext::default());
 
-        let source = (1, 0);
+        let source = Source::robot_instance(1, 0);
         let opened_at = Instant::now();
         dispatcher.handle_inbound(start(1, 100), opened_at).await;
         let stopped_at = opened_at + Duration::from_millis(1);
         dispatcher
-            .handle_stop(source, 200, 200, &[], stopped_at)
+            .handle_stop(source.clone(), 200, 200, &[], stopped_at)
             .await;
         assert_eq!(
             dispatcher.windows.get(&source).unwrap().closing.len(),
@@ -4672,12 +4647,12 @@ mod tests {
         let context = test_context(dir.path().join("recordings"), store.clone());
         let mut dispatcher = Dispatcher::new(store.clone(), context, DispatcherContext::default());
 
-        let source = (1, 0);
+        let source = Source::robot_instance(1, 0);
         let opened_at = Instant::now();
         dispatcher.handle_inbound(start(1, 100), opened_at).await;
         let stopped_at = opened_at + Duration::from_millis(1);
         dispatcher
-            .handle_stop(source, 200, 200, &[], stopped_at)
+            .handle_stop(source.clone(), 200, 200, &[], stopped_at)
             .await;
 
         // Well past the retention deadline.
@@ -4716,12 +4691,12 @@ mod tests {
         let context = test_context(dir.path().join("recordings"), store.clone());
         let mut dispatcher = Dispatcher::new(store.clone(), context, DispatcherContext::default());
 
-        let source = (1, 0);
+        let source = Source::robot_instance(1, 0);
         let opened_at = Instant::now();
         dispatcher.handle_inbound(start(1, 100), opened_at).await;
         let stopped_at = opened_at + Duration::from_millis(1);
         dispatcher
-            .handle_stop(source, 200, 200, &[], stopped_at)
+            .handle_stop(source.clone(), 200, 200, &[], stopped_at)
             .await;
 
         let at_cap = stopped_at + FLUSH_MARKER_WAIT_CAP + Duration::from_millis(1);
@@ -4740,8 +4715,7 @@ mod tests {
     /// A producer's claim that it is logging video, before any chunk sealed.
     fn video_producer_active(robot: i64, publish_ts: i64, producer_pid: u32) -> Envelope {
         Envelope::VideoProducerActive {
-            robot_index: robot,
-            robot_instance: 0,
+            source: Source::robot_instance(robot, 0),
             publish_timestamp_ns: publish_ts,
             producer_pid,
         }
@@ -4759,7 +4733,7 @@ mod tests {
         let context = test_context(recordings_root.clone(), store.clone());
         let mut dispatcher = Dispatcher::new(store.clone(), context, DispatcherContext::default());
 
-        let source = (1, 0);
+        let source = Source::robot_instance(1, 0);
         let opened_at = Instant::now();
         dispatcher.handle_inbound(start(1, 100), opened_at).await;
 
@@ -4773,7 +4747,7 @@ mod tests {
 
         let stopped_at = opened_at + Duration::from_millis(2);
         dispatcher
-            .handle_stop(source, 200, 200, &[], stopped_at)
+            .handle_stop(source.clone(), 200, 200, &[], stopped_at)
             .await;
 
         // The lifecycle process owns no video, so its marker lands at once.
@@ -4828,11 +4802,11 @@ mod tests {
         let context = test_context(dir.path().join("recordings"), store.clone());
         let mut dispatcher = Dispatcher::new(store.clone(), context, DispatcherContext::default());
 
-        let source = (1, 0);
+        let source = Source::robot_instance(1, 0);
         let opened_at = Instant::now();
         dispatcher.handle_inbound(start(1, 100), opened_at).await;
         dispatcher
-            .handle_stop(source, 200, 200, &[], opened_at)
+            .handle_stop(source.clone(), 200, 200, &[], opened_at)
             .await;
 
         // Published after the stop: past every window's upper bound.
@@ -4863,7 +4837,7 @@ mod tests {
         let context = test_context(recordings_root.clone(), store.clone());
         let mut dispatcher = Dispatcher::new(store.clone(), context, DispatcherContext::default());
 
-        let source = (1, 0);
+        let source = Source::robot_instance(1, 0);
         let opened_at = Instant::now();
         dispatcher.handle_inbound(start(1, 100), opened_at).await;
 
@@ -4879,7 +4853,7 @@ mod tests {
 
         let stopped_at = opened_at + Duration::from_millis(2);
         dispatcher
-            .handle_stop(source, 200, 200, &[], stopped_at)
+            .handle_stop(source.clone(), 200, 200, &[], stopped_at)
             .await;
 
         // Producer B owns no video, so its marker lands immediately.
