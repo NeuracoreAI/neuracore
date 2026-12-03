@@ -27,9 +27,12 @@
 //! so a refresh that finds the recording gone runs that barrier here: see
 //! [`crate::writer::flush_source_detached`].
 //!
-//! What [`epoch`] hands out is a per-source counter, bumped whenever this
-//! process observes the source cross a recording boundary — never a property of
-//! the recording itself. A start timestamp cannot serve: two recordings may be
+//! What [`epoch`] hands out is drawn from one process-wide counter whenever
+//! this process observes a source cross a recording boundary — never a property
+//! of the recording itself. It is process-wide rather than per source because a
+//! robot's streams outlive any one source: an importer records each item under
+//! its own source, and per-source counters would hand every item's first
+//! recording the same epoch. A start timestamp cannot serve: two recordings may be
 //! opened with the same one (`nc.start_recording(timestamp=...)` takes it from
 //! the caller), and a caller that saw no change would carry the previous
 //! recording's timeline into the new one.
@@ -39,6 +42,7 @@
 //! only its scope comes from here.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{LazyLock, Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -91,9 +95,9 @@ fn is_other(held: &LiveRecording, found: &LiveRecording) -> bool {
 struct Entry {
     /// The recording this source has open, or `None` for none.
     open: Option<LiveRecording>,
-    /// Bumped every time `open` crosses a boundary, and handed out as the
-    /// epoch. A counter rather than anything drawn from the recording, so two
-    /// recordings sharing a start timestamp are still two.
+    /// Replaced from [`NEXT_EPOCH`] every time `open` crosses a boundary, and
+    /// handed out as the epoch. A counter rather than anything drawn from the
+    /// recording, so two recordings sharing a start timestamp are still two.
     epoch: i64,
     /// Bumped on every local write. A refresh carries the value it read before
     /// querying and is discarded if it changed meanwhile, so a daemon answer
@@ -107,6 +111,12 @@ struct Entry {
 }
 
 static ENTRIES: LazyLock<RwLock<Entries>> = LazyLock::new(|| RwLock::new(Entries::new()));
+
+static NEXT_EPOCH: AtomicI64 = AtomicI64::new(1);
+
+fn next_epoch() -> i64 {
+    NEXT_EPOCH.fetch_add(1, Ordering::Relaxed)
+}
 
 /// The refresh thread's channel, keyed by owning pid so a forked child spawns
 /// its own rather than sending into a thread that did not survive the fork.
@@ -122,7 +132,7 @@ static REFRESH: LazyLock<Mutex<RefreshThread>> = LazyLock::new(|| {
     })
 });
 
-/// This source's boundary counter, or `None` when it has no recording open —
+/// This source's current epoch, or `None` when it has no recording open —
 /// or when nothing has answered yet.
 ///
 /// Never blocks and never asks the daemon: a stale entry only schedules the
@@ -221,7 +231,7 @@ pub(crate) fn note_local_start(source: &Source, started_at_us: i64) {
     let entry = entry_mut(&mut entries, source);
     // Unconditional, unlike a refresh: this call *is* a new recording, whatever
     // timestamp it carries, so a caller that reuses one still sees a boundary.
-    entry.epoch = entry.epoch.wrapping_add(1);
+    entry.epoch = next_epoch();
     entry.open = Some(LiveRecording {
         recording_index: None,
         recording_id: None,
@@ -356,7 +366,7 @@ fn apply_refresh(source: &Source, seq_before: u64, found: Option<LiveRecording>)
             return;
         }
         if crossed_a_boundary(entry.open.as_ref(), found.as_ref()) {
-            entry.epoch = entry.epoch.wrapping_add(1);
+            entry.epoch = next_epoch();
         }
         let left = left_a_recording(entry.open.as_ref(), found.as_ref());
         entry.open = found;
@@ -557,6 +567,82 @@ mod tests {
         assert!(second_epoch.is_some());
         assert_eq!(epoch(&second), second_epoch);
         assert_eq!(epoch(&live), live_epoch);
+    }
+
+    #[test]
+    fn consecutive_import_items_of_one_robot_are_different_recordings() {
+        // An importer worker records each item under its own source, one after
+        // another, and every stream of the robot sees all of them. Each item's
+        // first recording must not share an epoch with the item before it, or
+        // the stream keeps that item's timeline and refuses the next item's
+        // opening frames whenever they sit below where the last one ended.
+        let first = Source::import_item("cache-sequential-session", "episode-1", "attempt-1");
+        let second = Source::import_item("cache-sequential-session", "episode-2", "attempt-1");
+        note_local_start(&first, 1_000);
+        let first_epoch = epoch(&first);
+        note_local_end(&first);
+
+        note_local_start(&second, 2_000);
+
+        assert!(first_epoch.is_some());
+        assert_ne!(epoch(&second), first_epoch);
+    }
+
+    #[test]
+    fn a_robot_instance_after_an_import_item_is_a_different_recording() {
+        let item = Source::import_item("cache-mixed-session", "episode-1", "attempt-1");
+        let live = source(1200);
+        note_local_start(&item, 5_000);
+        let item_epoch = epoch(&item);
+        note_local_end(&item);
+
+        note_local_start(&live, 5_000);
+
+        assert_ne!(epoch(&live), item_epoch);
+    }
+
+    #[test]
+    fn a_refresh_onto_another_sources_recording_is_still_a_boundary() {
+        let local = source(1201);
+        let remote = source(1202);
+        note_local_start(&local, 100);
+        let local_epoch = epoch(&local);
+        note_local_end(&local);
+
+        apply_refresh(&remote, seq_of(&remote), opened(Some(1), 100));
+
+        assert!(epoch(&remote).is_some());
+        assert_ne!(epoch(&remote), local_epoch);
+    }
+
+    #[test]
+    fn concurrent_starts_never_share_an_epoch() {
+        let handles: Vec<_> = (0..8)
+            .map(|worker| {
+                std::thread::spawn(move || {
+                    (0..50)
+                        .map(|item| {
+                            let source = Source::import_item(
+                                "cache-concurrent-session",
+                                format!("worker-{worker}-item-{item}"),
+                                "attempt-1",
+                            );
+                            note_local_start(&source, 1_000);
+                            let seen = epoch(&source).expect("just started");
+                            note_local_end(&source);
+                            seen
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+
+        let epochs: Vec<i64> = handles
+            .into_iter()
+            .flat_map(|handle| handle.join().unwrap())
+            .collect();
+        let distinct: std::collections::HashSet<_> = epochs.iter().collect();
+        assert_eq!(distinct.len(), epochs.len());
     }
 
     #[test]

@@ -234,6 +234,27 @@ pub(crate) fn query_recording_state(
     })
 }
 
+/// Send `request` to the daemon's registry service once and wait up to
+/// `timeout_s` for its reply.
+///
+/// For a request whose answer waits on the network: re-asking would start
+/// the work again. `Ok(None)` means nothing answered in time.
+pub(crate) fn registry_once(
+    request: &RegistryRequest,
+    timeout_s: f64,
+) -> Result<Option<RegistryReply>, ProducerError> {
+    let request_bytes = request.encode()?;
+    with_producer(|state| {
+        request_reply_once(
+            &state.registry_client,
+            &request_bytes,
+            bounded_timeout(timeout_s),
+            "registry",
+            |payload| Ok(Some(RegistryReply::decode(payload)?)),
+        )
+    })
+}
+
 /// Send `request` to the daemon's registry service, re-asking until it
 /// answers or `timeout_s` elapses.
 ///

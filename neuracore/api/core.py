@@ -27,7 +27,9 @@ from neuracore.data_daemon.daemon_control import ensure_daemon_running
 
 from ..core.auth import get_auth
 from ..core.exceptions import DatasetError, RobotError, ServerUnreachableError
-from ..core.robot import Robot, get_robot
+from ..core.robot import Robot
+from ..core.robot import attach as _attach_local_robot
+from ..core.robot import get_robot
 from ..core.robot import init as _init_robot
 from ..core.robot import update_robot_name as _update_robot_name
 from .globals import GlobalSingleton
@@ -212,7 +214,7 @@ def connect_robot(
     )
     GlobalSingleton()._active_robot = robot
     if robot.is_registered:
-        StreamManagerOrchestrator().get_provider_manager(robot.id, robot.instance)
+        StreamManagerOrchestrator().get_provider_manager(robot.id, instance)
     else:
         threading.Thread(
             target=_start_live_data_once_registered,
@@ -220,6 +222,18 @@ def connect_robot(
             name=f"neuracore-live-data-{robot_name}-{instance}",
             daemon=True,
         ).start()
+    return robot
+
+
+def _attach_robot(robot_name: str, robot_id: str, shared: bool) -> Robot:
+    """Make a handle for an existing robot active to record import items.
+
+    Unlike connect_robot, the handle has no robot instance: it has no daemon
+    robot row and shares no live data.
+    """
+    robot = _attach_local_robot(robot_name, robot_id, shared)
+    GlobalSingleton()._active_robot = robot
+    ensure_daemon_running()
     return robot
 
 
@@ -234,7 +248,11 @@ def _start_live_data_once_registered(robot: Robot) -> None:
     deadline = time.monotonic() + LIVE_DATA_WAIT_S
     try:
         while time.monotonic() < deadline:
-            if get_auth().is_offline or robot._robot_index is None:
+            if (
+                get_auth().is_offline
+                or robot._robot_index is None
+                or robot.instance is None
+            ):
                 return
             state = bridge.robot_row_state(robot._robot_index)
             if state is None or state.status == "failed":
@@ -325,6 +343,9 @@ def start_recording(
     robot_name: str | None = None,
     instance: int = 0,
     timestamp: float | None = None,
+    *,
+    import_session_id: str | None = None,
+    item_key: str | None = None,
 ) -> None:
     """Start recording data for a specific robot.
 
@@ -339,6 +360,9 @@ def start_recording(
         timestamp: Optional capture time (Unix seconds) for the recording's
             start, matching the ``log_*`` methods. When omitted, the current
             time is captured.
+        import_session_id: Import session the recording belongs to, used by
+            the dataset importer. Given together with ``item_key``.
+        item_key: Stable key of the imported item within the import session.
 
     Raises:
         RobotError: If no robot is active and no robot_name is provided,
@@ -380,7 +404,12 @@ def start_recording(
         )
     assert active_dataset.dataset_index is not None
     _require_daemon_rows(robot, active_dataset.dataset_index, active_dataset.name)
-    robot.start_recording(active_dataset.dataset_index, timestamp=timestamp)
+    robot.start_recording(
+        active_dataset.dataset_index,
+        timestamp=timestamp,
+        import_session_id=import_session_id,
+        item_key=item_key,
+    )
 
 
 def _require_daemon_rows(robot: Robot, dataset_index: int, dataset_name: str) -> None:
@@ -562,7 +591,7 @@ def stop_live_data(robot_name: str | None = None, instance: int = 0) -> None:
     if not robot.is_registered:
         # Never registered, so its live data never started.
         return
-    StreamManagerOrchestrator().remove_manager(robot.id, robot.instance)
+    StreamManagerOrchestrator().remove_manager(robot.id, instance)
 
 
 def cancel_recording(

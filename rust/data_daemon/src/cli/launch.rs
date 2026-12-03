@@ -524,6 +524,7 @@ fn run_daemon(
                     packages_root: crate::storage::paths::robot_packages_root(&recordings_root),
                     bus: event_bus.clone(),
                     offline: config_for_runtime.offline.unwrap_or(false),
+                    client: status_client.clone(),
                 },
                 listener::StatusSources {
                     config_path: config_path.clone(),

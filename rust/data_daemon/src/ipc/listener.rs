@@ -22,8 +22,9 @@ use std::time::Duration;
 
 use data_daemon_shared::{
     short_name, Connection, DatasetSpec, Envelope, HealthReply, HealthRequest, ReasonCount,
-    RecordingStateQuery, RecordingStateReply, RegistryReply, RegistryRequest, RobotSpec, RowState,
-    RowStatus, StatusReply, StatusRequest, VersionReply, VersionRequest, DAEMON_OFFLINE_REASON,
+    RecordingStateQuery, RecordingStateReply, RegistryReply, RegistryRequest, RobotPackageSpec,
+    RobotSpec, RowState, RowStatus, StatusReply, StatusRequest, VersionReply, VersionRequest,
+    DAEMON_OFFLINE_REASON,
 };
 use iceoryx2::active_request::ActiveRequest;
 use iceoryx2::port::server::Server;
@@ -35,9 +36,10 @@ use tokio::task::JoinHandle;
 use tokio::time::{sleep, Instant};
 
 use crate::api::auth::api_key_saved;
-use crate::api::models::OrgSummary;
+use crate::api::models::{OrgSummary, RobotRegistrationResponse};
 use crate::api::ApiClient;
 use crate::cloud::read_org_id_from_config_async;
+use crate::cloud::robot_packages;
 use crate::ipc::node::IpcTransport;
 use crate::lifecycle::shutdown::ShutdownSignal;
 use crate::pipeline::dispatcher::RecordingState;
@@ -81,6 +83,19 @@ pub struct RegistrySources {
     /// Whether the daemon runs offline (the offline profile), so it never
     /// asks the server to confirm a row.
     pub offline: bool,
+    /// The backend client robot packages are sent with. `None` in the
+    /// offline profile or when it could not be built.
+    pub client: Option<Arc<ApiClient>>,
+}
+
+/// A registry request the daemon has received.
+type RegistryQuery = ActiveRequest<ipc::Service, [u8], (), [u8], ()>;
+
+/// A robot package being sent, answered once the upload is over. The
+/// listener keeps draining recordings meanwhile.
+struct PendingPackage {
+    query: RegistryQuery,
+    upload: JoinHandle<RegistryReply>,
 }
 
 /// What the status query reads besides the state store.
@@ -156,6 +171,8 @@ pub async fn run(
     let mut empty_drains: u32 = 0;
     // Status queries waiting for organisation names, answered on later passes.
     let mut pending_status: Vec<PendingStatus> = Vec::new();
+    // Robot packages being sent, answered once each upload is over.
+    let mut pending_packages: Vec<PendingPackage> = Vec::new();
 
     loop {
         // -- Synchronous drain --------------------------------------------------
@@ -203,13 +220,13 @@ pub async fn run(
 
         // -- Answer registry requests --------------------------------------------
         // Connecting a robot or selecting a dataset only writes its row; the
-        // server is asked elsewhere, so no answer here waits on the network.
+        // server is asked elsewhere. Sending a robot package does wait on the
+        // network, so it is answered on a later pass once the upload is over.
         serve_registry_requests(
             transport.registry_server(),
             &store,
-            &registry.packages_root,
-            &registry.bus,
-            registry.offline,
+            &registry,
+            &mut pending_packages,
         )
         .await;
 
@@ -398,10 +415,22 @@ async fn serve_recording_state_queries(
 async fn serve_registry_requests(
     server: &Server<ipc::Service, [u8], (), [u8], ()>,
     store: &SqliteStateStore,
-    packages_root: &Path,
-    bus: &EventBus,
-    offline: bool,
+    registry: &RegistrySources,
+    pending: &mut Vec<PendingPackage>,
 ) {
+    let mut waiting = Vec::with_capacity(pending.len());
+    for package in pending.drain(..) {
+        if package.upload.is_finished() {
+            let reply = package.upload.await.unwrap_or_else(|error| {
+                RegistryReply::Refused(format!("sending the robot package failed: {error}"))
+            });
+            send_registry_reply(package.query, &reply);
+        } else {
+            waiting.push(package);
+        }
+    }
+    *pending = waiting;
+
     loop {
         let active = match server.receive() {
             Ok(Some(active)) => active,
@@ -418,28 +447,94 @@ async fn serve_registry_requests(
                 continue;
             }
         };
-        let mut reply = answer_registry_request(store, packages_root, bus, request).await;
-        if offline {
+        if let RegistryRequest::SendRobotPackage(spec) = request {
+            match start_package_send(spec, registry) {
+                Ok(upload) => pending.push(PendingPackage {
+                    query: active,
+                    upload,
+                }),
+                Err(refused) => send_registry_reply(active, &refused),
+            }
+            continue;
+        }
+        let mut reply =
+            answer_registry_request(store, &registry.packages_root, &registry.bus, request).await;
+        if registry.offline {
             reply = mark_daemon_offline(reply);
         }
-        let bytes = match reply.encode() {
-            Ok(bytes) => bytes,
-            Err(error) => {
-                tracing::warn!(%error, "failed to encode registry reply");
-                continue;
-            }
-        };
-        let response = match active.loan_slice_uninit(bytes.len()) {
-            Ok(response) => response,
-            Err(error) => {
-                tracing::warn!(%error, "failed to loan registry reply sample");
-                continue;
-            }
-        };
-        if let Err(error) = response.write_from_slice(&bytes).send() {
-            tracing::warn!(%error, "failed to send registry reply");
-        }
+        send_registry_reply(active, &reply);
     }
+}
+
+/// Send `reply` as the answer to `query`.
+fn send_registry_reply(query: RegistryQuery, reply: &RegistryReply) {
+    let bytes = match reply.encode() {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            tracing::warn!(%error, "failed to encode registry reply");
+            return;
+        }
+    };
+    let response = match query.loan_slice_uninit(bytes.len()) {
+        Ok(response) => response,
+        Err(error) => {
+            tracing::warn!(%error, "failed to loan registry reply sample");
+            return;
+        }
+    };
+    if let Err(error) = response.write_from_slice(&bytes).send() {
+        tracing::warn!(%error, "failed to send registry reply");
+    }
+}
+
+/// Start sending a robot package with [`robot_packages::send_package`], or
+/// the refusal when it cannot be sent at all. No robot row is involved: the
+/// SDK resolved the robot with the server itself.
+fn start_package_send(
+    spec: RobotPackageSpec,
+    registry: &RegistrySources,
+) -> Result<JoinHandle<RegistryReply>, RegistryReply> {
+    let refuse = |why: &str| Err(RegistryReply::Refused(why.into()));
+    if registry.offline {
+        return refuse("the daemon runs offline, so it cannot send a robot package");
+    }
+    let Some(client) = registry.client.as_ref().map(Arc::clone) else {
+        return refuse("the daemon has no connection to the server to send a robot package");
+    };
+    if spec.org_id.is_empty() {
+        return refuse("no organization is selected");
+    }
+    if spec.robot_id.is_empty() {
+        return refuse("the robot has no server id");
+    }
+    let path = PathBuf::from(&spec.package_path);
+    // The daemon only reads or deletes a package in its own folder.
+    if !is_in_robot_packages(&registry.packages_root, &path) {
+        return refuse("the robot package is outside the package folder");
+    }
+    Ok(tokio::spawn(async move {
+        let registered = RobotRegistrationResponse {
+            robot_id: spec.robot_id,
+            has_urdf: spec.has_urdf,
+        };
+        let sent = robot_packages::send_package(
+            &client,
+            &spec.org_id,
+            &path,
+            &registered,
+            spec.shared,
+            spec.overwrite_urdf,
+        )
+        .await;
+        robot_packages::remove_package(&path).await;
+        match sent {
+            Ok(()) => RegistryReply::Sent,
+            Err(error) => {
+                tracing::warn!(%error, cloud_robot_id = registered.robot_id, "failed to send a robot package");
+                RegistryReply::Refused(error.to_string())
+            }
+        }
+    }))
 }
 
 /// Answer one registry request from the state store, waking the resolver
@@ -521,6 +616,11 @@ async fn answer_registry_request(
                 .dataset_index_for_cloud_id(&org_id, &cloud_dataset_id)
                 .await
                 .map(RegistryReply::Index)
+        }
+        // Waits on the network, so `serve_registry_requests` answers it later
+        // through `start_package_send` and never brings it here.
+        RegistryRequest::SendRobotPackage(_) => {
+            return RegistryReply::Refused("a robot package is sent on its own".into())
         }
     };
     answered.unwrap_or_else(|error: StateStoreError| {
@@ -1427,5 +1527,141 @@ mod tests {
         .await;
 
         assert!(reply.org_selected);
+    }
+
+    mod robot_package {
+        use super::*;
+
+        use crate::api::auth::StaticAuthProvider;
+        use crate::api::ApiClientOptions;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        fn registry(root: &Path, server: Option<&MockServer>, offline: bool) -> RegistrySources {
+            let client = server.map(|server| {
+                let options = ApiClientOptions {
+                    base_url: server.uri(),
+                    timeout: Duration::from_secs(5),
+                    max_retries: 0,
+                    max_backoff: Duration::from_secs(1),
+                };
+                Arc::new(
+                    ApiClient::new(options, Arc::new(StaticAuthProvider::new("token-1"))).unwrap(),
+                )
+            });
+            RegistrySources {
+                packages_root: root.to_path_buf(),
+                bus: EventBus::new(),
+                offline,
+                client,
+            }
+        }
+
+        fn upload(status: u16) -> Mock {
+            Mock::given(method("PUT"))
+                .and(path("/org/org-1/robots/cloud-robot-9/package"))
+                .respond_with(ResponseTemplate::new(status))
+        }
+
+        fn saved(root: &Path) -> PathBuf {
+            std::fs::create_dir_all(root).unwrap();
+            let package = root.join("package.zip");
+            std::fs::write(&package, b"zip bytes").unwrap();
+            package
+        }
+
+        fn spec(package: &Path, has_urdf: bool) -> RobotPackageSpec {
+            RobotPackageSpec {
+                org_id: "org-1".into(),
+                robot_id: "cloud-robot-9".into(),
+                shared: false,
+                has_urdf,
+                overwrite_urdf: false,
+                package_path: package.to_string_lossy().into_owned(),
+            }
+        }
+
+        async fn send(spec: RobotPackageSpec, registry: &RegistrySources) -> RegistryReply {
+            match start_package_send(spec, registry) {
+                Ok(upload) => upload.await.unwrap(),
+                Err(refused) => refused,
+            }
+        }
+
+        #[tokio::test]
+        async fn a_package_is_sent_and_deleted() {
+            let dir = TempDir::new().unwrap();
+            let root = dir.path().join(".robot_packages");
+            let package = saved(&root);
+            let server = MockServer::start().await;
+            upload(200).expect(1).mount(&server).await;
+
+            let reply = send(
+                spec(&package, false),
+                &registry(&root, Some(&server), false),
+            )
+            .await;
+
+            assert_eq!(reply, RegistryReply::Sent);
+            assert!(!package.exists());
+        }
+
+        #[tokio::test]
+        async fn a_package_the_server_needs_no_more_is_not_sent() {
+            let dir = TempDir::new().unwrap();
+            let root = dir.path().join(".robot_packages");
+            let package = saved(&root);
+            let server = MockServer::start().await;
+            upload(200).expect(0).mount(&server).await;
+
+            let reply = send(spec(&package, true), &registry(&root, Some(&server), false)).await;
+
+            assert_eq!(reply, RegistryReply::Sent);
+        }
+
+        #[tokio::test]
+        async fn a_failed_upload_is_refused_with_its_error() {
+            let dir = TempDir::new().unwrap();
+            let root = dir.path().join(".robot_packages");
+            let package = saved(&root);
+            let server = MockServer::start().await;
+            upload(503).mount(&server).await;
+
+            let reply = send(
+                spec(&package, false),
+                &registry(&root, Some(&server), false),
+            )
+            .await;
+
+            assert!(matches!(reply, RegistryReply::Refused(_)), "{reply:?}");
+        }
+
+        #[tokio::test]
+        async fn a_package_is_refused_without_a_way_to_send_it() {
+            let dir = TempDir::new().unwrap();
+            let root = dir.path().join(".robot_packages");
+            let package = saved(&root);
+            let server = MockServer::start().await;
+            upload(200).expect(0).mount(&server).await;
+            let outside = dir.path().join("outside.zip");
+            std::fs::write(&outside, b"zip bytes").unwrap();
+
+            let offline = send(spec(&package, false), &registry(&root, Some(&server), true)).await;
+            let no_client = send(spec(&package, false), &registry(&root, None, false)).await;
+            let elsewhere = send(
+                spec(&outside, false),
+                &registry(&root, Some(&server), false),
+            )
+            .await;
+            let mut unregistered = spec(&package, false);
+            unregistered.robot_id.clear();
+            let no_robot = send(unregistered, &registry(&root, Some(&server), false)).await;
+
+            for reply in [offline, no_client, elsewhere, no_robot] {
+                assert!(matches!(reply, RegistryReply::Refused(_)), "{reply:?}");
+            }
+            assert!(package.exists());
+            assert!(outside.exists());
+        }
     }
 }
