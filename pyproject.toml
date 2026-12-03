@@ -42,6 +42,7 @@ dependencies = [
     "pydantic>=2.10",
     "av==15.1.0",
     "aiortc==1.14.0",
+    "cryptography<51",
     "aiohttp-sse-client==0.2.1",
     "numpy-stl",
     "wget",
