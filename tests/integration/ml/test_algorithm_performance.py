@@ -31,6 +31,7 @@ from typing import cast
 import pytest
 import torch
 from neuracore_types import (
+    BatchedDoneData,
     BatchedJointData,
     DataType,
     JointData,
@@ -59,7 +60,12 @@ from common.transfer_cube import (
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-EPISODE_LENGTH: int = 400
+# Each rollout ends when the policy predicts done. A rollout that reaches
+# MAX_EPISODE_STEPS (the env's 20 s time limit) without predicting done counts
+# as a failure, so a policy that never stops cannot hang the run.
+DONE_THRESHOLD = 0.8
+MAX_EPISODE_STEPS: int = 1000
+DONE_NAME = "done"
 NC_CAM_NAME = "rgb_angle"
 MJ_CAM_NAME = "angle"
 MAX_REWARD = 4.0
@@ -92,7 +98,19 @@ INPUT_EMBODIMENT_DESCRIPTION = {
 }
 OUTPUT_EMBODIMENT_DESCRIPTION = {
     DataType.JOINT_TARGET_POSITIONS: _indexed_names(BimanualViperXTask.ACTION_KEYS),
+    DataType.DONE: _indexed_names([DONE_NAME]),
 }
+
+
+def _done_probability(predictions: dict) -> float:
+    """Return the predicted done probability for the current step."""
+    assert DataType.DONE in predictions, (
+        f"Expected {DataType.DONE.value} in the policy output, "
+        f"got: {[k.value for k in predictions]}"
+    )
+    done_data = cast(BatchedDoneData, predictions[DataType.DONE][DONE_NAME])
+    # (B, T, 1): first batch item, current step.
+    return float(done_data.done[0, 0, 0])
 
 
 def eval_model(
@@ -100,6 +118,16 @@ def eval_model(
     env: TransferCubeTask,
     num_rollouts: int,
 ) -> float:
+    """Roll out the policy and return the fraction of successful episodes.
+
+    Args:
+        policy: Policy to evaluate.
+        env: Transfer Cube environment.
+        num_rollouts: Number of episodes to run.
+
+    Returns:
+        The success rate.
+    """
     success = 0
     for episode_idx in range(num_rollouts):
         logger.info(f"Starting rollout {episode_idx + 1} / {num_rollouts}")
@@ -108,7 +136,8 @@ def eval_model(
         episode_max = 0
         horizon = 1
         actions = []
-        for i in range(EPISODE_LENGTH):
+        predicted_done = False
+        for i in range(MAX_EPISODE_STEPS):
             idx_in_horizon = i % horizon
             if idx_in_horizon == 0:
                 obs = env.get_observation()
@@ -126,6 +155,14 @@ def eval_model(
                     },
                 )
                 predictions = policy.predict(sync_point=sync_point, timeout=10)
+                done_prob = _done_probability(predictions)
+                if done_prob >= DONE_THRESHOLD:
+                    logger.info(
+                        f"Rollout {episode_idx + 1} predicted done at step {i} "
+                        f"(p={done_prob:.3f})"
+                    )
+                    predicted_done = True
+                    break
                 joint_target_positions = cast(
                     dict[str, BatchedJointData],
                     predictions[DataType.JOINT_TARGET_POSITIONS],
@@ -166,6 +203,12 @@ def eval_model(
             obs, reward, done = env.step(a, no_obs=True)
             episode_max = max(episode_max, reward)
 
+        if not predicted_done:
+            logger.info(
+                f"Rollout {episode_idx + 1} reached {MAX_EPISODE_STEPS} steps without "
+                "predicting done; counted as a failure"
+            )
+            continue
         if episode_max >= MAX_REWARD:
             success += 1
 
@@ -187,6 +230,12 @@ class TestAlgorithmPerformance:
         robot_ids = dataset.robot_ids
         assert len(robot_ids) == 1, f"Expected one robot in dataset, got {robot_ids}"
         robot_id = robot_ids[0]
+
+        # Cloud training cannot synthesize the done flag, so the dataset must log it.
+        assert DataType.DONE in dataset.data_types, (
+            f"[{algorithm_name}] dataset '{DATASET_NAME}' does not log "
+            f"{DataType.DONE.value}, which every algorithm is trained to predict"
+        )
 
         timestamp = int(time.time())
         gpu_type = algorithm_config_entry.get("gpu_type", DEFAULT_GPU_TYPE)
