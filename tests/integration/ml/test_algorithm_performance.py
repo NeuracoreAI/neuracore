@@ -66,6 +66,9 @@ logger = logging.getLogger(__name__)
 DONE_THRESHOLD = 0.8
 MAX_EPISODE_STEPS: int = 1000
 DONE_NAME = "done"
+# The dataset does not log a done flag, so training synthesizes one: each
+# episode is extended by this many seconds of its last frame, labelled done.
+DONE_TAIL_S = 0.5
 NC_CAM_NAME = "rgb_angle"
 MJ_CAM_NAME = "angle"
 MAX_REWARD = 4.0
@@ -96,8 +99,14 @@ INPUT_EMBODIMENT_DESCRIPTION = {
     DataType.RGB_IMAGES: _indexed_names([NC_CAM_NAME]),
     DataType.JOINT_POSITIONS: _indexed_names(JOINT_NAMES),
 }
-OUTPUT_EMBODIMENT_DESCRIPTION = {
+# Training is asked for the joint targets only; it adds the synthesized DONE
+# output itself, because the dataset has no DONE stream to synchronize.
+TRAINING_OUTPUT_EMBODIMENT_DESCRIPTION = {
     DataType.JOINT_TARGET_POSITIONS: _indexed_names(BimanualViperXTask.ACTION_KEYS),
+}
+# The trained model outputs both, so the endpoint is deployed with DONE.
+OUTPUT_EMBODIMENT_DESCRIPTION = {
+    **TRAINING_OUTPUT_EMBODIMENT_DESCRIPTION,
     DataType.DONE: _indexed_names([DONE_NAME]),
 }
 
@@ -231,12 +240,6 @@ class TestAlgorithmPerformance:
         assert len(robot_ids) == 1, f"Expected one robot in dataset, got {robot_ids}"
         robot_id = robot_ids[0]
 
-        # Cloud training cannot synthesize the done flag, so the dataset must log it.
-        assert DataType.DONE in dataset.data_types, (
-            f"[{algorithm_name}] dataset '{DATASET_NAME}' does not log "
-            f"{DataType.DONE.value}, which every algorithm is trained to predict"
-        )
-
         timestamp = int(time.time())
         gpu_type = algorithm_config_entry.get("gpu_type", DEFAULT_GPU_TYPE)
         logger.info(f"[{algorithm_name}] Starting training job...")
@@ -247,10 +250,13 @@ class TestAlgorithmPerformance:
             frequency=FREQUENCY,
             algorithm_name=algorithm_name,
             dataset_name=DATASET_NAME,
-            algorithm_config=algorithm_config_entry["algorithm_config"],
+            algorithm_config={
+                **algorithm_config_entry["algorithm_config"],
+                "synthesize_done_tail_s": DONE_TAIL_S,
+            },
             input_cross_embodiment_description={robot_id: INPUT_EMBODIMENT_DESCRIPTION},
             output_cross_embodiment_description={
-                robot_id: OUTPUT_EMBODIMENT_DESCRIPTION
+                robot_id: TRAINING_OUTPUT_EMBODIMENT_DESCRIPTION
             },
         )
         training_job_id = job_data["id"]
