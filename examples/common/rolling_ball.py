@@ -29,11 +29,26 @@ BALL_RADIUS: float = 0.025
 # is entirely in the direction and speed of the roll.
 BALL_START_XY: tuple[float, float] = (-0.29, 0.50)
 BALL_GEOM = "red_ball"
-LEFT_FINGER_GEOM = "vx300s_left/10_left_gripper_finger"
-RIGHT_FINGER_GEOM = "vx300s_right/10_right_gripper_finger"
+LEFT_FINGER_GEOMS = (
+    "vx300s_left/10_left_gripper_finger",
+    "vx300s_left/10_right_gripper_finger",
+)
+RIGHT_FINGER_GEOMS = (
+    "vx300s_right/10_left_gripper_finger",
+    "vx300s_right/10_right_gripper_finger",
+)
 
 # Ball is considered to be rolling above this planar speed (m/s).
 ROLLING_SPEED_THRESHOLD: float = 0.03
+# Centre height of a ball sitting on the table. The table surface is at z=0.
+BALL_REST_Z: float = BALL_RADIUS
+# A lift has to clear the table by this much. A one-step contact separation
+# is a fraction of a millimetre, so this ignores grazes that merely break
+# the table contact.
+LIFT_CLEARANCE_M: float = 0.015
+# How long the gripper must keep the ball above that height before the
+# episode counts as a catch. One control step is 0.02 s.
+LIFT_HOLD_S: float = 0.2
 
 
 class _BallTaskMixin:
@@ -44,6 +59,8 @@ class _BallTaskMixin:
         self._left_arm_touched = False
         self._ball_was_rolling = False
         self._caught_while_rolling = False
+        self._lift_hold_steps = 0
+        self._lift_latched = False
 
     @property
     def ball_qpos_adr(self) -> int:
@@ -133,16 +150,20 @@ class _BallTaskMixin:
                 0: nothing happened yet.
                 1: the left arm has hold of the ball.
                 2: the ball is rolling.
-                3: the right gripper touched the rolling ball.
-                4: the right gripper lifted the ball off the table.
+                3: the right gripper touched the ball.
+                4: the right gripper held the ball clearly above the table
+                   for ``LIFT_HOLD_S`` seconds. Stays at 4 for the rest of
+                   the episode once that hold has happened.
         """
         if not hasattr(self, "_left_arm_touched"):
             self._reset_ball_tracking()
 
-        contact_pairs = self._get_all_contact_pairs()
-        touch_left_gripper = (BALL_GEOM, LEFT_FINGER_GEOM) in contact_pairs
-        touch_right_gripper = (BALL_GEOM, RIGHT_FINGER_GEOM) in contact_pairs
-        touch_table = (BALL_GEOM, "table") in contact_pairs
+        contact_pairs = {
+            frozenset((geom_a, geom_b))
+            for geom_a, geom_b in self._get_all_contact_pairs()
+        }
+        touch_left_gripper = self._fingers_touch(contact_pairs, LEFT_FINGER_GEOMS)
+        touch_right_gripper = self._fingers_touch(contact_pairs, RIGHT_FINGER_GEOMS)
 
         planar_speed = float(np.linalg.norm(self.get_ball_velocity()[:2]))
         rolling = planar_speed > ROLLING_SPEED_THRESHOLD
@@ -152,7 +173,19 @@ class _BallTaskMixin:
         if touch_right_gripper and rolling:
             self._caught_while_rolling = True
 
-        if touch_right_gripper and not touch_table:  # Lifted off the table
+        lifted = (
+            touch_right_gripper
+            and float(self.get_ball_position()[2]) > BALL_REST_Z + LIFT_CLEARANCE_M
+        )
+        if lifted:
+            self._lift_hold_steps += 1
+        else:
+            self._lift_hold_steps = 0
+        hold_steps = max(1, int(round(LIFT_HOLD_S / self.dt)))
+        if self._lift_hold_steps >= hold_steps:
+            self._lift_latched = True
+
+        if self._lift_latched:  # Held off the table
             return 4
         elif touch_right_gripper:  # Reached the ball
             return 3
@@ -161,6 +194,19 @@ class _BallTaskMixin:
         elif self._left_arm_touched:  # Left arm made contact
             return 1
         return 0
+
+    @staticmethod
+    def _fingers_touch(
+        contact_pairs: set[frozenset[str]], finger_geoms: tuple[str, ...]
+    ) -> bool:
+        """Whether the ball is touching any of these finger geoms.
+
+        MuJoCo does not order the two geoms in a contact, so the pair is
+        stored as a set.
+        """
+        return any(
+            frozenset((BALL_GEOM, name)) in contact_pairs for name in finger_geoms
+        )
 
     @property
     def caught_while_rolling(self) -> bool:
