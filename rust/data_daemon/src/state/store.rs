@@ -360,7 +360,8 @@ pub trait StateStore: Send + Sync {
 
     /// The start notifier's periodic set, oldest first: recordings not yet
     /// started on the server that are cancelled (to settle), or whose start
-    /// was never sent and whose robot and dataset rows, if any, are confirmed.
+    /// was never sent and whose robot and dataset rows, if any, are confirmed
+    /// (an import waits on neither).
     async fn recordings_for_start_resweep(&self) -> Result<Vec<RecordingRow>, StateStoreError>;
 
     /// Stamp that the start notifier is sending the recording's start, so a
@@ -1902,14 +1903,15 @@ impl StateStore for SqliteStateStore {
               WHERE r.recording_id IS NULL AND r.backend_start_notified_at IS NULL \
                 AND (r.cancelled_at IS NOT NULL \
                      OR (r.start_sent_at IS NULL \
-                         AND (r.robot_index IS NULL \
-                              OR EXISTS (SELECT 1 FROM robots rb \
-                                          WHERE rb.robot_index = r.robot_index \
-                                            AND rb.status = 'done')) \
-                         AND (r.dataset_index IS NULL \
-                              OR EXISTS (SELECT 1 FROM datasets d \
-                                          WHERE d.dataset_index = r.dataset_index \
-                                            AND d.status = 'done')))) \
+                         AND (r.import_session_id IS NOT NULL \
+                              OR ((r.robot_index IS NULL \
+                                   OR EXISTS (SELECT 1 FROM robots rb \
+                                               WHERE rb.robot_index = r.robot_index \
+                                                 AND rb.status = 'done')) \
+                                  AND (r.dataset_index IS NULL \
+                                       OR EXISTS (SELECT 1 FROM datasets d \
+                                                   WHERE d.dataset_index = r.dataset_index \
+                                                     AND d.status = 'done')))))) \
            ORDER BY r.recording_index ASC",
         )
         .fetch_all(&self.read_pool)

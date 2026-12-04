@@ -126,6 +126,20 @@ impl ApiClientError {
         self.error_type(StatusCode::CONFLICT).as_deref() == Some("RECORDING_ALREADY_UPLOADED")
     }
 
+    /// True when an import recording's session is gone (404
+    /// `IMPORT_SESSION_NOT_FOUND`). A plain 404 may come from a backend
+    /// without the import endpoint, so it does not count.
+    pub fn is_import_session_not_found(&self) -> bool {
+        self.error_type(StatusCode::NOT_FOUND).as_deref() == Some("IMPORT_SESSION_NOT_FOUND")
+    }
+
+    /// True when another recording already holds an import item (409
+    /// `IMPORT_SESSION_ITEM_ALREADY_SAVED`).
+    pub fn is_import_item_already_saved(&self) -> bool {
+        self.error_type(StatusCode::CONFLICT).as_deref()
+            == Some("IMPORT_SESSION_ITEM_ALREADY_SAVED")
+    }
+
     /// The backend's `detail.error_type` when it responded with `expected`.
     fn error_type(&self, expected: StatusCode) -> Option<String> {
         let ApiClientError::Status { status, body } = self else {
@@ -646,6 +660,39 @@ impl ApiClient {
         serde_json::from_slice(&bytes)
             .map(Some)
             .map_err(ApiClientError::Decode)
+    }
+
+    /// `POST /org/{org}/import-sessions/{session}/recordings`.
+    ///
+    /// The import counterpart of [`recording_start`](Self::recording_start):
+    /// the backend takes the robot and dataset from the session, so the body
+    /// carries only the item and the start instant.
+    pub async fn import_recording_start(
+        &self,
+        org_id: &str,
+        import_session_id: &str,
+        item_key: &str,
+        start_timestamp_us: i64,
+    ) -> Result<String, ApiClientError> {
+        let path = format!("/org/{org_id}/import-sessions/{import_session_id}/recordings");
+        #[derive(Serialize)]
+        struct Body<'a> {
+            item_key: &'a str,
+            start_time: f64,
+            start_timestamp_us: i64,
+        }
+        let body = Body {
+            item_key,
+            start_time: microseconds_to_seconds(start_timestamp_us),
+            start_timestamp_us,
+        };
+        let response = self
+            .send_with_retry(Method::POST, &path, |builder| builder.json(&body))
+            .await?;
+        let bytes = response.bytes().await?;
+        let parsed: RecordingStartResponse =
+            serde_json::from_slice(&bytes).map_err(ApiClientError::Decode)?;
+        Ok(parsed.id)
     }
 
     /// `PUT /org/{org}/recording/{rec}/expected-trace-count`.
