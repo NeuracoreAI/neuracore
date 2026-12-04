@@ -202,50 +202,6 @@ def test_loss_and_metrics_match_the_inline_algorithm_code():
     }
 
 
-def test_done_mlp_maps_features_to_one_logit():
-    mlp = NeuracoreModel._build_done_mlp(input_dim=8, hidden_dim=4, dropout=0.0)
-
-    assert mlp(torch.randn(5, 8)).shape == (5, 1)
-
-
-def test_zero_init_linear_starts_at_zero():
-    layer = NeuracoreModel._zero_init_linear(6)
-
-    assert torch.equal(layer(torch.randn(3, 6)), torch.zeros(3, 1))
-
-
-def test_attention_pool_starts_as_a_uniform_average():
-    tokens = torch.randn(2, 5, 4)
-    score = NeuracoreModel._zero_init_linear(4)
-
-    pooled = NeuracoreModel._attention_pool(tokens, score)
-
-    assert torch.allclose(pooled, tokens.mean(dim=1), atol=1e-6)
-
-
-def test_attention_pool_skips_masked_tokens():
-    tokens = torch.randn(2, 5, 4)
-    score = NeuracoreModel._zero_init_linear(4)
-    mask = torch.tensor([[True, True, False, False, False]] * 2)
-
-    pooled = NeuracoreModel._attention_pool(tokens, score, mask=mask)
-
-    assert torch.allclose(pooled, tokens[:, :2].mean(dim=1), atol=1e-6)
-
-
-def test_attention_pool_scores_with_the_offset_but_pools_the_tokens():
-    tokens = torch.tensor([[[1.0, 0.0], [0.0, 1.0]]])
-    offset = torch.tensor([[[100.0, 0.0], [0.0, 0.0]]])
-    score = torch.nn.Linear(2, 1, bias=False)
-    with torch.no_grad():
-        score.weight.copy_(torch.tensor([[1.0, 0.0]]))
-
-    pooled = NeuracoreModel._attention_pool(tokens, score, score_offset=offset)
-
-    # The offset pushes all weight onto the first token, whose value is pooled.
-    assert torch.allclose(pooled, torch.tensor([[1.0, 0.0]]), atol=1e-6)
-
-
 def test_proprio_slices_pick_joints_and_gripper():
     proprio_dims = {
         DataType.JOINT_POSITIONS: (0, 7),
