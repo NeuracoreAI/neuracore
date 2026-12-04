@@ -6,7 +6,12 @@ from unittest.mock import MagicMock
 
 import pytest
 import torch
-from neuracore_types import BatchedEndEffectorPoseData, BatchedJointData, DataType
+from neuracore_types import (
+    BatchedDoneData,
+    BatchedEndEffectorPoseData,
+    BatchedJointData,
+    DataType,
+)
 from PIL import Image
 from torch.utils.data import Subset
 
@@ -16,6 +21,7 @@ from neuracore.ml.datasets.pytorch_neuracore_dataset import SampleIdentity
 from neuracore.ml.preprocessing.base import PreprocessingConfiguration
 from neuracore.ml.utils.training_storage_handler import TrainingStorageHandler
 from neuracore.ml.utils.validation_rollouts import (
+    _convert_traces_to_json,
     save_validation_rollouts,
     write_rollout_manifest,
 )
@@ -382,3 +388,32 @@ def test_failed_upload_is_left_on_disk_and_does_not_stop_the_rest(
     assert (root / "input_points" / point / "ground_truth.json").exists()
     assert f"validation_rollouts/outputs/epoch_0001/{point}.json" in uploaded
     assert not (epoch_dir / "dummy-sample-2" / "point_000002.json").exists()
+
+
+def test_current_step_done_prediction_serializes_to_json():
+    prediction = BatchedDoneData(done=torch.tensor([[[0.25]]]))
+
+    document = _convert_traces_to_json(
+        {DataType.DONE: {"done_0": prediction}}, batch_index=0, horizon=True
+    )
+
+    assert document == {DataType.DONE.value: {"done_0": [0.25]}}
+
+
+def test_done_ground_truth_keeps_only_the_current_step():
+    ground_truth = BatchedDoneData(done=torch.tensor([[[0.0], [1.0], [1.0]]]))
+    joints = BatchedJointData(value=torch.tensor([[[1.0], [2.0], [3.0]]]))
+
+    document = _convert_traces_to_json(
+        {
+            DataType.DONE: {"done_0": ground_truth},
+            DataType.JOINT_TARGET_POSITIONS: {"joint_0": joints},
+        },
+        batch_index=0,
+        horizon=True,
+    )
+
+    assert document[DataType.DONE.value] == {"done_0": [0.0]}
+    assert document[DataType.JOINT_TARGET_POSITIONS.value] == {
+        "joint_0": [1.0, 2.0, 3.0]
+    }
