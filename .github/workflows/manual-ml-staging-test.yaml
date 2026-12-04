@@ -25,6 +25,7 @@ on:
           - tests/integration/ml/test_ml_lifecycle.py
           - tests/integration/ml/test_multi_node_policy_inference.py
           - tests/integration/ml/test_training_sync_failure.py
+          - tests/integration/importer_exporter
 
 jobs:
   plan:
@@ -54,7 +55,7 @@ jobs:
             all)
               test_paths="$(echo "$all" | jq -c .)"
               ;;
-            tests/integration/ml/test_algorithm_performance.py|tests/integration/ml/test_auto_batch_size.py)
+            tests/integration/ml/test_algorithm_performance.py|tests/integration/ml/test_auto_batch_size.py|tests/integration/importer_exporter)
               test_paths='[]'
               ;;
             *)
@@ -64,9 +65,9 @@ jobs:
           echo "test-paths=$test_paths" >> "$GITHUB_OUTPUT"
 
       - uses: actions/checkout@v4
-        if: steps.plan.outputs.test-paths == '[]'
+        if: steps.plan.outputs.test-paths == '[]' && inputs.test-path != 'tests/integration/importer_exporter'
       - id: training-cases
-        if: steps.plan.outputs.test-paths == '[]'
+        if: steps.plan.outputs.test-paths == '[]' && inputs.test-path != 'tests/integration/importer_exporter'
         env:
           TEST_PATH: ${{ inputs.test-path }}
         run: |
@@ -202,6 +203,101 @@ jobs:
         run: |
           Xvfb "$DISPLAY" -screen 0 1280x1024x24 &
           pytest -o log_cli=true --log-cli-level=INFO -v "$VERIFY_TEST"
+
+      - name: Show disk space after tests
+        if: always()
+        run: df -h /
+
+  importer:
+    if: inputs.test-path == 'tests/integration/importer_exporter'
+    runs-on: ubuntu-24.04
+    name: importer (${{ matrix.suite }})
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [lerobot, mcap, rlds]
+    env:
+      IMPORTER_DATASETS_REPO: NeuracoreAI/integration_test_data
+      IMPORTER_DATASETS_REF: main
+      IMPORTER_DATASETS_PATH: integration_test_data
+      IMPORTER_DATASETS_CACHE_SUBDIR: importer
+    steps:
+      - name: Show disk space
+        run: df -h /
+
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Verify importer datasets token
+        run: |
+          if [ -z "${{ secrets.INTEGRATION_TEST_DATA_GITHUB_TOKEN }}" ]; then
+            echo "::error::INTEGRATION_TEST_DATA_GITHUB_TOKEN is not set. Add a PAT with read access to ${IMPORTER_DATASETS_REPO} as a neuracore repository secret."
+            exit 1
+          fi
+
+      - name: Checkout importer integration test datasets
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.IMPORTER_DATASETS_REPO }}
+          ref: ${{ env.IMPORTER_DATASETS_REF }}
+          path: ${{ env.IMPORTER_DATASETS_PATH }}
+          lfs: true
+          token: ${{ secrets.INTEGRATION_TEST_DATA_GITHUB_TOKEN }}
+
+      - name: Resolve importer dataset cache root
+        run: |
+          set -euo pipefail
+          cache_root="${GITHUB_WORKSPACE}/${IMPORTER_DATASETS_PATH}/${IMPORTER_DATASETS_CACHE_SUBDIR}"
+          if [ ! -e "${cache_root}/${{ matrix.suite }}" ]; then
+            echo "::error::Missing ${{ matrix.suite }}/ under ${cache_root}"
+            exit 1
+          fi
+          echo "IMPORTER_RLDS_CACHE_DIR=${cache_root}" >> "$GITHUB_ENV"
+          echo "IMPORTER_LEROBOT_CACHE_DIR=${cache_root}" >> "$GITHUB_ENV"
+          echo "IMPORTER_MCAP_CACHE_DIR=${cache_root}" >> "$GITHUB_ENV"
+
+      - name: Set up neuracore with Rust data daemon
+        uses: NeuracoreAI/shared-workflows/actions/setup-neuracore-from-source@main
+        with:
+          checkout: "false"
+          path: "."
+          extras: dev,import,export
+          pytorch-cpu: "true"
+
+      # torchcodec 0.10, used only by the LeRobot suite, cannot load FFmpeg 9.
+      - name: Install FFmpeg 8.1 for torchcodec
+        if: matrix.suite == 'lerobot'
+        uses: NeuracoreAI/shared-workflows/actions/setup-ffmpeg@main
+        with:
+          version: "8.1"
+
+      - name: Run importer integration tests
+        env:
+          NEURACORE_API_URL: https://staging.api.neuracore.com/api
+          NEURACORE_API_KEY: ${{ secrets.STAGING_SERVICE_API_KEY }}
+          NEURACORE_ORG_ID: ${{ vars.STAGING_SERVICE_ORG_ID }}
+          NEURACORE_UPLOAD_V2: "true"
+          NEURACORE_ENDPOINT_TIMEOUT: 30
+        run: |
+          set -euo pipefail
+          test_paths=("tests/integration/importer_exporter/test_${{ matrix.suite }}_dataset_import.py")
+          if [[ "${{ matrix.suite }}" == "mcap" ]]; then
+            test_paths+=("tests/integration/importer_exporter/test_importer_exporter.py")
+          fi
+          pytest -o log_cli=true --log-cli-level=INFO -v "${test_paths[@]}"
+
+      - name: Upload data-daemon diagnostics
+        if: always()
+        continue-on-error: true
+        uses: NeuracoreAI/shared-workflows/actions/upload-data-daemon-diagnostics@main
+        with:
+          artifact-name: manual-importer-staging-${{ matrix.suite }}
 
       - name: Show disk space after tests
         if: always()

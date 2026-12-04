@@ -25,7 +25,6 @@ from neuracore_types.importer.data_config import (
 from neuracore_types.nc_data import DatasetImportConfig
 from neuracore_types.timestamps import MICROSECONDS_PER_SECOND, now_us
 
-import neuracore as nc
 from neuracore.core.robot import JointInfo
 from neuracore.importer.core.base import (
     ImportItem,
@@ -73,6 +72,7 @@ class RLDSAndTFDSDatasetImporterBase(NeuracoreDatasetImporter):
         shared: bool = False,
         debug_target_ee_frame: str | None = None,
         robot_id: str | None = None,
+        new_session_label: str | None = None,
     ):
         """Initialize the RLDS/TFDS dataset importer.
 
@@ -95,7 +95,9 @@ class RLDSAndTFDSDatasetImporterBase(NeuracoreDatasetImporter):
             debug_target_ee_frame: Optional end-effector frame name used
                 to log target joint actions as end-effector target poses
                 for debugging.
-            robot_id: Neuracore robot ID used for instance allocation/cleanup.
+            robot_id: ID of the Neuracore robot the workers record for.
+            new_session_label: Imports into a separate session labelled with
+                this name instead of resuming an earlier import of the items.
         """
         super().__init__(
             dataset_dir=dataset_dir,
@@ -113,6 +115,7 @@ class RLDSAndTFDSDatasetImporterBase(NeuracoreDatasetImporter):
             shared=shared,
             debug_target_ee_frame=debug_target_ee_frame,
             robot_id=robot_id,
+            new_session_label=new_session_label,
         )
         self.dataset_name = input_dataset_name
         self.builder_dir = self._resolve_builder_dir()
@@ -225,11 +228,7 @@ class RLDSAndTFDSDatasetImporterBase(NeuracoreDatasetImporter):
         base_us = now_us()
         recording_stop_us = base_us
         if not self.dry_run:
-            nc.start_recording(
-                robot_name=self.robot_name,
-                instance=self.robot_instance(self._worker_id),
-                timestamp=base_us / MICROSECONDS_PER_SECOND,
-            )
+            self._start_recording(item, base_us / MICROSECONDS_PER_SECOND)
         episode_label = (
             f"{item.split or 'episode'} #{item.index}"
             if item.split is not None
@@ -249,7 +248,9 @@ class RLDSAndTFDSDatasetImporterBase(NeuracoreDatasetImporter):
         self._emit_progress(
             item.index, step=0, total_steps=total_steps, episode_label=episode_label
         )
+        step_count = 0
         for idx, step in enumerate(steps, start=1):
+            step_count = idx
             self._reset_step_state()
             timestamp_us = self._step_timestamp_us(base_us, idx, self.frequency)
             recording_stop_us = self._step_timestamp_us(
@@ -267,13 +268,11 @@ class RLDSAndTFDSDatasetImporterBase(NeuracoreDatasetImporter):
                 total_steps=total_steps,
                 episode_label=episode_label,
             )
+        if step_count == 0:
+            # An empty recording would still count as the episode being saved.
+            raise ImportError(f"Episode {episode_label} has no steps.")
         if not self.dry_run:
-            nc.stop_recording(
-                robot_name=self.robot_name,
-                instance=self.robot_instance(self._worker_id),
-                wait=True,
-                timestamp=recording_stop_us / MICROSECONDS_PER_SECOND,
-            )
+            self._stop_recording(recording_stop_us / MICROSECONDS_PER_SECOND)
         self.logger.info("[%s] Completed %s", worker_label, episode_label)
 
     def _handle_step_error(
@@ -602,6 +601,7 @@ class RLDSDatasetImporter(RLDSAndTFDSDatasetImporterBase):
         shared: bool = False,
         debug_target_ee_frame: str | None = None,
         robot_id: str | None = None,
+        new_session_label: str | None = None,
     ):
         """Initialize the RLDS/TFDS dataset importer.
 
@@ -624,7 +624,9 @@ class RLDSDatasetImporter(RLDSAndTFDSDatasetImporterBase):
             debug_target_ee_frame: Optional end-effector frame name used
                 to log target joint actions as end-effector target poses
                 for debugging.
-            robot_id: Neuracore robot ID used for instance allocation/cleanup.
+            robot_id: ID of the Neuracore robot the workers record for.
+            new_session_label: Imports into a separate session labelled with
+                this name instead of resuming an earlier import of the items.
         """
         super().__init__(
             input_dataset_name=input_dataset_name,
@@ -643,6 +645,7 @@ class RLDSDatasetImporter(RLDSAndTFDSDatasetImporterBase):
             shared=shared,
             debug_target_ee_frame=debug_target_ee_frame,
             robot_id=robot_id,
+            new_session_label=new_session_label,
         )
 
 

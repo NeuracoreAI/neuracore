@@ -49,8 +49,17 @@ neuracore importer import \
 - `--no-validation-warnings`: Suppress warning messages from data validation
 - `--shared`: Create the output dataset as shared (only available for administrators)
 - `--max-workers`: Maximum number of worker processes to use (default: `1`, minimum: `1`)
-- `--random-sample`: If set, import only this many episodes, chosen at random (useful for sampling subsets)
+- `--random-sample`: If set, import only this many episodes, chosen at random (useful for sampling subsets). A rerun samples the same episodes
+- `--new-session LABEL`: Import into a new import session with this label instead of resuming an earlier import of the same episodes
 - `--storage-limit`: Pause the import when disk usage reaches this limit. Accepts a size with unit: `kb`, `mb`, or `gb` (for example `10gb`, `500mb`). Default: `5gb`
+
+#### Resuming an Import
+
+Each import records its episodes in an import session on the Neuracore backend, identified by the robot, the output dataset and the episodes selected. Running the same import again resumes that session: episodes that are saved or still uploading are skipped, and the rest are imported. When the session is complete, nothing is imported; pass `--new-session` with a new label to import the episodes again. Progress is kept by the backend, so an import can be resumed from another machine, and the backend must support import sessions.
+
+An import started with an earlier release does not resume. The importer ignores the `.neuracore_import_completed_*.txt` file that release kept next to the dataset, so import those episodes again into a new dataset.
+
+An MCAP file without messages on its topics, or an RLDS/TFDS episode without steps, fails as an episode error instead of being saved as an empty recording.
 
 ### Configuration File
 
