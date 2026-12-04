@@ -366,9 +366,7 @@ async fn serve_recording_state_queries(
         };
 
         let reply = RecordingStateReply {
-            recording: recording_state
-                .live(store, query.robot_index, query.robot_instance)
-                .await,
+            recording: recording_state.live(store, &query.source).await,
         };
 
         let bytes = match reply.encode() {

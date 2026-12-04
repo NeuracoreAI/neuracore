@@ -13,7 +13,7 @@
 //! recording identity on the wire.
 //!
 //! The surface the SDK's logging layer drives, all keyed by the **source**
-//! `(robot_index, robot_instance)`:
+//! (a robot instance, `robot_index` and `robot_instance`):
 //!
 //! - [`start_recording`] / [`stop_recording`] / [`cancel_recording`] publish
 //!   one lifecycle envelope each, carrying the lifecycle wall-clock
@@ -54,7 +54,7 @@ mod writer;
 
 use data_daemon_shared::{
     DatasetSpec, Envelope, FrameCalibration, FrameDtype, RegistryReply, RegistryRequest, RobotSpec,
-    RowState, RowStatus, NANOSECONDS_PER_MICROSECOND,
+    RowState, RowStatus, Source, NANOSECONDS_PER_MICROSECOND,
 };
 use pyo3::buffer::PyBuffer;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
@@ -66,7 +66,7 @@ use crate::query::{
     daemon_status as daemon_status_impl, daemon_version as daemon_version_impl,
     registry as registry_impl, wait_until_ready as wait_until_ready_impl,
 };
-use crate::writer::{note_video_activity, writer_queue, FrameJob, WriterMsg};
+use crate::writer::{note_video_activity, writer_queue, FrameJob, StreamKey, WriterMsg};
 
 /// Announce that a recording has started for a source. Fire-and-forget: the
 /// daemon opens a window and owns all recording identity.
@@ -89,7 +89,7 @@ fn start_recording(
     dataset_name: Option<String>,
     timestamp_us: Option<i64>,
 ) -> PyResult<i64> {
-    let robot_index_for_boundary = robot_index;
+    let source = Source::robot_instance(robot_index, robot_instance);
     py.detach(|| -> PyResult<i64> {
         let publish_timestamp_ns = now_ns();
         // Caller-supplied capture time, mirroring the `log_*` timestamp default
@@ -97,8 +97,7 @@ fn start_recording(
         let capture_timestamp_us =
             timestamp_us.unwrap_or(publish_timestamp_ns / NANOSECONDS_PER_MICROSECOND);
         publish(&Envelope::StartRecording {
-            robot_index,
-            robot_instance,
+            source: source.clone(),
             robot_name,
             dataset_index,
             dataset_name,
@@ -108,11 +107,7 @@ fn start_recording(
         // The daemon stores this exact value as the recording's start, so this
         // process now holds the same identity a refresh would fetch — a
         // recording bracketed here needs no query at all.
-        recording_state_cache::note_local_start(
-            robot_index_for_boundary,
-            robot_instance,
-            capture_timestamp_us,
-        );
+        recording_state_cache::note_local_start(&source, capture_timestamp_us);
         // The writer is deliberately not told where the window opened: a chunk
         // may span the boundary, and the daemon splits it per frame.
         Ok(capture_timestamp_us)
@@ -156,8 +151,7 @@ fn log_joints(
         // commands buffer — off this call.
         let publish_timestamp_ns = now_ns();
         let _ = publisher_tx().send(PublishMsg::Joint {
-            robot_index,
-            robot_instance,
+            source: Source::robot_instance(robot_index, robot_instance),
             data_type,
             joined_names,
             values,
@@ -243,10 +237,11 @@ fn log_frame(
     };
 
     let job = FrameJob {
-        robot_index,
-        robot_instance,
-        data_type: data_type.to_string(),
-        sensor_name: name.to_string(),
+        stream: StreamKey {
+            source: Source::robot_instance(robot_index, robot_instance),
+            data_type: data_type.to_string(),
+            sensor_name: name.to_string(),
+        },
         width,
         height,
         dtype: frame_dtype,
@@ -264,7 +259,7 @@ fn log_frame(
     // admitted before the spool-stall window elapses surfaces as an error rather
     // than being silently dropped, so the caller learns the daemon has stalled.
     py.detach(move || {
-        note_video_activity(job.robot_index, job.robot_instance, job.publish_ns);
+        note_video_activity(&job.stream.source, job.publish_ns);
         writer_queue().push(WriterMsg::Frame(Box::new(job)))
     })
     .map_err(|_| {
@@ -309,8 +304,7 @@ fn log_json(
         // publishes the `Data` envelope off this call (see [`PublishMsg::Json`]).
         let publish_timestamp_ns = now_ns();
         let _ = publisher_tx().send(PublishMsg::Json {
-            robot_index,
-            robot_instance,
+            source: Source::robot_instance(robot_index, robot_instance),
             data_type,
             sensor_name: name,
             payload: owned_payload,
@@ -375,14 +369,14 @@ fn stop_recording(
         // flush barrier keeps consecutive recordings' start/stop boundaries
         // strictly ordered: the stop can never be reordered behind the next
         // recording's `StartRecording` on this thread.
+        let source = Source::robot_instance(robot_index, robot_instance);
         publish(&Envelope::StopRecording {
-            robot_index,
-            robot_instance,
+            source: source.clone(),
             publish_timestamp_ns,
             timestamp_us: capture_timestamp_us,
             tags,
         })?;
-        recording_state_cache::note_local_end(robot_index, robot_instance);
+        recording_state_cache::note_local_end(&source);
         // Split from [`flush_source`] so the caller can close its logging gate
         // in between, rather than after a backlog-length barrier.
         Ok(())
@@ -403,8 +397,7 @@ fn flush_source(py: Python<'_>, robot_index: i64, robot_instance: i64) -> PyResu
         let (ack_tx, ack_rx) = std::sync::mpsc::channel();
         // Control messages bypass the frame caps, so this never blocks or stalls.
         let _ = writer_queue().push(WriterMsg::FlushSource {
-            robot_index,
-            robot_instance,
+            source: Source::robot_instance(robot_index, robot_instance),
             ack: ack_tx,
         });
         let _ = ack_rx.recv();
@@ -439,22 +432,21 @@ fn cancel_recording(
         // source (FIFO) and drops the in-progress chunk state without announcing
         // it, then acks. Block until acked so the cancel is ordered after those
         // frames and no late chunk for this recording is announced.
+        let source = Source::robot_instance(robot_index, robot_instance);
         let (ack_tx, ack_rx) = std::sync::mpsc::channel();
         // Control messages bypass the frame caps, so this never blocks or stalls.
         let _ = writer_queue().push(WriterMsg::DropSource {
-            robot_index,
-            robot_instance,
+            source: source.clone(),
             ack: ack_tx,
         });
         let _ = ack_rx.recv();
         // Publish `CancelRecording` from THIS (the calling) thread's publisher,
         // ordered with Start/Stop on the same port (see the writer module note).
         publish(&Envelope::CancelRecording {
-            robot_index,
-            robot_instance,
+            source: source.clone(),
             timestamp_us: capture_timestamp_us,
         })?;
-        recording_state_cache::note_local_end(robot_index, robot_instance);
+        recording_state_cache::note_local_end(&source);
         Ok(())
     })
 }
@@ -539,7 +531,7 @@ fn parse_frame_dtype(
 #[pyfunction]
 #[pyo3(signature = (robot_index, robot_instance))]
 fn recording_epoch(robot_index: i64, robot_instance: i64) -> Option<i64> {
-    recording_state_cache::epoch(robot_index, robot_instance)
+    recording_state_cache::epoch(&Source::robot_instance(robot_index, robot_instance))
 }
 
 /// Which recording, if any, a source currently has open.
@@ -565,8 +557,8 @@ fn recording_state<'py>(
     robot_instance: i64,
     timeout_s: f64,
 ) -> PyResult<Option<Bound<'py, PyDict>>> {
-    let answer =
-        py.detach(|| recording_state_cache::display(robot_index, robot_instance, timeout_s));
+    let source = Source::robot_instance(robot_index, robot_instance);
+    let answer = py.detach(|| recording_state_cache::display(&source, timeout_s));
     let Some(recording) = answer else {
         return Ok(None);
     };
