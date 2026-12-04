@@ -676,6 +676,7 @@ mod tests {
                 robot_instance: Some(0),
                 dataset_id: Some("ds-1"),
                 start: RecordingTimestamp::observed_at(1_700_000_000_000_000_000),
+                ..NewRecording::default()
             })
             .await
             .unwrap()
@@ -1145,6 +1146,7 @@ mod tests {
                 robot_instance: Some(0),
                 dataset_id: Some("ds-1"),
                 start: RecordingTimestamp::observed_at(1_700_000_000_000_000_000),
+                ..NewRecording::default()
             })
             .await
             .unwrap()

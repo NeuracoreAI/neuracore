@@ -63,6 +63,14 @@ pub enum StateStoreError {
         #[source]
         source: std::io::Error,
     },
+    /// An import recording has no organization to upload to. Its
+    /// organization is captured when the import starts; no other one is
+    /// substituted.
+    #[error("import recording {recording_index} has no organization")]
+    ImportWithoutOrg {
+        /// The recording missing its organization.
+        recording_index: i64,
+    },
 }
 
 /// One recording start, stop or cancel, with its caller and wall-clock times.
@@ -106,6 +114,12 @@ pub struct NewRecording<'a> {
     pub robot_index: Option<i64>,
     /// The recording's row in `datasets`.
     pub dataset_index: Option<i64>,
+    /// The import session, for a recording that imports one of its items.
+    pub import_session_id: Option<&'a str>,
+    /// The imported item's key within its session.
+    pub item_key: Option<&'a str>,
+    /// The organization an import uploads to, captured when it started.
+    pub import_org_id: Option<&'a str>,
     /// The recording's start.
     pub start: RecordingTimestamp,
 }
@@ -272,9 +286,10 @@ pub trait StateStore: Send + Sync {
         until: NaiveDateTime,
     ) -> Result<(), StateStoreError>;
 
-    /// The organization a recording's server calls go to: its robot row's.
-    /// `None` when the recording has no robot row, or a row made for a
-    /// recording that predates the `robots` table.
+    /// The organization a recording's server calls go to: its robot row's,
+    /// or for an import the one captured when it started. `None` when a
+    /// robot recording has no robot row, or a row made for a recording that
+    /// predates the `robots` table. An import without one is an error.
     async fn recording_org_id(
         &self,
         recording_index: i64,
@@ -1223,8 +1238,9 @@ impl StateStore for SqliteStateStore {
             "INSERT INTO recordings ( \
                  robot_id, robot_instance, dataset_id, \
                  start_timestamp_us, start_publish_timestamp_ns, \
-                 created_at, last_updated, robot_index, dataset_index \
-             ) VALUES (?1, ?2, ?3, COALESCE(?4, ?5 / ?7), ?5, ?6, ?6, ?8, ?9)",
+                 created_at, last_updated, robot_index, dataset_index, \
+                 import_session_id, item_key, import_org_id \
+             ) VALUES (?1, ?2, ?3, COALESCE(?4, ?5 / ?7), ?5, ?6, ?6, ?8, ?9, ?10, ?11, ?12)",
         )
         .bind(new.robot_id)
         .bind(new.robot_instance)
@@ -1235,6 +1251,9 @@ impl StateStore for SqliteStateStore {
         .bind(NANOSECONDS_PER_MICROSECOND)
         .bind(new.robot_index)
         .bind(new.dataset_index)
+        .bind(new.import_session_id)
+        .bind(new.item_key)
+        .bind(new.import_org_id)
         .execute(&mut *tx)
         .await?;
 
@@ -1539,15 +1558,22 @@ impl StateStore for SqliteStateStore {
         &self,
         recording_index: i64,
     ) -> Result<Option<String>, StateStoreError> {
-        let org: Option<Option<String>> = sqlx::query_scalar(
-            "SELECT r.org_id FROM recordings rec \
-               JOIN robots r ON r.robot_index = rec.robot_index \
+        let org: Option<(Option<String>, bool)> = sqlx::query_as(
+            "SELECT CASE WHEN rec.import_session_id IS NULL \
+                         THEN r.org_id ELSE rec.import_org_id END, \
+                    rec.import_session_id IS NOT NULL \
+               FROM recordings rec \
+          LEFT JOIN robots r ON r.robot_index = rec.robot_index \
               WHERE rec.recording_index = ?1",
         )
         .bind(recording_index)
         .fetch_optional(&self.read_pool)
         .await?;
-        Ok(org.flatten())
+        match org {
+            Some((None, true)) => Err(StateStoreError::ImportWithoutOrg { recording_index }),
+            Some((org_id, _)) => Ok(org_id),
+            None => Ok(None),
+        }
     }
 
     async fn robot_index_for_cloud_id(
@@ -3762,6 +3788,7 @@ mod tests {
                 robot_instance: Some(instance),
                 dataset_id: Some("ds-1"),
                 start: RecordingTimestamp::observed_at(1_700_000_000_000_000_000),
+                ..NewRecording::default()
             })
             .await
             .expect("create_recording")
@@ -3887,6 +3914,182 @@ mod tests {
         let rows = store.recordings_for_source(1, 0).await.unwrap();
         let indices: Vec<i64> = rows.iter().map(|row| row.recording_index).collect();
         assert_eq!(indices, vec![first, second]);
+    }
+
+    async fn import_recordings(
+        store: &SqliteStateStore,
+        session: &str,
+        item_key: &str,
+    ) -> Vec<RecordingRow> {
+        let item = crate::state::ImportItem {
+            import_session_id: session.into(),
+            item_key: item_key.into(),
+        };
+        store
+            .list_recordings()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|row| row.import_item.as_ref() == Some(&item))
+            .collect()
+    }
+
+    async fn create_import(store: &SqliteStateStore, session: &str, item_key: &str) -> i64 {
+        store
+            .create_recording(NewRecording {
+                import_session_id: Some(session),
+                item_key: Some(item_key),
+                import_org_id: Some("org-1"),
+                start: RecordingTimestamp::observed_at(1_700_000_000_000_000_000),
+                ..NewRecording::default()
+            })
+            .await
+            .expect("create_recording")
+            .recording_index
+    }
+
+    #[tokio::test]
+    async fn an_import_item_keeps_its_source_across_a_reopen() {
+        let dir = TempDir::new().expect("tempdir");
+        let db_path = dir.path().join("state.db");
+        let store = SqliteStateStore::open(&db_path).await.expect("open store");
+        let item_index = create_import(&store, "session-1", "episode-0").await;
+        let robot_index = seed_recording(&store, 0).await;
+        store.close().await;
+
+        let reopened = SqliteStateStore::open(&db_path).await.expect("reopen");
+        let pending = reopened.recordings_pending_start_notify().await.unwrap();
+        let pending_item = pending
+            .iter()
+            .find(|row| row.recording_index == item_index)
+            .expect("the import is still pending its start notify");
+        assert_eq!(
+            (pending_item.robot_index, pending_item.robot_instance),
+            (None, None)
+        );
+        assert_eq!(
+            pending_item.import_item,
+            Some(crate::state::ImportItem {
+                import_session_id: "session-1".into(),
+                item_key: "episode-0".into(),
+            })
+        );
+        let pending_robot = pending
+            .iter()
+            .find(|row| row.recording_index == robot_index)
+            .expect("the robot recording is still pending its start notify");
+        assert_eq!(pending_robot.robot_instance, Some(0));
+        assert_eq!(pending_robot.import_item, None);
+
+        let found: Vec<i64> = import_recordings(&reopened, "session-1", "episode-0")
+            .await
+            .iter()
+            .map(|row| row.recording_index)
+            .collect();
+        assert_eq!(found, vec![item_index]);
+    }
+
+    #[tokio::test]
+    async fn import_items_and_robot_instances_are_separate_sources() {
+        let (store, _tempdir) = open_store().await;
+        let items = [
+            ("session-1", "episode-0"),
+            ("session-1", "episode-1"),
+            ("session-2", "episode-0"),
+        ];
+        let mut indices = Vec::new();
+        for (session, key) in items {
+            indices.push(create_import(&store, session, key).await);
+        }
+        let robot = seed_recording(&store, 0).await;
+
+        for ((session, key), index) in items.into_iter().zip(indices) {
+            let rows = import_recordings(&store, session, key).await;
+            let found: Vec<i64> = rows.iter().map(|row| row.recording_index).collect();
+            assert_eq!(found, vec![index], "{session}/{key}");
+            assert_eq!(rows[0].robot_index, None);
+        }
+        let robot_rows = store.recordings_for_source(1, 0).await.unwrap();
+        let found: Vec<i64> = robot_rows.iter().map(|row| row.recording_index).collect();
+        assert_eq!(found, vec![robot]);
+        assert_eq!(robot_rows[0].import_item, None);
+    }
+
+    #[tokio::test]
+    async fn upgrade_keeps_recordings_made_before_import_items_as_they_were() {
+        let tempdir = TempDir::new().expect("tempdir");
+        let path = tempdir.path().join("state.db");
+        let earlier_migrations = tempdir.path().join("migrations");
+        std::fs::create_dir(&earlier_migrations).unwrap();
+        for entry in
+            std::fs::read_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations")).unwrap()
+        {
+            let entry = entry.unwrap();
+            let name = entry.file_name().into_string().unwrap();
+            if name.as_str() < "0010" {
+                std::fs::copy(entry.path(), earlier_migrations.join(name)).unwrap();
+            }
+        }
+        let options = SqliteConnectOptions::new()
+            .filename(&path)
+            .create_if_missing(true);
+        let pool = SqlitePoolOptions::new()
+            .connect_with(options)
+            .await
+            .unwrap();
+        sqlx::migrate::Migrator::new(earlier_migrations.as_path())
+            .await
+            .unwrap()
+            .run(&pool)
+            .await
+            .unwrap();
+        let now = Utc::now().naive_utc();
+        sqlx::query(
+            "INSERT INTO robots (org_id, name, shared, instance, status, last_used_at, created_at) \
+             VALUES ('org-1', 'arm', 0, 0, 'done', ?1, ?1)",
+        )
+        .bind(now)
+        .execute(&pool)
+        .await
+        .unwrap();
+        for robot_index in [Some(1), None] {
+            sqlx::query(
+                "INSERT INTO recordings (robot_index, robot_instance, created_at, last_updated) \
+                 VALUES (?1, 0, ?2, ?2)",
+            )
+            .bind(robot_index)
+            .bind(now)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        pool.close().await;
+
+        let store = SqliteStateStore::open(&path).await.expect("open store");
+        let rows = store.list_recordings().await.unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|row| row.import_item.is_none()));
+        assert_eq!(
+            store
+                .recording_org_id(rows[0].recording_index)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("org-1")
+        );
+        assert_eq!(
+            store
+                .recording_org_id(rows[1].recording_index)
+                .await
+                .unwrap(),
+            None
+        );
+
+        let import = create_import(&store, "session-1", "episode-0").await;
+        assert_eq!(
+            store.recording_org_id(import).await.unwrap().as_deref(),
+            Some("org-1")
+        );
     }
 
     #[tokio::test]

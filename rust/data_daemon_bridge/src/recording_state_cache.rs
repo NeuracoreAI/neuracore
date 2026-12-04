@@ -540,6 +540,26 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_import_items_keep_separate_recordings_from_each_other_and_a_robot() {
+        let first = Source::import_item("cache-import-session", "episode-0", "attempt-1");
+        let second = Source::import_item("cache-import-session", "episode-1", "attempt-1");
+        let live = source(1100);
+        note_local_start(&first, 1_000);
+        note_local_start(&second, 1_000);
+        note_local_start(&live, 1_000);
+        let second_epoch = epoch(&second);
+        let live_epoch = epoch(&live);
+        assert!(epoch(&first).is_some());
+
+        note_local_end(&first);
+
+        assert_eq!(display(&first, 0.0), Some(None));
+        assert!(second_epoch.is_some());
+        assert_eq!(epoch(&second), second_epoch);
+        assert_eq!(epoch(&live), live_epoch);
+    }
+
+    #[test]
     fn a_local_stop_displays_as_not_recording() {
         // `Some(None)` is a real answer and must stay distinct from `None`.
         let source = source(1006);

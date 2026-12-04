@@ -103,6 +103,7 @@ fn start_recording(
             dataset_name,
             publish_timestamp_ns,
             timestamp_us: capture_timestamp_us,
+            import_org_id: None,
         })?;
         // The daemon stores this exact value as the recording's start, so this
         // process now holds the same identity a refresh would fetch — a

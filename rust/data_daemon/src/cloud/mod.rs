@@ -106,9 +106,11 @@ fn parse_org_id(bytes: &[u8], path: &Path) -> Option<String> {
 /// A recording goes to its robot row's organization, the one the robot was
 /// connected in, whichever organization is selected now: its robot and
 /// dataset were set up there, and the server lets the user upload there only
-/// if they can record there. A recording with no robot row, or one made
-/// before the `robots` table, goes to the organization selected now. `None`
-/// when neither is known yet.
+/// if they can record there. An import goes to the organization it was
+/// started in, and is an error rather than the selected organization when
+/// that is missing. Any other recording with no robot row, or one made before
+/// the `robots` table, goes to the organization selected now. `None` when
+/// neither is known yet.
 pub async fn recording_org_id(
     store: &crate::state::SqliteStateStore,
     recording_index: i64,
@@ -192,6 +194,109 @@ mod recording_org_tests {
                 .await
                 .unwrap(),
             None
+        );
+    }
+
+    async fn start_import(
+        store: &SqliteStateStore,
+        session: &str,
+        item_key: &str,
+        org: Option<&str>,
+    ) -> i64 {
+        store
+            .create_recording(NewRecording {
+                import_session_id: Some(session),
+                item_key: Some(item_key),
+                import_org_id: org,
+                ..NewRecording::default()
+            })
+            .await
+            .unwrap()
+            .recording_index
+    }
+
+    #[tokio::test]
+    async fn an_import_goes_to_the_org_it_started_in_whichever_is_selected_later() {
+        let dir = TempDir::new().unwrap();
+        let store = SqliteStateStore::open(&dir.path().join("state.db"))
+            .await
+            .unwrap();
+        let (org_tx, org_rx) = tokio::sync::watch::channel(Some("org-daemon".to_string()));
+        let import = start_import(&store, "session-1", "episode-0", Some("org-sdk")).await;
+
+        assert_eq!(
+            recording_org_id(&store, import, &org_rx)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("org-sdk")
+        );
+        for now in [Some("org-other".to_string()), None] {
+            org_tx.send(now).unwrap();
+            assert_eq!(
+                recording_org_id(&store, import, &org_rx)
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                Some("org-sdk")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_import_keeps_its_org_across_a_daemon_restart() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("state.db");
+        let store = SqliteStateStore::open(&path).await.unwrap();
+        let import = start_import(&store, "session-1", "episode-0", Some("org-1")).await;
+        drop(store);
+
+        let reopened = SqliteStateStore::open(&path).await.unwrap();
+        assert_eq!(
+            recording_org_id(&reopened, import, &selected(Some("org-2")))
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("org-1")
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_imports_in_different_orgs_keep_their_own_org() {
+        let dir = TempDir::new().unwrap();
+        let store = SqliteStateStore::open(&dir.path().join("state.db"))
+            .await
+            .unwrap();
+        let first = start_import(&store, "session-1", "episode-0", Some("org-1")).await;
+        let second = start_import(&store, "session-2", "episode-0", Some("org-2")).await;
+
+        for (import, org) in [(first, "org-1"), (second, "org-2")] {
+            assert_eq!(
+                recording_org_id(&store, import, &selected(Some("org-3")))
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                Some(org)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_import_without_its_org_fails_rather_than_use_the_selected_one() {
+        let dir = TempDir::new().unwrap();
+        let store = SqliteStateStore::open(&dir.path().join("state.db"))
+            .await
+            .unwrap();
+        let import = start_import(&store, "session-1", "episode-0", None).await;
+
+        let result = recording_org_id(&store, import, &selected(Some("org-1"))).await;
+        assert!(
+            matches!(
+                result,
+                Err(crate::state::StateStoreError::ImportWithoutOrg { recording_index })
+                    if recording_index == import
+            ),
+            "{result:?}"
         );
     }
 }
