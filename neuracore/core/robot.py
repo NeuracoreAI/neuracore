@@ -330,8 +330,7 @@ class Robot:
         """
         timestamp_us = resolve_timestamp_us(timestamp)
         self._get_daemon_recording_context().start_recording(
-            robot_index=self.robot_index,
-            robot_instance=self.instance,
+            recording_context.RobotInstanceSource(self.robot_index, self.instance),
             robot_name=self.name,
             dataset_index=dataset_index,
             dataset_name=None,
@@ -408,10 +407,8 @@ class Robot:
                 source. Silence is not "not recording" — what this process
                 started says nothing about a recording opened elsewhere.
         """
-        return (
-            recording_context.query_recording_state(self.robot_index, self.instance)
-            is not None
-        )
+        source = recording_context.RobotInstanceSource(self.robot_index, self.instance)
+        return recording_context.query_recording_state(source) is not None
 
     def _recording_epoch(self) -> int | None:
         """Which recording the daemon has open for this source, as a token.
@@ -443,9 +440,8 @@ class Robot:
             a recording made offline. Use :meth:`is_recording` to ask whether a
             recording is open.
         """
-        recording = recording_context.query_recording_state(
-            self.robot_index, self.instance, timeout_s=timeout_s
-        )
+        source = recording_context.RobotInstanceSource(self.robot_index, self.instance)
+        recording = recording_context.query_recording_state(source, timeout_s=timeout_s)
         return recording.cloud_recording_id if recording is not None else None
 
     def _package_urdf(self) -> dict:
@@ -750,7 +746,9 @@ class Robot:
         """Return a reusable daemon recording context, creating it lazily."""
         if self._daemon_recording_context is None:
             context = DaemonRecordingContext()
-            context.bind_source(self.robot_index, self.instance)
+            context.bind_source(
+                recording_context.RobotInstanceSource(self.robot_index, self.instance)
+            )
             self._daemon_recording_context = context
         return self._daemon_recording_context
 
