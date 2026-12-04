@@ -23,7 +23,7 @@ from neuracore_types import DataType, RobotInstanceIdentifier
 from neuracore.core.config.get_current_org import get_current_org, get_registry_org
 from neuracore.core.daemon_rows import wait_by_default, wait_for_robot_id
 from neuracore.core.streaming.data_stream import DataStream
-from neuracore.core.utils.http_errors import extract_error_detail
+from neuracore.core.utils.http_errors import extract_error_detail, extract_error_type
 from neuracore.core.utils.http_session import thread_local_session
 from neuracore.core.utils.timestamp_utils import resolve_timestamp_us
 from neuracore.data_daemon import bridge as recording_context
@@ -31,7 +31,12 @@ from neuracore.data_daemon.robot_packages import save_robot_package
 
 from .auth import Auth, get_auth
 from .const import API_URL, MAX_DATA_STREAMS
-from .exceptions import AuthenticationError, RobotError, ValidationError
+from .exceptions import (
+    AuthenticationError,
+    RobotArchivedError,
+    RobotError,
+    ValidationError,
+)
 
 if TYPE_CHECKING:
     from neuracore.api.logging import JointStreamBinding, ResolvedJointGroup
@@ -40,6 +45,11 @@ logger = logging.getLogger(__name__)
 DaemonRecordingContext = recording_context.RecordingContext
 
 _ROBOTS_LIST_PAGE_SIZE = 30
+_ROBOT_ARCHIVED_ERROR_TYPE = "ROBOT_ARCHIVED"
+_ROBOT_ARCHIVED_MESSAGE = (
+    "Robot '{robot_name}' is archived. Unarchive it on the Archived Robots "
+    "page of the Neuracore dashboard, then connect again."
+)
 _SUPPORTED_MESH_EXTENSIONS = (".stl", ".dae")
 
 
@@ -77,7 +87,7 @@ class Robot:
     def __init__(
         self,
         robot_name: str,
-        instance: int,
+        instance: int | None,
         urdf_path: str | None = None,
         mjcf_path: str | None = None,
         overwrite: bool = False,
@@ -88,7 +98,8 @@ class Robot:
 
         Args:
             robot_name: Unique identifier for the robot type.
-            instance: Instance number for multi-robot deployments.
+            instance: Instance number for multi-robot deployments. None for
+                a robot that only records dataset import items.
             urdf_path: Path to URDF kinematic model file.
                 Mutually exclusive with mjcf_path.
             mjcf_path: Path to MJCF kinematic model file.
@@ -189,6 +200,8 @@ class Robot:
             ServerUnreachableError: If ``wait`` and the last login could not
                 reach the server.
         """
+        if self.instance is None:
+            raise RobotError("A robot without an instance only records import items.")
         package_path = None
         if self.urdf_path:
             try:
@@ -224,6 +237,73 @@ class Robot:
         ):
             self.id  # noqa: B018 - reading it waits for the server
 
+    def _resolve(self) -> None:
+        """Get or create the robot on the server, without a robot instance.
+
+        Dataset imports record through an import session, so the robot gets
+        no instance and no daemon row. Its URDF package, when the server needs
+        it, is uploaded by the daemon.
+
+        Raises:
+            RobotArchivedError: If the robot is archived.
+            RobotError: If not authenticated, if the server refused the robot,
+                or if the package could not be built or sent.
+        """
+        if not self._auth.is_authenticated:
+            raise RobotError("Not authenticated. Please call nc.login() first.")
+        try:
+            response = thread_local_session(retry_transient=True).post(
+                f"{API_URL}/org/{self.org_id}/robots/resolve?is_shared={self.shared}",
+                json={"name": self.name},
+                headers=self._auth.get_headers(),
+            )
+            response.raise_for_status()
+            body = response.json()
+        except requests.exceptions.ConnectionError:
+            raise RobotError(
+                "Failed to connect to neuracore server, "
+                "please check your internet connection and try again."
+            )
+        except requests.exceptions.HTTPError as e:
+            if e.response is not None and e.response.status_code == 403:
+                raise RobotError(
+                    "Unauthorised: no organisation selected. "
+                    "Run `neuracore select-org` and try again."
+                )
+            if (
+                e.response is not None
+                and extract_error_type(e.response) == _ROBOT_ARCHIVED_ERROR_TYPE
+            ):
+                raise RobotArchivedError(
+                    _ROBOT_ARCHIVED_MESSAGE.format(robot_name=self.name)
+                )
+            raise RobotError(f"Failed to resolve robot: {str(e)}")
+        except requests.exceptions.RequestException as e:
+            raise RobotError(f"Failed to resolve robot: {str(e)}")
+        robot_id = body["robot_id"]
+        has_urdf = body["has_urdf"]
+        if self.urdf_path and (self.overwrite or not has_urdf):
+            package = self._package_urdf()["robot_package"][1]
+            try:
+                recording_context.send_robot_package(
+                    org_id=self.org_id,
+                    robot_id=robot_id,
+                    shared=self.shared,
+                    has_urdf=has_urdf,
+                    overwrite_urdf=self.overwrite,
+                    package_path=str(save_robot_package(package)),
+                )
+            except (
+                recording_context.RegistryUnavailableError,
+                recording_context.RegistryRefusedError,
+            ) as error:
+                raise RobotError(
+                    f"Failed to upload the URDF package of robot '{self.name}': "
+                    f"{error}"
+                ) from error
+        self.id = robot_id
+        self.archived = False
+
     @property
     def id(self) -> str:
         """The server's id for the robot.
@@ -238,7 +318,11 @@ class Robot:
             ServerUnreachableError: If the last login could not reach the
                 server and the id is not known yet.
         """
-        if self._id is None and self._robot_index is not None:
+        if (
+            self._id is None
+            and self._robot_index is not None
+            and self.instance is not None
+        ):
             self._id = wait_for_robot_id(self._robot_index, self.name, self.instance)
             self.archived = False
             _register_robot_id(self)
@@ -309,7 +393,12 @@ class Robot:
         return self._data_streams
 
     def start_recording(
-        self, dataset_index: int, timestamp: float | None = None
+        self,
+        dataset_index: int,
+        timestamp: float | None = None,
+        *,
+        import_session_id: str | None = None,
+        item_key: str | None = None,
     ) -> None:
         """Start recording data from all active streams to a dataset.
 
@@ -321,14 +410,32 @@ class Robot:
             dataset_index: The data daemon's row for the dataset to record into.
             timestamp: Optional capture time (Unix seconds) for the recording's
                 start, matching the ``log_*`` methods.
+            import_session_id: Import session the recording belongs to. Given
+                together with ``item_key``.
+            item_key: Stable key of the imported item within the session.
 
         Raises:
             RobotError: If the robot is not initialized or if
                 the recording fails to start.
             ValueError: If the timestamp is not finite or is outside the
-                supported microsecond range.
+                supported microsecond range, or if only one of
+                ``import_session_id`` and ``item_key`` is given.
         """
         timestamp_us = resolve_timestamp_us(timestamp)
+        if (import_session_id is None) != (item_key is None):
+            raise ValueError("import_session_id and item_key must be given together.")
+        if import_session_id is not None and item_key is not None:
+            self._get_daemon_recording_context().start_recording(
+                recording_context.ImportItemSource(import_session_id, item_key),
+                robot_name=self.name,
+                dataset_index=dataset_index,
+                dataset_name=None,
+                timestamp_us=timestamp_us,
+                import_org_id=self.org_id,
+            )
+            return
+        if self.instance is None:
+            raise RobotError("A robot without an instance only records import items.")
         self._get_daemon_recording_context().start_recording(
             recording_context.RobotInstanceSource(self.robot_index, self.instance),
             robot_name=self.name,
@@ -407,7 +514,9 @@ class Robot:
                 source. Silence is not "not recording" — what this process
                 started says nothing about a recording opened elsewhere.
         """
-        source = recording_context.RobotInstanceSource(self.robot_index, self.instance)
+        source = self._recording_source()
+        if source is None:
+            return False
         return recording_context.query_recording_state(source) is not None
 
     def _recording_epoch(self) -> int | None:
@@ -419,7 +528,7 @@ class Robot:
         recording, so unlike :meth:`is_recording` it must never block, not even
         on a source's first read.
         """
-        if self._robot_index is None:
+        if self._robot_index is None and self._daemon_recording_context is None:
             return None
         return self._get_daemon_recording_context().recording_epoch()
 
@@ -440,7 +549,9 @@ class Robot:
             a recording made offline. Use :meth:`is_recording` to ask whether a
             recording is open.
         """
-        source = recording_context.RobotInstanceSource(self.robot_index, self.instance)
+        source = self._recording_source()
+        if source is None:
+            return None
         recording = recording_context.query_recording_state(source, timeout_s=timeout_s)
         return recording.cloud_recording_id if recording is not None else None
 
@@ -746,11 +857,28 @@ class Robot:
         """Return a reusable daemon recording context, creating it lazily."""
         if self._daemon_recording_context is None:
             context = DaemonRecordingContext()
-            context.bind_source(
-                recording_context.RobotInstanceSource(self.robot_index, self.instance)
-            )
+            if self.instance is not None:
+                context.bind_source(
+                    recording_context.RobotInstanceSource(
+                        self.robot_index, self.instance
+                    )
+                )
             self._daemon_recording_context = context
         return self._daemon_recording_context
+
+    def _recording_source(self) -> recording_context.RecordingSource | None:
+        """The source this robot last recorded under, its own instance until then.
+
+        An import start rebinds the context to the imported item, and the
+        recording it opened is only visible under that source. A robot with no
+        instance has no source until it starts an import item.
+        """
+        context = self._daemon_recording_context
+        if context is not None and context.source is not None:
+            return context.source
+        if self.instance is None:
+            return None
+        return recording_context.RobotInstanceSource(self.robot_index, self.instance)
 
     def _cleanup_daemon_recording_context(self) -> None:
         """Release daemon recording context resources."""
@@ -800,10 +928,13 @@ class Robot:
                 detail = extract_error_detail(e.response)
             raise RobotError(f"Failed to delete robot: {detail or str(e)}")
 
-        _robots.pop(
-            RobotInstanceIdentifier(robot_id=robot_id, robot_instance=self.instance),
-            None,
-        )
+        if self.instance is not None:
+            _robots.pop(
+                RobotInstanceIdentifier(
+                    robot_id=robot_id, robot_instance=self.instance
+                ),
+                None,
+            )
         for robot_name, mapped_id in list(_robot_name_id_mapping.items()):
             if mapped_id == robot_id:
                 del _robot_name_id_mapping[robot_name]
@@ -1041,6 +1172,60 @@ def init(
     robot.init(wait=wait)
     _connected_robots[(robot_name, instance)] = robot
     _register_robot_id(robot)
+    return robot
+
+
+def resolve(
+    robot_name: str,
+    urdf_path: str | None = None,
+    mjcf_path: str | None = None,
+    overwrite: bool = False,
+    shared: bool = False,
+) -> Robot:
+    """Get or create a robot on the server for a dataset import.
+
+    The robot gets no instance and is not added to the global registry, so it
+    cannot stream; it only records the items of an import session.
+
+    Args:
+        robot_name: Unique identifier for the robot type.
+        urdf_path: Path to URDF kinematic model file.
+        mjcf_path: Path to MJCF kinematic model file.
+        overwrite: Whether to overwrite the robot's URDF on the server.
+        shared: Whether the robot is shared/open-source.
+
+    Returns:
+        The resolved Robot.
+    """
+    if not robot_name:
+        raise ValueError("Robot name cannot be empty")
+    robot = Robot(robot_name, None, urdf_path, mjcf_path, overwrite, shared)
+    robot._resolve()
+    return robot
+
+
+def attach(robot_name: str, robot_id: str, shared: bool) -> Robot:
+    """Create a local handle for an existing robot without contacting the server.
+
+    Used by dataset import workers, whose recordings are sourced from items of
+    an import session the parent process already created. The handle has no
+    robot instance, so it is not registered for lookup by instance and can
+    only record import items.
+
+    Args:
+        robot_name: Name of the robot.
+        robot_id: ID of the existing robot.
+        shared: Whether the robot is shared/open-source.
+
+    Returns:
+        The Robot handle.
+    """
+    if not robot_name:
+        raise ValueError("Robot name cannot be empty")
+    if not robot_id:
+        raise ValueError("Robot ID cannot be empty")
+    robot = Robot(robot_name, None, shared=shared)
+    robot.id = robot_id
     return robot
 
 

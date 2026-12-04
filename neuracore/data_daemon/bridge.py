@@ -172,6 +172,10 @@ def query_recording_state(
 # daemon answers from its own state store, so only a stalled daemon is slow.
 REGISTRY_TIMEOUT_S = 5.0
 
+# A robot package is uploaded while the request waits, so it gets the
+# network's time rather than the state store's.
+PACKAGE_UPLOAD_TIMEOUT_S = 300.0
+
 
 class RegistryUnavailableError(RuntimeError):
     """The daemon did not answer a robot or dataset request in time."""
@@ -234,6 +238,18 @@ class _NativeRegistry(Protocol):
         package_path: str | None,
         timeout_s: float,
     ) -> int: ...
+
+    def send_robot_package(
+        self,
+        *,
+        org_id: str,
+        robot_id: str,
+        shared: bool,
+        has_urdf: bool,
+        overwrite_urdf: bool,
+        package_path: str,
+        timeout_s: float,
+    ) -> None: ...
 
     def select_dataset(
         self,
@@ -327,6 +343,46 @@ def connect_robot_row(
             overwrite_urdf=overwrite_urdf,
             package_path=package_path,
             timeout_s=REGISTRY_TIMEOUT_S,
+        )
+
+
+def send_robot_package(
+    *,
+    org_id: str,
+    robot_id: str,
+    shared: bool,
+    has_urdf: bool,
+    overwrite_urdf: bool,
+    package_path: str,
+) -> None:
+    """Have the daemon upload a robot's URDF package, without a robot row.
+
+    Starts the daemon if it is not running, and returns once the upload is
+    over. The daemon deletes the package either way.
+
+    Args:
+        org_id: The organization the robot belongs to.
+        robot_id: The robot's cloud id.
+        shared: Whether the robot is shared.
+        has_urdf: Whether the server already has a URDF for the robot.
+        overwrite_urdf: Whether the package replaces the server's URDF.
+        package_path: The package saved by ``save_robot_package``.
+
+    Raises:
+        RegistryUnavailableError: the daemon did not answer in time.
+        RegistryRefusedError: the daemon could not send the package.
+    """
+    ensure_daemon_running()
+    native = _registry()
+    with _registry_errors(native):
+        native.send_robot_package(
+            org_id=org_id,
+            robot_id=robot_id,
+            shared=shared,
+            has_urdf=has_urdf,
+            overwrite_urdf=overwrite_urdf,
+            package_path=package_path,
+            timeout_s=PACKAGE_UPLOAD_TIMEOUT_S,
         )
 
 

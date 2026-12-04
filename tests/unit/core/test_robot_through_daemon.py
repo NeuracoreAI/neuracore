@@ -152,7 +152,9 @@ def test_a_dataset_read_from_the_server_is_selected_through_the_daemon(
     assert dataset.dataset_index == fake_registry.dataset_row_for_cloud_id(
         org_id="test-org-id", cloud_dataset_id="cloud-dataset-9"
     )
-    start_recording.assert_called_once_with(dataset.dataset_index, timestamp=None)
+    start_recording.assert_called_once_with(
+        dataset.dataset_index, timestamp=None, import_session_id=None, item_key=None
+    )
 
 
 def test_recording_raises_once_the_daemon_has_deleted_the_robot_or_dataset(

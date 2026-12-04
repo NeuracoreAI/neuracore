@@ -940,6 +940,23 @@ def test_start_recording_records_into_the_selected_dataset_row(
     assert recording_robot.start_recording.call_args.args[2] == 4
 
 
+def test_start_recording_passes_the_import_session_item_to_the_daemon(
+    recording_robot,
+) -> None:
+    nc.start_recording(import_session_id="session-1", item_key="episode-7")
+
+    recording_robot.RecordingSource.import_item.assert_called_once()
+    assert recording_robot.RecordingSource.import_item.call_args.args[:2] == (
+        "session-1",
+        "episode-7",
+    )
+    assert (
+        recording_robot.start_recording.call_args.args[0]
+        == recording_robot.RecordingSource.import_item.return_value
+    )
+    assert recording_robot.start_recording.call_args.args[5] == "org-1"
+
+
 def test_start_recording_gives_a_dataset_read_from_the_server_a_row(
     recording_robot, fake_registry, monkeypatch
 ) -> None:

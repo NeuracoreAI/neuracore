@@ -149,3 +149,45 @@ def test_a_dataset_read_from_the_server_gets_a_row_by_its_server_id(native) -> N
         cloud_dataset_id="cloud-dataset-1",
         timeout_s=bridge.REGISTRY_TIMEOUT_S,
     )
+
+
+def test_a_robot_package_is_sent_with_the_upload_timeout(native) -> None:
+    bridge.send_robot_package(
+        org_id="org-1",
+        robot_id="robot-1",
+        shared=True,
+        has_urdf=False,
+        overwrite_urdf=False,
+        package_path="/saved/package.zip",
+    )
+
+    native.send_robot_package.assert_called_once_with(
+        org_id="org-1",
+        robot_id="robot-1",
+        shared=True,
+        has_urdf=False,
+        overwrite_urdf=False,
+        package_path="/saved/package.zip",
+        timeout_s=bridge.PACKAGE_UPLOAD_TIMEOUT_S,
+    )
+
+
+@pytest.mark.parametrize(
+    ("native_error", "sdk_error"),
+    [
+        (_NativeRefused("the server refused it"), bridge.RegistryRefusedError),
+        (_NativeUnavailable("no answer"), bridge.RegistryUnavailableError),
+    ],
+)
+def test_a_failed_robot_package_upload_raises(native, native_error, sdk_error) -> None:
+    native.send_robot_package.side_effect = native_error
+
+    with pytest.raises(sdk_error):
+        bridge.send_robot_package(
+            org_id="org-1",
+            robot_id="robot-1",
+            shared=False,
+            has_urdf=False,
+            overwrite_urdf=False,
+            package_path="/saved/package.zip",
+        )

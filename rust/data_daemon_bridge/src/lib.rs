@@ -53,8 +53,8 @@ mod recording_state_cache;
 mod writer;
 
 use data_daemon_shared::{
-    DatasetSpec, Envelope, FrameCalibration, FrameDtype, RegistryReply, RegistryRequest, RobotSpec,
-    RowState, RowStatus, Source, NANOSECONDS_PER_MICROSECOND,
+    DatasetSpec, Envelope, FrameCalibration, FrameDtype, RegistryReply, RegistryRequest,
+    RobotPackageSpec, RobotSpec, RowState, RowStatus, Source, NANOSECONDS_PER_MICROSECOND,
 };
 use pyo3::buffer::PyBuffer;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
@@ -64,7 +64,8 @@ use pyo3::types::PyDict;
 use crate::publisher::{flush_published_data, now_ns, publish, publisher_tx, PublishMsg};
 use crate::query::{
     daemon_status as daemon_status_impl, daemon_version as daemon_version_impl,
-    registry as registry_impl, wait_until_ready as wait_until_ready_impl,
+    registry as registry_impl, registry_once as registry_once_impl,
+    wait_until_ready as wait_until_ready_impl,
 };
 use crate::writer::{note_video_activity, writer_queue, FrameJob, StreamKey, WriterMsg};
 
@@ -894,6 +895,42 @@ fn dataset_for_cloud_id(
     expect_index(ask_registry(py, request, timeout_s)?)
 }
 
+/// Send the URDF package of a robot the server already registered through
+/// the daemon, which uploads it and deletes it. Asks once and waits up to
+/// `timeout_s` for the upload to finish: asking again would upload again.
+#[pyfunction]
+#[pyo3(signature = (*, org_id, robot_id, shared, has_urdf, overwrite_urdf, package_path, timeout_s))]
+#[allow(clippy::too_many_arguments)]
+fn send_robot_package(
+    py: Python<'_>,
+    org_id: String,
+    robot_id: String,
+    shared: bool,
+    has_urdf: bool,
+    overwrite_urdf: bool,
+    package_path: String,
+    timeout_s: f64,
+) -> PyResult<()> {
+    let request = RegistryRequest::SendRobotPackage(RobotPackageSpec {
+        org_id,
+        robot_id,
+        shared,
+        has_urdf,
+        overwrite_urdf,
+        package_path,
+    });
+    match py.detach(|| registry_once_impl(&request, timeout_s))? {
+        None => Err(RegistryUnavailableError::new_err(
+            "the data daemon did not finish sending the robot package in time",
+        )),
+        Some(RegistryReply::Sent) => Ok(()),
+        Some(RegistryReply::Refused(why)) => Err(RegistryRefusedError::new_err(why)),
+        Some(other) => Err(PyRuntimeError::new_err(format!(
+            "unexpected registry reply: {other:?}"
+        ))),
+    }
+}
+
 /// Python module entrypoint registered as `neuracore.data_daemon._data_bridge`.
 #[pymodule]
 fn _data_bridge(module: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -916,6 +953,7 @@ fn _data_bridge(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(robot_state, module)?)?;
     module.add_function(wrap_pyfunction!(dataset_state, module)?)?;
     module.add_function(wrap_pyfunction!(dataset_for_cloud_id, module)?)?;
+    module.add_function(wrap_pyfunction!(send_robot_package, module)?)?;
     module.add_class::<PyRowState>()?;
     module.add(
         "RegistryRefusedError",

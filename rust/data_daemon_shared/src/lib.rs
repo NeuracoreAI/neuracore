@@ -1004,6 +1004,24 @@ pub enum RegistryRequest {
         org_id: String,
         cloud_dataset_id: String,
     },
+    /// Send the URDF package of a robot the server already registered, as
+    /// the robot resolver does for a connected robot, without a robot row.
+    /// Answered once the upload is over, with [`RegistryReply::Sent`].
+    SendRobotPackage(RobotPackageSpec),
+}
+
+/// A robot package to send for a robot the server already registered.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RobotPackageSpec {
+    pub org_id: String,
+    /// The server's id for the robot.
+    pub robot_id: String,
+    pub shared: bool,
+    /// Whether the server already has a URDF for the robot.
+    pub has_urdf: bool,
+    pub overwrite_urdf: bool,
+    /// The package the SDK saved under the daemon's package folder.
+    pub package_path: String,
 }
 
 /// Whether the server has confirmed a robot or dataset row.
@@ -1043,6 +1061,8 @@ pub enum RegistryReply {
     Unknown,
     /// The daemon refused the request, and why.
     Refused(String),
+    /// The robot package is dealt with.
+    Sent,
 }
 
 /// Side-effect-free readiness probe sent over [`service_name::HEALTH`].
@@ -1750,6 +1770,14 @@ mod tests {
                 org_id: "org-1".into(),
                 cloud_dataset_id: "cloud-dataset-1".into(),
             },
+            RegistryRequest::SendRobotPackage(RobotPackageSpec {
+                org_id: "org-1".into(),
+                robot_id: "cloud-robot-1".into(),
+                shared: false,
+                has_urdf: false,
+                overwrite_urdf: true,
+                package_path: "/tmp/package.zip".into(),
+            }),
         ];
         for request in requests {
             let bytes = request.encode().unwrap();
@@ -1769,6 +1797,7 @@ mod tests {
             }),
             RegistryReply::Unknown,
             RegistryReply::Refused("no organization".into()),
+            RegistryReply::Sent,
         ];
         for reply in replies {
             let bytes = reply.encode().unwrap();
