@@ -44,6 +44,10 @@ _REASON_MESSAGES = {
         "the robot is archived. Unarchive it on the Archived Robots page of the "
         "Neuracore dashboard"
     ),
+    "robot_instance_limit": (
+        "the organization has reached its robot instance limit. Archive a robot "
+        "instance you no longer use on the Neuracore dashboard, then try again"
+    ),
     "shared_not_allowed": (
         "the account may not create shared datasets. Email contact@neuracore.com "
         "to request access"
@@ -130,8 +134,9 @@ def wait_for_robot_id(robot_index: int, name: str, instance: int) -> str:
         ServerUnreachableError: If the last login could not reach the server.
         RobotArchivedError: If the robot is archived.
         RobotError: If the server refused the robot, the user must fix
-            something first, or it was not confirmed within
-            :data:`ROW_WAIT_TIMEOUT_S`.
+            something first (such as archiving a robot instance when the
+            organization is at its robot instance limit), or it was not
+            confirmed within :data:`ROW_WAIT_TIMEOUT_S`.
     """
     describe = f"robot '{name}' instance {instance}"
 

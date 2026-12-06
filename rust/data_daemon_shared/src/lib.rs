@@ -1128,6 +1128,10 @@ impl RegistryReply {
 pub mod resolution_detail {
     /// Pending: the robot is archived. Unarchiving it lets it register.
     pub const ROBOT_ARCHIVED: &str = "robot_archived";
+    /// Pending: the organization is at its plan's robot instance limit.
+    /// Archiving an instance it no longer uses, or upgrading the plan, lets
+    /// this one register.
+    pub const ROBOT_INSTANCE_LIMIT: &str = "robot_instance_limit";
     /// Pending: the account cannot record in the organization the robot or
     /// dataset was made in: it is not a member, or its role may not record.
     /// Logging in with an account that can, or being given a role that can,
@@ -1167,6 +1171,13 @@ pub mod resolution_detail {
             ROBOT_ARCHIVED => (
                 "the robot is archived",
                 Some("Unarchive it on the Archived Robots page of the Neuracore dashboard."),
+            ),
+            ROBOT_INSTANCE_LIMIT => (
+                "the organization has reached its robot instance limit",
+                Some(
+                    "Archive a robot instance you no longer use on the Neuracore dashboard, \
+                     then try again.",
+                ),
             ),
             NOT_IN_ORG => (
                 "the account cannot record in the organization the robot or dataset was made in",
@@ -2223,6 +2234,7 @@ mod tests {
     fn every_reason_code_is_explained() {
         for code in [
             resolution_detail::ROBOT_ARCHIVED,
+            resolution_detail::ROBOT_INSTANCE_LIMIT,
             resolution_detail::NOT_IN_ORG,
             resolution_detail::CREDENTIALS,
             resolution_detail::NAME_TAKEN,
@@ -2274,6 +2286,7 @@ mod tests {
         // a robot or dataset name; the failed list never does.
         let codes = [
             resolution_detail::ROBOT_ARCHIVED,
+            resolution_detail::ROBOT_INSTANCE_LIMIT,
             resolution_detail::NOT_IN_ORG,
             resolution_detail::CREDENTIALS,
             resolution_detail::NAME_TAKEN,

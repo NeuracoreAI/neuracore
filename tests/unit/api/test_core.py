@@ -473,6 +473,26 @@ def test_connect_robot_refuses_an_archived_robot(
     assert str(raised.value) == ARCHIVED_ROBOT_ERROR
 
 
+def test_connect_robot_at_the_instance_limit_tells_the_user_how_to_free_capacity(
+    temp_config_dir,
+    mock_auth_requests,
+    reset_neuracore,
+    mocked_org_id,
+    fake_registry,
+):
+    """A robot held for the organization's instance limit raises an actionable error."""
+    nc.login("test_api_key")
+    fake_registry.set_robot_state("test_robot", "pending", "robot_instance_limit")
+
+    with pytest.raises(RobotError, match="robot instance limit") as raised:
+        nc.connect_robot("test_robot", wait=True)
+
+    assert not isinstance(raised.value, RobotArchivedError)
+    assert "Archive a robot instance" in str(raised.value)
+    assert "upgrade" not in str(raised.value)
+    assert str(raised.value).endswith("on the Neuracore dashboard, then try again.")
+
+
 def test_a_refused_robot_raises_when_waited_for(
     temp_config_dir, mock_auth_requests, reset_neuracore, fake_registry
 ):

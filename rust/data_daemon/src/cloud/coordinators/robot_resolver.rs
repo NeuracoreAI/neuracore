@@ -449,6 +449,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_organization_at_its_instance_limit_holds_the_row_until_capacity_frees() {
+        let fixture = Fixture::new().await;
+        let robot_index = fixture.connect("org-1", 0).await;
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/org/org-1/robots"))
+            .respond_with(ResponseTemplate::new(406).set_body_json(serde_json::json!({
+                "detail": {
+                    "error": "Robot instance limit reached",
+                    "status": 406,
+                    "error_type": "ROBOT_INSTANCE_LIMIT_REACHED",
+                },
+            })))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        robot_upsert("org-1", 200).mount(&server).await;
+
+        pass(&fixture.resolver(&server), true).await;
+        let robot = fixture.robot(robot_index).await;
+        assert_eq!(robot.status, ResolutionStatus::Pending);
+        assert_eq!(robot.reason, Some(ResolutionReason::RobotInstanceLimit));
+
+        // An instance was archived on the dashboard; the next attempt goes through.
+        sqlx::query("UPDATE robots SET next_attempt_at = NULL")
+            .execute(fixture.store.write_pool())
+            .await
+            .unwrap();
+        pass(&fixture.resolver(&server), true).await;
+
+        let robot = fixture.robot(robot_index).await;
+        assert_eq!(robot.status, ResolutionStatus::Done);
+        assert_eq!(robot.reason, None);
+    }
+
+    #[tokio::test]
     async fn a_rejected_robot_fails_its_row() {
         let fixture = Fixture::new().await;
         let robot_index = fixture.connect("org-1", 0).await;

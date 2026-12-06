@@ -196,7 +196,7 @@ class RowState(NamedTuple):
             once it has, ``"failed"`` once the server refused it for good.
         cloud_id: The server's id, once the row is ``"done"``.
         reason: Why a pending row is held, or why the row failed, as a reason
-            code such as ``"robot_archived"``.
+            code such as ``"robot_archived"`` or ``"robot_instance_limit"``.
     """
 
     status: RowStatus
