@@ -460,8 +460,8 @@ class Robot:
                 this source. Retained for call-site compatibility.
             timestamp: Optional capture time (Unix seconds) for the recording's
                 stop, matching the ``log_*`` methods. It is the reported stop
-                time, not the window's upper bound, which the daemon takes from
-                the publish stamp at the send.
+                time, not the window's upper bound, which the bridge stamps on
+                the publish clock when the stop is called.
             tags: Normalized user tag names for the recording, which the daemon
                 sends to the backend with the stop.
 
