@@ -27,9 +27,12 @@
 //! so a refresh that finds the recording gone runs that barrier here: see
 //! [`crate::writer::flush_source_detached`].
 //!
-//! What [`epoch`] hands out is a per-source counter, bumped whenever this
-//! process observes the source cross a recording boundary — never a property of
-//! the recording itself. A start timestamp cannot serve: two recordings may be
+//! What [`epoch`] hands out is drawn from one process-wide counter whenever
+//! this process observes a source cross a recording boundary — never a property
+//! of the recording itself. It is process-wide rather than per source because a
+//! robot's streams outlive any one source: an importer records each item under
+//! its own source, and per-source counters would hand every item's first
+//! recording the same epoch. A start timestamp cannot serve: two recordings may be
 //! opened with the same one (`nc.start_recording(timestamp=...)` takes it from
 //! the caller), and a caller that saw no change would carry the previous
 //! recording's timeline into the new one.
@@ -39,6 +42,7 @@
 //! only its scope comes from here.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{LazyLock, Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -66,12 +70,9 @@ const REFRESH_REARM: Duration = Duration::from_secs(1);
 /// giving up early just leaves the entry stale for another interval.
 const REFRESH_TIMEOUT_S: f64 = 0.1;
 
-/// State nested `robot_id -> instance` rather than keyed on a
-/// `(String, i64)` tuple. A tuple key cannot be looked up by borrow, so every
-/// read would allocate a `String` purely to build one — on the log path, which
-/// the joint fast path was rewritten to keep allocation-free. Nesting costs a
-/// second lookup and allocates only when an entry is created.
-type Entries = HashMap<String, HashMap<i64, Entry>>;
+/// Keyed on the caller's own [`Source`], which every caller already holds, so a
+/// read on the log path looks up by reference and allocates nothing.
+type Entries = HashMap<Source, Entry>;
 
 /// Whether `found` is a different recording from `held`, rather than the same
 /// one seen in more detail.
@@ -90,12 +91,13 @@ fn is_other(held: &LiveRecording, found: &LiveRecording) -> bool {
     }
 }
 
+#[derive(Default)]
 struct Entry {
     /// The recording this source has open, or `None` for none.
     open: Option<LiveRecording>,
-    /// Bumped every time `open` crosses a boundary, and handed out as the
-    /// epoch. A counter rather than anything drawn from the recording, so two
-    /// recordings sharing a start timestamp are still two.
+    /// Replaced from [`NEXT_EPOCH`] every time `open` crosses a boundary, and
+    /// handed out as the epoch. A counter rather than anything drawn from the
+    /// recording, so two recordings sharing a start timestamp are still two.
     epoch: i64,
     /// Bumped on every local write. A refresh carries the value it read before
     /// querying and is discarded if it changed meanwhile, so a daemon answer
@@ -109,6 +111,12 @@ struct Entry {
 }
 
 static ENTRIES: LazyLock<RwLock<Entries>> = LazyLock::new(|| RwLock::new(Entries::new()));
+
+static NEXT_EPOCH: AtomicI64 = AtomicI64::new(1);
+
+fn next_epoch() -> i64 {
+    NEXT_EPOCH.fetch_add(1, Ordering::Relaxed)
+}
 
 /// The refresh thread's channel, keyed by owning pid so a forked child spawns
 /// its own rather than sending into a thread that did not survive the fork.
@@ -124,26 +132,23 @@ static REFRESH: LazyLock<Mutex<RefreshThread>> = LazyLock::new(|| {
     })
 });
 
-/// This source's boundary counter, or `None` when it has no recording open —
+/// This source's current epoch, or `None` when it has no recording open —
 /// or when nothing has answered yet.
 ///
 /// Never blocks and never asks the daemon: a stale entry only schedules the
 /// refresh. "Nothing has answered yet" reads the same as "not recording", so a
 /// caller gating on this under-enforces for the first refresh rather than
 /// acting on a recording that may not exist.
-pub(crate) fn epoch(robot_id: &str, robot_instance: i64) -> Option<i64> {
+pub(crate) fn epoch(source: &Source) -> Option<i64> {
     let (epoch, stale) = {
         let entries = ENTRIES.read().unwrap_or_else(|p| p.into_inner());
-        match entries
-            .get(robot_id)
-            .and_then(|instances| instances.get(&robot_instance))
-        {
+        match entries.get(source) {
             Some(entry) => (entry.open.as_ref().map(|_| entry.epoch), is_stale(entry)),
             None => (None, true),
         }
     };
     if stale {
-        schedule_refresh((robot_id.to_string(), robot_instance));
+        schedule_refresh(source);
     }
     epoch
 }
@@ -170,14 +175,10 @@ pub(crate) fn epoch(robot_id: &str, robot_instance: i64) -> Option<i64> {
 /// answers at once, so a plain read never spends the timeout. Re-reading at
 /// [`REFRESH_INTERVAL`] is as often as the entry can change: a waiter's own
 /// reads are what schedule the refreshes that bring the id in.
-pub(crate) fn display(
-    robot_id: &str,
-    robot_instance: i64,
-    timeout_s: f64,
-) -> Option<Option<LiveRecording>> {
+pub(crate) fn display(source: &Source, timeout_s: f64) -> Option<Option<LiveRecording>> {
     let deadline = Instant::now() + bounded_timeout(timeout_s);
     loop {
-        let open = read(robot_id, robot_instance)?;
+        let open = read(source)?;
         let awaiting_id = open
             .as_ref()
             .is_some_and(|recording| recording.recording_id.is_none());
@@ -190,13 +191,10 @@ pub(crate) fn display(
 }
 
 /// One read of the cache, blocking only on the first read for a source.
-fn read(robot_id: &str, robot_instance: i64) -> Option<Option<LiveRecording>> {
+fn read(source: &Source) -> Option<Option<LiveRecording>> {
     let (answered, open, stale) = {
         let entries = ENTRIES.read().unwrap_or_else(|p| p.into_inner());
-        match entries
-            .get(robot_id)
-            .and_then(|instances| instances.get(&robot_instance))
-        {
+        match entries.get(source) {
             Some(entry) => (
                 entry.written_at.is_some(),
                 entry.open.clone(),
@@ -206,7 +204,6 @@ fn read(robot_id: &str, robot_instance: i64) -> Option<Option<LiveRecording>> {
         }
     };
 
-    let source = (robot_id.to_string(), robot_instance);
     if answered {
         if stale {
             schedule_refresh(source);
@@ -217,11 +214,11 @@ fn read(robot_id: &str, robot_instance: i64) -> Option<Option<LiveRecording>> {
     // Nothing has ever answered for this source. Ask on this thread rather than
     // reporting "not recording" for the one read that has no cache to fall back
     // on — the caller cannot tell that apart from a real answer.
-    if !refresh_once(&source) {
+    if !refresh_once(source) {
         return None;
     }
     let entries = ENTRIES.read().unwrap_or_else(|p| p.into_inner());
-    Some(lookup(&entries, &source).and_then(|entry| entry.open.clone()))
+    Some(entries.get(source).and_then(|entry| entry.open.clone()))
 }
 
 /// Record the recording this process just opened for `source`.
@@ -229,12 +226,12 @@ fn read(robot_id: &str, robot_instance: i64) -> Option<Option<LiveRecording>> {
 /// `started_at_us` is `start_recording`'s return value, which is exactly what
 /// the daemon stores as the recording's start — so this entry already agrees
 /// with what a refresh would fetch, bar the ids the daemon has yet to mint.
-pub(crate) fn note_local_start(robot_id: &str, robot_instance: i64, started_at_us: i64) {
+pub(crate) fn note_local_start(source: &Source, started_at_us: i64) {
     let mut entries = ENTRIES.write().unwrap_or_else(|p| p.into_inner());
-    let entry = entry_mut(&mut entries, robot_id, robot_instance);
+    let entry = entry_mut(&mut entries, source);
     // Unconditional, unlike a refresh: this call *is* a new recording, whatever
     // timestamp it carries, so a caller that reuses one still sees a boundary.
-    entry.epoch = entry.epoch.wrapping_add(1);
+    entry.epoch = next_epoch();
     entry.open = Some(LiveRecording {
         recording_index: None,
         recording_id: None,
@@ -245,27 +242,17 @@ pub(crate) fn note_local_start(robot_id: &str, robot_instance: i64, started_at_u
 }
 
 /// Record that this process just closed `source`'s recording (stop or cancel).
-pub(crate) fn note_local_end(robot_id: &str, robot_instance: i64) {
+pub(crate) fn note_local_end(source: &Source) {
     let mut entries = ENTRIES.write().unwrap_or_else(|p| p.into_inner());
-    let entry = entry_mut(&mut entries, robot_id, robot_instance);
+    let entry = entry_mut(&mut entries, source);
     entry.open = None;
     entry.seq = entry.seq.wrapping_add(1);
     entry.written_at = Some(Instant::now());
 }
 
 /// The entry for a source, created empty if it has none.
-fn entry_mut<'a>(entries: &'a mut Entries, robot_id: &str, robot_instance: i64) -> &'a mut Entry {
-    entries
-        .entry(robot_id.to_string())
-        .or_default()
-        .entry(robot_instance)
-        .or_insert(Entry {
-            open: None,
-            epoch: 0,
-            seq: 0,
-            written_at: None,
-            refresh_scheduled_at: None,
-        })
+fn entry_mut<'a>(entries: &'a mut Entries, source: &Source) -> &'a mut Entry {
+    entries.entry(source.clone()).or_default()
 }
 
 fn is_stale(entry: &Entry) -> bool {
@@ -281,17 +268,17 @@ fn is_stale(entry: &Entry) -> bool {
 ///
 /// Re-checks staleness under the write lock so concurrent logging threads
 /// queue one refresh between them, not one each.
-fn schedule_refresh(source: Source) {
+fn schedule_refresh(source: &Source) {
     {
         let mut entries = ENTRIES.write().unwrap_or_else(|p| p.into_inner());
-        let entry = entry_mut(&mut entries, &source.0, source.1);
+        let entry = entry_mut(&mut entries, source);
         if !is_stale(entry) {
             return;
         }
         entry.refresh_scheduled_at = Some(Instant::now());
     }
     if let Some(tx) = refresh_tx() {
-        let _ = tx.send(source);
+        let _ = tx.send(source.clone());
     }
 }
 
@@ -339,11 +326,10 @@ fn refresh_loop(rx: Receiver<Source>) {
 fn refresh_once(source: &Source) -> bool {
     let seq_before = {
         let entries = ENTRIES.read().unwrap_or_else(|p| p.into_inner());
-        lookup(&entries, source).map(|entry| entry.seq).unwrap_or(0)
+        entries.get(source).map(|entry| entry.seq).unwrap_or(0)
     };
     let query = RecordingStateQuery {
-        robot_id: source.0.clone(),
-        robot_instance: source.1,
+        source: source.clone(),
     };
     let Ok(bytes) = query.encode() else {
         clear_scheduled(source);
@@ -361,23 +347,17 @@ fn refresh_once(source: &Source) -> bool {
             false
         }
         Err(error) => {
-            tracing::debug!(%error, robot_id = source.0, "recording-state refresh failed");
+            tracing::debug!(%error, %source, "recording-state refresh failed");
             clear_scheduled(source);
             false
         }
     }
 }
 
-fn lookup<'a>(entries: &'a Entries, source: &Source) -> Option<&'a Entry> {
-    entries
-        .get(&source.0)
-        .and_then(|by_instance| by_instance.get(&source.1))
-}
-
 fn apply_refresh(source: &Source, seq_before: u64, found: Option<LiveRecording>) {
     let left = {
         let mut entries = ENTRIES.write().unwrap_or_else(|p| p.into_inner());
-        let entry = entry_mut(&mut entries, &source.0, source.1);
+        let entry = entry_mut(&mut entries, source);
         entry.refresh_scheduled_at = None;
         if entry.seq != seq_before {
             // A local start or stop landed while this answer was in flight; it
@@ -386,7 +366,7 @@ fn apply_refresh(source: &Source, seq_before: u64, found: Option<LiveRecording>)
             return;
         }
         if crossed_a_boundary(entry.open.as_ref(), found.as_ref()) {
-            entry.epoch = entry.epoch.wrapping_add(1);
+            entry.epoch = next_epoch();
         }
         let left = left_a_recording(entry.open.as_ref(), found.as_ref());
         entry.open = found;
@@ -395,7 +375,7 @@ fn apply_refresh(source: &Source, seq_before: u64, found: Option<LiveRecording>)
     };
     if left {
         // Outside the lock: every logging thread takes it per frame.
-        crate::writer::flush_source_detached(&source.0, source.1);
+        crate::writer::flush_source_detached(source);
     }
 }
 
@@ -430,10 +410,8 @@ fn left_a_recording(held: Option<&LiveRecording>, found: Option<&LiveRecording>)
 
 fn clear_scheduled(source: &Source) {
     let mut entries = ENTRIES.write().unwrap_or_else(|p| p.into_inner());
-    if let Some(by_instance) = entries.get_mut(&source.0) {
-        if let Some(entry) = by_instance.get_mut(&source.1) {
-            entry.refresh_scheduled_at = None;
-        }
+    if let Some(entry) = entries.get_mut(source) {
+        entry.refresh_scheduled_at = None;
     }
 }
 
@@ -442,13 +420,13 @@ mod tests {
     use super::*;
 
     /// This state is process-global, so every test uses its own source.
-    fn source(name: &str) -> Source {
-        (name.to_string(), 0)
+    fn source(robot_index: i64) -> Source {
+        Source::robot_instance(robot_index, 0)
     }
 
     fn seq_of(source: &Source) -> u64 {
         let entries = ENTRIES.read().unwrap();
-        lookup(&entries, source).map(|entry| entry.seq).unwrap_or(0)
+        entries.get(source).map(|entry| entry.seq).unwrap_or(0)
     }
 
     fn opened(recording_index: Option<i64>, started_at_us: i64) -> Option<LiveRecording> {
@@ -475,11 +453,12 @@ mod tests {
     fn a_locally_started_recording_is_known_without_asking_the_daemon() {
         // The whole point of seeding from `start_recording`: no daemon runs in
         // this test, and a read still has to answer.
-        note_local_start("boundary-local-start", 0, 4_200);
-        assert!(epoch("boundary-local-start", 0).is_some());
+        let source = source(1000);
+        note_local_start(&source, 4_200);
+        assert!(epoch(&source).is_some());
 
-        note_local_end("boundary-local-start", 0);
-        assert_eq!(epoch("boundary-local-start", 0), None);
+        note_local_end(&source);
+        assert_eq!(epoch(&source), None);
     }
 
     #[test]
@@ -488,16 +467,16 @@ mod tests {
         // so consecutive recordings can carry the same one. Reporting the same
         // epoch for both would carry the first's timeline into the second and
         // refuse its opening frames.
-        let source = source("boundary-repeated-start");
-        note_local_start(&source.0, source.1, 7_000);
-        let first = epoch(&source.0, source.1);
+        let source = source(1001);
+        note_local_start(&source, 7_000);
+        let first = epoch(&source);
 
-        note_local_end(&source.0, source.1);
-        note_local_start(&source.0, source.1, 7_000);
+        note_local_end(&source);
+        note_local_start(&source, 7_000);
 
         assert!(first.is_some());
         assert_ne!(
-            epoch(&source.0, source.1),
+            epoch(&source),
             first,
             "a second recording is a second timeline, whatever its clock says"
         );
@@ -509,13 +488,13 @@ mod tests {
         // after a local start returns — so a refresh routinely learns it for a
         // recording already held. Treating that as a new recording would clear
         // the timeline mid-recording and let a backwards timestamp through.
-        let source = source("boundary-index-learned");
-        note_local_start(&source.0, source.1, 9_000);
-        let before = epoch(&source.0, source.1);
+        let source = source(1002);
+        note_local_start(&source, 9_000);
+        let before = epoch(&source);
 
         apply_refresh(&source, seq_of(&source), opened(Some(42), 9_000));
 
-        assert_eq!(epoch(&source.0, source.1), before);
+        assert_eq!(epoch(&source), before);
     }
 
     #[test]
@@ -523,9 +502,9 @@ mod tests {
         // The cloud id is minted asynchronously, later still than the index, so
         // a refresh learns it mid-recording. It must not read as a new
         // recording for exactly the same reason the index must not.
-        let source = source("boundary-cloud-id-learned");
+        let source = source(1003);
         apply_refresh(&source, seq_of(&source), opened(Some(3), 5_000));
-        let before = epoch(&source.0, source.1);
+        let before = epoch(&source);
 
         apply_refresh(
             &source,
@@ -533,7 +512,7 @@ mod tests {
             opened_with_id(Some(3), 5_000, "cloud-1"),
         );
 
-        assert_eq!(epoch(&source.0, source.1), before);
+        assert_eq!(epoch(&source), before);
     }
 
     #[test]
@@ -541,14 +520,14 @@ mod tests {
         // The refresh used to project the reply into a boundary-only struct and
         // drop this field, which is what forced `get_cloud_recording_id` to
         // make its own blocking round trip for a reply already in hand.
-        let source = source("state-cloud-id-kept");
+        let source = source(1004);
         apply_refresh(
             &source,
             seq_of(&source),
             opened_with_id(Some(9), 1_500, "cloud-9"),
         );
 
-        let shown = display(&source.0, source.1, 0.0).expect("the entry has been answered for");
+        let shown = display(&source, 0.0).expect("the entry has been answered for");
         assert_eq!(
             shown.and_then(|recording| recording.recording_id),
             Some("cloud-9".to_string())
@@ -560,24 +539,120 @@ mod tests {
         // The daemon mints the id after the recording opens, so a caller that
         // needs it waits here rather than polling from Python — and the wait
         // still has to end for a recording that never gets one.
-        let source = source("state-cloud-id-wait");
-        note_local_start(&source.0, source.1, 3_000);
+        let source = source(1005);
+        note_local_start(&source, 3_000);
 
         let started = Instant::now();
-        let shown = display(&source.0, source.1, 0.05).expect("the entry has been answered for");
+        let shown = display(&source, 0.05).expect("the entry has been answered for");
 
         assert!(started.elapsed() >= Duration::from_millis(50));
         assert_eq!(shown.and_then(|recording| recording.recording_id), None);
     }
 
     #[test]
+    fn concurrent_import_items_keep_separate_recordings_from_each_other_and_a_robot() {
+        let first = Source::import_item("cache-import-session", "episode-0", "attempt-1");
+        let second = Source::import_item("cache-import-session", "episode-1", "attempt-1");
+        let live = source(1100);
+        note_local_start(&first, 1_000);
+        note_local_start(&second, 1_000);
+        note_local_start(&live, 1_000);
+        let second_epoch = epoch(&second);
+        let live_epoch = epoch(&live);
+        assert!(epoch(&first).is_some());
+
+        note_local_end(&first);
+
+        assert_eq!(display(&first, 0.0), Some(None));
+        assert!(second_epoch.is_some());
+        assert_eq!(epoch(&second), second_epoch);
+        assert_eq!(epoch(&live), live_epoch);
+    }
+
+    #[test]
+    fn consecutive_import_items_of_one_robot_are_different_recordings() {
+        // An importer worker records each item under its own source, one after
+        // another, and every stream of the robot sees all of them. Each item's
+        // first recording must not share an epoch with the item before it, or
+        // the stream keeps that item's timeline and refuses the next item's
+        // opening frames whenever they sit below where the last one ended.
+        let first = Source::import_item("cache-sequential-session", "episode-1", "attempt-1");
+        let second = Source::import_item("cache-sequential-session", "episode-2", "attempt-1");
+        note_local_start(&first, 1_000);
+        let first_epoch = epoch(&first);
+        note_local_end(&first);
+
+        note_local_start(&second, 2_000);
+
+        assert!(first_epoch.is_some());
+        assert_ne!(epoch(&second), first_epoch);
+    }
+
+    #[test]
+    fn a_robot_instance_after_an_import_item_is_a_different_recording() {
+        let item = Source::import_item("cache-mixed-session", "episode-1", "attempt-1");
+        let live = source(1200);
+        note_local_start(&item, 5_000);
+        let item_epoch = epoch(&item);
+        note_local_end(&item);
+
+        note_local_start(&live, 5_000);
+
+        assert_ne!(epoch(&live), item_epoch);
+    }
+
+    #[test]
+    fn a_refresh_onto_another_sources_recording_is_still_a_boundary() {
+        let local = source(1201);
+        let remote = source(1202);
+        note_local_start(&local, 100);
+        let local_epoch = epoch(&local);
+        note_local_end(&local);
+
+        apply_refresh(&remote, seq_of(&remote), opened(Some(1), 100));
+
+        assert!(epoch(&remote).is_some());
+        assert_ne!(epoch(&remote), local_epoch);
+    }
+
+    #[test]
+    fn concurrent_starts_never_share_an_epoch() {
+        let handles: Vec<_> = (0..8)
+            .map(|worker| {
+                std::thread::spawn(move || {
+                    (0..50)
+                        .map(|item| {
+                            let source = Source::import_item(
+                                "cache-concurrent-session",
+                                format!("worker-{worker}-item-{item}"),
+                                "attempt-1",
+                            );
+                            note_local_start(&source, 1_000);
+                            let seen = epoch(&source).expect("just started");
+                            note_local_end(&source);
+                            seen
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+
+        let epochs: Vec<i64> = handles
+            .into_iter()
+            .flat_map(|handle| handle.join().unwrap())
+            .collect();
+        let distinct: std::collections::HashSet<_> = epochs.iter().collect();
+        assert_eq!(distinct.len(), epochs.len());
+    }
+
+    #[test]
     fn a_local_stop_displays_as_not_recording() {
         // `Some(None)` is a real answer and must stay distinct from `None`.
-        let source = source("state-local-stop");
-        note_local_start(&source.0, source.1, 2_000);
-        note_local_end(&source.0, source.1);
+        let source = source(1006);
+        note_local_start(&source, 2_000);
+        note_local_end(&source);
 
-        assert_eq!(display(&source.0, source.1, 0.0), Some(None));
+        assert_eq!(display(&source, 0.0), Some(None));
     }
 
     #[test]
@@ -585,10 +660,10 @@ mod tests {
         // No daemon runs in this test, so the inline first read finds nothing.
         // Answering `Some(None)` here would let `nc.stop_recording` skip a
         // recording that is still running.
-        let source = source("state-never-answered");
+        let source = source(1007);
 
         assert_eq!(
-            display(&source.0, source.1, 0.0),
+            display(&source, 0.0),
             None,
             "silence is unknown, never 'not recording'"
         );
@@ -598,15 +673,15 @@ mod tests {
     fn a_refresh_gathered_before_a_local_stop_does_not_undo_it() {
         // The daemon's answer can be older than it looks: it is fetched off the
         // log path, and a stop published meanwhile is the newer truth.
-        let source = source("boundary-stale-refresh");
-        note_local_start(&source.0, source.1, 1_000);
+        let source = source(1008);
+        note_local_start(&source, 1_000);
         let seq_at_query = seq_of(&source);
 
-        note_local_end(&source.0, source.1);
+        note_local_end(&source);
         apply_refresh(&source, seq_at_query, opened(None, 1_000));
 
         assert_eq!(
-            epoch(&source.0, source.1),
+            epoch(&source),
             None,
             "the stop stands; the in-flight answer is discarded"
         );
@@ -616,23 +691,23 @@ mod tests {
     fn a_refresh_finds_a_recording_this_process_never_started() {
         // A recording opened from the web or another process reaches this one
         // only here — nothing local ever wrote it.
-        let source = source("boundary-remote-start");
-        assert_eq!(epoch(&source.0, source.1), None);
+        let source = source(1009);
+        assert_eq!(epoch(&source), None);
 
         apply_refresh(&source, seq_of(&source), opened(Some(7), 7_700));
 
-        assert!(epoch(&source.0, source.1).is_some());
+        assert!(epoch(&source).is_some());
     }
 
     #[test]
     fn a_refresh_onto_a_different_recording_is_a_boundary() {
-        let source = source("boundary-remote-boundary");
+        let source = source(1010);
         apply_refresh(&source, seq_of(&source), opened(Some(1), 100));
-        let first = epoch(&source.0, source.1);
+        let first = epoch(&source);
 
         apply_refresh(&source, seq_of(&source), opened(Some(2), 200));
 
-        assert_ne!(epoch(&source.0, source.1), first);
+        assert_ne!(epoch(&source), first);
     }
 
     #[test]
@@ -666,12 +741,12 @@ mod tests {
 
     #[test]
     fn a_fresh_entry_is_not_refreshed_again() {
-        let source = source("boundary-staleness");
-        note_local_start(&source.0, source.1, 1);
+        let source = source(1011);
+        note_local_start(&source, 1);
 
         let entries = ENTRIES.read().unwrap();
         assert!(
-            !is_stale(lookup(&entries, &source).unwrap()),
+            !is_stale(entries.get(&source).unwrap()),
             "a just-written entry must not schedule a refresh"
         );
     }

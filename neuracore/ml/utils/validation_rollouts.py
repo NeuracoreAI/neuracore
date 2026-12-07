@@ -47,6 +47,7 @@ _PAYLOAD_FIELDS = (
     "data",
     "input_ids",
     "points",
+    "done",
 )
 
 
@@ -259,6 +260,10 @@ def _convert_traces_to_json(
             tensor = _payload_tensor(data)[batch_index]
             if not horizon:
                 tensor = tensor[0]
+            elif data_type == DataType.DONE:
+                # Policies predict done for the current step only, so keep the
+                # first ground-truth step to line up with the prediction.
+                tensor = tensor[:1]
             if tensor.ndim > 0 and tensor.shape[-1] == 1:
                 tensor = tensor.squeeze(-1)
             if tensor.ndim == 0:

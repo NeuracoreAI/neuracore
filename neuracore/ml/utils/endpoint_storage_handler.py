@@ -48,6 +48,11 @@ class EndpointStorageHandler(UploadStorageMixin):
             )
         return response.json()["url"]
 
+    def _upload_start_url(self) -> str:
+        """Return the endpoint's v2 upload start route."""
+        assert self.endpoint_id is not None, "Endpoint ID not provided"
+        return f"{self._upload_base_url()}/models/endpoints/{self.endpoint_id}/uploads"
+
     def report_endpoint_error(self, error: str) -> None:
         """Report endpoint startup/runtime failures to cloud metadata."""
         if not self.log_to_cloud:

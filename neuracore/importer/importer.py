@@ -9,7 +9,7 @@ import time
 from pathlib import Path
 from types import SimpleNamespace
 
-from neuracore_types import DataType
+from neuracore_types import IMPORT_SESSION_LABEL_MAX_LENGTH, DataType
 from neuracore_types.importer.config import (
     DatasetTypeConfig,
     JointPositionInputTypeConfig,
@@ -22,6 +22,7 @@ from neuracore.core.config.get_current_org import get_current_org
 from neuracore.core.data.dataset import Dataset
 from neuracore.core.exceptions import DatasetError, RobotArchivedError
 from neuracore.core.robot import Robot, list_organization_robots
+from neuracore.core.robot import resolve as resolve_robot
 from neuracore.importer.core.dataset_detector import (
     DatasetDetector,
     iter_first_two_levels,
@@ -89,6 +90,12 @@ def cli_args_validation(args: SimpleNamespace) -> None:
             raise CLIError(f"Path does not exist: {path}")
     if args.robot_dir and not args.robot_dir.exists():
         raise CLIError(f"Robot description directory does not exist: {args.robot_dir}")
+    if args.new_session is not None and not (
+        1 <= len(args.new_session) <= IMPORT_SESSION_LABEL_MAX_LENGTH
+    ):
+        raise CLIError(
+            f"--new-session must be 1 to {IMPORT_SESSION_LABEL_MAX_LENGTH} characters."
+        )
 
 
 def detect_dataset_type(dataset_dir: Path) -> DatasetTypeConfig:
@@ -162,20 +169,21 @@ def _connect_import_robot(
     overwrite: bool,
     shared: bool,
 ) -> tuple[Robot, bool]:
-    """Connect to the import robot, unarchiving it if the server refuses it.
+    """Resolve the import robot, unarchiving it if the server refuses it.
 
     The importer archives the robots it creates, so importing into the same
-    robot again finds it archived.
+    robot again finds it archived. No robot instance is registered: workers
+    record through an import session instead.
 
     Returns:
-        The connected robot, and whether this call unarchived it.
+        The resolved robot, and whether this call unarchived it.
 
     Raises:
         RobotError: If the robot is archived and cannot be unarchived.
     """
 
     def connect() -> Robot:
-        return nc.connect_robot(
+        return resolve_robot(
             robot_name=robot_name,
             urdf_path=urdf_path,
             mjcf_path=mjcf_path,
@@ -187,7 +195,7 @@ def _connect_import_robot(
         return connect(), False
     except RobotArchivedError:
         logger.info("Robot '%s' is archived; unarchiving it to import.", robot_name)
-        Robot(robot_name=robot_name, instance=0, shared=shared).set_archived(False)
+        Robot(robot_name=robot_name, instance=None, shared=shared).set_archived(False)
         return connect(), True
 
 
@@ -204,6 +212,7 @@ def _run_import(
     storage_limit: int = 5 * 1024**3,
     random_sample: int | None = None,
     debug_target_ee_frame: str | None = None,
+    new_session: str | None = None,
 ) -> None:
     """Execute the dataset import workflow."""
     args = SimpleNamespace(
@@ -219,6 +228,7 @@ def _run_import(
         random_sample=random_sample,
         storage_limit=storage_limit,
         debug_target_ee_frame=debug_target_ee_frame,
+        new_session=new_session,
     )
 
     cli_args_validation(args)
@@ -430,6 +440,7 @@ def _run_dataset_import(
             shared=args.shared,
             debug_target_ee_frame=args.debug_target_ee_frame,
             robot_id=robot.id,
+            new_session_label=args.new_session,
         )
         importer.import_all()
     elif dataset_type == DatasetTypeConfig.MCAP:
@@ -451,6 +462,7 @@ def _run_dataset_import(
             shared=args.shared,
             debug_target_ee_frame=args.debug_target_ee_frame,
             robot_id=robot.id,
+            new_session_label=args.new_session,
         )
         importer.import_all()
     elif dataset_type == DatasetTypeConfig.RLDS:
@@ -472,6 +484,7 @@ def _run_dataset_import(
             shared=args.shared,
             debug_target_ee_frame=args.debug_target_ee_frame,
             robot_id=robot.id,
+            new_session_label=args.new_session,
         )
         importer.import_all()
     elif dataset_type == DatasetTypeConfig.LEROBOT:
@@ -493,6 +506,7 @@ def _run_dataset_import(
             shared=args.shared,
             debug_target_ee_frame=args.debug_target_ee_frame,
             robot_id=robot.id,
+            new_session_label=args.new_session,
         )
         importer.import_all()
     else:

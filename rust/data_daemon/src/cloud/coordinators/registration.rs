@@ -2,7 +2,9 @@
 //!
 //! Claims traces whose row exists (any write_status except `failed`) — not just
 //! fully-written ones — buffers up to `BATCH_SIZE` (or `MAX_WAIT`) and POSTs
-//! them to `/org/{org}/recording/traces/batch-register`. Registration only
+//! them to `/org/{org}/recording/traces/batch-register`. With
+//! [`upload_v2_enabled`] it POSTs to `/v2/org/{org}/recording/traces/batch-register`
+//! instead, which starts a multipart upload for each file. Registration only
 //! needs the trace's *identity* (recording id, trace id, data type, cloud
 //! files), all known at `/recording/start`, so it runs **while the recording is
 //! still writing** — overlapping the round trip with the recording instead of
@@ -21,15 +23,16 @@ use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
 use tokio::time::{interval, MissedTickBehavior};
 
-use crate::api::models::{CloudFile, RegisterTraceRequest};
+use crate::api::models::{CloudFile, FileUpload, RegisterTraceRequest};
 use crate::api::ApiClient;
 use crate::cloud::cloud_files::{cloud_file_list, is_video_family};
-use crate::cloud::{ConfigRx, OrgIdRx};
+use crate::cloud::{upload_v2_enabled, ConfigRx, OrgIdRx};
 use crate::encoding::video_encoder::LossyVideoCodec;
 use crate::lifecycle::shutdown::ShutdownSignal;
 use crate::state::store::TraceUpdate;
 use crate::state::{
-    DaemonEvent, EventBus, SqliteStateStore, StateStore, TraceRecord, TraceRegistrationStatus,
+    DaemonEvent, EventBus, MultipartUpload, MultipartUploads, SqliteStateStore, StateStore,
+    TraceRecord, TraceRegistrationStatus,
 };
 
 /// Maximum traces to register in a single call. Matches the
@@ -157,6 +160,7 @@ async fn drain_once(
     publish_ready_traces(store, bus).await;
 }
 
+/// Register `traces` through v2 when [`upload_v2_enabled`], otherwise through v1.
 async fn submit_batch(
     store: &Arc<SqliteStateStore>,
     bus: &EventBus,
@@ -195,7 +199,15 @@ async fn submit_batch(
             }
         };
 
-        let Some(org_id) = org_rx.borrow().clone() else {
+        let org_id = match crate::cloud::recording_org_id(store, recording_index, org_rx).await {
+            Ok(org_id) => org_id,
+            Err(error) => {
+                tracing::warn!(%error, recording_index, "failed to read the recording's organisation");
+                rollback_to_pending(store, &traces).await;
+                continue;
+            }
+        };
+        let Some(org_id) = org_id else {
             tracing::warn!(
                 recording_index,
                 "no current org_id configured yet; rolling traces back to pending"
@@ -254,7 +266,13 @@ async fn submit_batch(
             None,
             serde_json::json!({"trace_count": payload.len()}),
         );
-        match client.batch_register(&org_id, &payload).await {
+        let upload_v2 = upload_v2_enabled();
+        let response = if upload_v2 {
+            client.batch_register_multipart(&org_id, &payload).await
+        } else {
+            client.batch_register(&org_id, &payload).await
+        };
+        match response {
             Ok(response) => {
                 crate::perf_events::emit(
                     "trace_registration",
@@ -272,7 +290,7 @@ async fn submit_batch(
                 let mut registered_ids: HashMap<String, _> = response
                     .registered_traces
                     .into_iter()
-                    .map(|entry| (entry.trace_id.clone(), entry.upload_session_uris))
+                    .map(|entry| (entry.trace_id.clone(), entry))
                     .collect();
                 let failed_ids: HashMap<String, Option<String>> = response
                     .failed_traces
@@ -281,7 +299,20 @@ async fn submit_batch(
                     .collect();
 
                 for (trace, request) in traces.iter().zip(&payload) {
-                    if let Some(mut uris) = registered_ids.remove(&trace.trace_id) {
+                    if let Some(entry) = registered_ids.remove(&trace.trace_id) {
+                        if upload_v2 {
+                            if save_uploads(store, registration_attempts, request, entry.uploads)
+                                .await
+                            {
+                                registration_attempts.remove(&trace.trace_id);
+                                bus.publish(DaemonEvent::TraceRegistered {
+                                    trace_id: trace.trace_id.clone(),
+                                    recording_index,
+                                });
+                            }
+                            continue;
+                        }
+                        let mut uris = entry.upload_session_uris;
                         // The uploader fails a trace with an empty URI map.
                         if uris.is_empty() {
                             handle_registration_setback(
@@ -391,6 +422,55 @@ async fn submit_batch(
             }
         }
     }
+}
+
+/// Save the trace's multipart uploads as registered. Returns `false` after a
+/// setback or a rollback to `pending`.
+async fn save_uploads(
+    store: &Arc<SqliteStateStore>,
+    registration_attempts: &mut HashMap<String, u32>,
+    request: &RegisterTraceRequest,
+    uploads: Vec<FileUpload>,
+) -> bool {
+    let uploads: MultipartUploads = uploads
+        .into_iter()
+        .map(|mut upload| {
+            (
+                upload.filepath,
+                MultipartUpload {
+                    upload_id: upload.upload_id,
+                    part_size_bytes: upload.part_size_bytes,
+                    active_part_url: upload.part_urls.remove(&1),
+                    complete_url: upload.complete_url,
+                    completed: false,
+                },
+            )
+        })
+        .collect();
+    if let Some(file) = request
+        .cloud_files
+        .iter()
+        .find(|file| !uploads.contains_key(&file.filepath))
+    {
+        handle_registration_setback(
+            store,
+            registration_attempts,
+            &request.trace_id,
+            Some(format!("backend returned no upload for {}", file.filepath)),
+            "backend registered trace without every upload",
+        )
+        .await;
+        return false;
+    }
+    if let Err(error) = store
+        .mark_trace_registered(&request.trace_id, &uploads)
+        .await
+    {
+        tracing::warn!(%error, trace_id = request.trace_id, "failed to persist registration outcome; rolling back to pending");
+        rollback_single_to_pending(store, &request.trace_id).await;
+        return false;
+    }
+    true
 }
 
 /// Fetch an upload link for each requested file the backend returned none for.
@@ -536,6 +616,19 @@ mod tests {
     use wiremock::matchers::{method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
+    static UPLOAD_V2: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// Sets `NEURACORE_UPLOAD_V2` while the guard is held. The variable is
+    /// process-wide, so every test that registers holds this guard.
+    async fn set_upload_v2(enabled: bool) -> tokio::sync::MutexGuard<'static, ()> {
+        let guard = UPLOAD_V2.lock().await;
+        std::env::set_var(
+            "NEURACORE_UPLOAD_V2",
+            if enabled { "true" } else { "false" },
+        );
+        guard
+    }
+
     async fn open_store() -> (SqliteStateStore, TempDir) {
         let dir = TempDir::new().unwrap();
         let store = SqliteStateStore::open(&dir.path().join("state.db"))
@@ -577,10 +670,13 @@ mod tests {
     ) -> i64 {
         let recording_index = store
             .create_recording(NewRecording {
+                robot_index: None,
+                dataset_index: None,
                 robot_id: Some("robot-1"),
                 robot_instance: Some(0),
                 dataset_id: Some("ds-1"),
                 start: RecordingTimestamp::observed_at(1_700_000_000_000_000_000),
+                ..NewRecording::default()
             })
             .await
             .unwrap()
@@ -647,6 +743,7 @@ mod tests {
             .claim_traces_for_registration(BATCH_SIZE, 0.0)
             .await
             .unwrap();
+        let _upload_v2 = set_upload_v2(false).await;
         submit_batch(
             &store_arc,
             &bus,
@@ -677,6 +774,7 @@ mod tests {
     /// backend whose response only has the `lossy.mp4` link.
     async fn register_rgb_trace_without_trace_json_link(
         server: &MockServer,
+        upload_v2: bool,
     ) -> (SqliteStateStore, TempDir) {
         Mock::given(method("POST"))
             .and(path("/org/org-1/recording/traces/batch-register"))
@@ -684,6 +782,22 @@ mod tests {
                 "registered_traces": [{
                     "trace_id": "trace-1",
                     "upload_session_uris": {"RGB_IMAGES/cam0/lossy.mp4": "https://upload/lossy"}
+                }],
+                "failed_traces": []
+            })))
+            .mount(server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v2/org/org-1/recording/traces/batch-register"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "registered_traces": [{
+                    "trace_id": "trace-1",
+                    "uploads": [{
+                        "filepath": "RGB_IMAGES/cam0/lossy.mp4",
+                        "upload_id": "upload-1",
+                        "part_size_bytes": 16_777_216,
+                        "complete_url": "https://storage.test/complete"
+                    }]
                 }],
                 "failed_traces": []
             })))
@@ -707,6 +821,7 @@ mod tests {
             .claim_traces_for_registration(BATCH_SIZE, 0.0)
             .await
             .unwrap();
+        let _upload_v2 = set_upload_v2(upload_v2).await;
         submit_batch(
             &Arc::new(store.clone()),
             &EventBus::new(),
@@ -736,7 +851,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let (store, _dir) = register_rgb_trace_without_trace_json_link(&server).await;
+        let (store, _dir) = register_rgb_trace_without_trace_json_link(&server, false).await;
 
         let trace = store.get_trace("trace-1").await.unwrap().unwrap();
         assert_eq!(
@@ -771,11 +886,25 @@ mod tests {
             .mount(&server)
             .await;
 
-        let (store, _dir) = register_rgb_trace_without_trace_json_link(&server).await;
+        let (store, _dir) = register_rgb_trace_without_trace_json_link(&server, false).await;
 
         let trace = store.get_trace("trace-1").await.unwrap().unwrap();
         assert_eq!(trace.registration_status, TraceRegistrationStatus::Pending);
         assert_eq!(trace.upload_session_uris, None, "no partial map persisted");
+    }
+
+    #[tokio::test]
+    async fn a_trace_missing_a_multipart_upload_is_a_setback() {
+        let server = MockServer::start().await;
+
+        let (store, _dir) = register_rgb_trace_without_trace_json_link(&server, true).await;
+
+        let trace = store.get_trace("trace-1").await.unwrap().unwrap();
+        assert_eq!(trace.registration_status, TraceRegistrationStatus::Pending);
+        assert!(
+            store.get_trace_uploads("trace-1").await.unwrap().is_empty(),
+            "no partial set persisted"
+        );
     }
 
     #[tokio::test]
@@ -800,6 +929,7 @@ mod tests {
             .claim_traces_for_registration(BATCH_SIZE, 0.0)
             .await
             .unwrap();
+        let _upload_v2 = set_upload_v2(false).await;
         submit_batch(
             &Arc::new(store.clone()),
             &EventBus::new(),
@@ -849,6 +979,7 @@ mod tests {
             .claim_traces_for_registration(BATCH_SIZE, 0.0)
             .await
             .unwrap();
+        let _upload_v2 = set_upload_v2(false).await;
         submit_batch(
             &store_arc,
             &bus,
@@ -902,6 +1033,74 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_flag_registers_through_v2_and_persists_the_uploads() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v2/org/org-1/recording/traces/batch-register"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "registered_traces": [{
+                    "trace_id": "trace-1",
+                    "uploads": [{
+                        "filepath": "JOINT_POSITIONS/arm0/trace.json",
+                        "upload_id": "upload-1",
+                        "part_size_bytes": 16_777_216,
+                        "part_urls": {"1": "https://storage.test/part-1"},
+                        "complete_url": "https://storage.test/complete"
+                    }]
+                }],
+                "failed_traces": []
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let (store, _dir) = open_store().await;
+        let recording_index = seed_written_trace(&store, "trace-1", Some("cloud-rec-1")).await;
+        let bus = EventBus::new();
+        let mut subscriber = bus.subscribe();
+        let claimed = store
+            .claim_traces_for_registration(BATCH_SIZE, 0.0)
+            .await
+            .unwrap();
+        let _upload_v2 = set_upload_v2(true).await;
+        submit_batch(
+            &Arc::new(store.clone()),
+            &bus,
+            &client(&server),
+            &org_rx(Some("org-1")),
+            &config_rx(None),
+            claimed,
+            &mut HashMap::new(),
+        )
+        .await;
+
+        let trace = store.get_trace("trace-1").await.unwrap().unwrap();
+        assert_eq!(
+            trace.registration_status,
+            TraceRegistrationStatus::Registered
+        );
+        assert_eq!(trace.upload_session_uris, None);
+        assert_eq!(
+            store.get_trace_uploads("trace-1").await.unwrap(),
+            MultipartUploads::from([(
+                "JOINT_POSITIONS/arm0/trace.json".to_string(),
+                MultipartUpload {
+                    upload_id: "upload-1".to_string(),
+                    part_size_bytes: 16_777_216,
+                    active_part_url: Some("https://storage.test/part-1".to_string()),
+                    complete_url: "https://storage.test/complete".to_string(),
+                    completed: false,
+                },
+            )])
+        );
+        assert!(matches!(
+            subscriber.recv().await.unwrap(),
+            DaemonEvent::TraceRegistered { trace_id, recording_index: index }
+                if trace_id == "trace-1" && index == recording_index
+        ));
+    }
+
+    #[tokio::test]
     async fn failed_request_rolls_back_to_pending() {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
@@ -919,6 +1118,7 @@ mod tests {
             .claim_traces_for_registration(BATCH_SIZE, 0.0)
             .await
             .unwrap();
+        let _upload_v2 = set_upload_v2(false).await;
         submit_batch(
             &Arc::new(store.clone()),
             &bus,
@@ -940,10 +1140,13 @@ mod tests {
         let (store, _dir) = open_store().await;
         let recording_index = store
             .create_recording(NewRecording {
+                robot_index: None,
+                dataset_index: None,
                 robot_id: Some("robot-1"),
                 robot_instance: Some(0),
                 dataset_id: Some("ds-1"),
                 start: RecordingTimestamp::observed_at(1_700_000_000_000_000_000),
+                ..NewRecording::default()
             })
             .await
             .unwrap()
@@ -974,6 +1177,7 @@ mod tests {
             .claim_traces_for_registration(BATCH_SIZE, 0.0)
             .await
             .unwrap();
+        let _upload_v2 = set_upload_v2(false).await;
         submit_batch(
             &Arc::new(store.clone()),
             &bus,
@@ -1020,6 +1224,7 @@ mod tests {
             .claim_traces_for_registration(BATCH_SIZE, 0.0)
             .await
             .unwrap();
+        let _upload_v2 = set_upload_v2(false).await;
         submit_batch(
             &Arc::new(store.clone()),
             &bus,
@@ -1077,6 +1282,7 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(claimed.len(), 1, "the pending trace is re-claimable");
+            let _upload_v2 = set_upload_v2(false).await;
             submit_batch(
                 &store_arc,
                 &bus,
@@ -1100,6 +1306,7 @@ mod tests {
             .claim_traces_for_registration(BATCH_SIZE, 0.0)
             .await
             .unwrap();
+        let _upload_v2 = set_upload_v2(false).await;
         submit_batch(
             &store_arc,
             &bus,
@@ -1146,6 +1353,7 @@ mod tests {
             .claim_traces_for_registration(BATCH_SIZE, 0.0)
             .await
             .unwrap();
+        let _upload_v2 = set_upload_v2(false).await;
         submit_batch(
             &Arc::new(store.clone()),
             &bus,
@@ -1191,6 +1399,7 @@ mod tests {
         let api = client(&server);
 
         // `Duration::ZERO` max_wait claims the freshly-seeded trace immediately.
+        let _upload_v2 = set_upload_v2(false).await;
         drain_once(
             &Arc::new(store.clone()),
             &bus,
@@ -1236,6 +1445,7 @@ mod tests {
         let bus = EventBus::new();
         let api = client(&server);
 
+        let _upload_v2 = set_upload_v2(false).await;
         drain_once(
             &Arc::new(store.clone()),
             &bus,

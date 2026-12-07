@@ -14,7 +14,6 @@ from neuracore_types.timestamps import (
     now_us,
 )
 
-import neuracore as nc
 from neuracore.core.robot import JointInfo
 from neuracore.importer.core.base import ImportItem, NeuracoreDatasetImporter
 from neuracore.importer.core.exceptions import ImportError
@@ -62,6 +61,7 @@ class MCAPDatasetImporter(NeuracoreDatasetImporter):
         shared: bool = False,
         debug_target_ee_frame: str | None = None,
         robot_id: str | None = None,
+        new_session_label: str | None = None,
     ) -> None:
         """Initialize the MCAP dataset importer."""
         super().__init__(
@@ -80,6 +80,7 @@ class MCAPDatasetImporter(NeuracoreDatasetImporter):
             shared=shared,
             debug_target_ee_frame=debug_target_ee_frame,
             robot_id=robot_id,
+            new_session_label=new_session_label,
         )
         if max_workers is not None and max_workers > 1:
             self.logger.warning(
@@ -115,6 +116,13 @@ class MCAPDatasetImporter(NeuracoreDatasetImporter):
             ImportItem(index=i, description=path.name, metadata={"path": str(path)})
             for i, path in enumerate(self.mcap_files)
         ]
+
+    def item_key(self, item: ImportItem) -> str:
+        """Key an item by its file path relative to the dataset directory."""
+        path = Path(item.metadata["path"])
+        if self.dataset_dir.is_file():
+            return path.name
+        return path.relative_to(self.dataset_dir).as_posix()
 
     def validate_work_items(self, items: Sequence[ImportItem]) -> None:
         """Reject a dataset whose episodes record different types on one topic.
@@ -183,7 +191,6 @@ class MCAPDatasetImporter(NeuracoreDatasetImporter):
             raise ImportError(f"MCAP file not found for item {item.index}.")
 
         label = item.description or file_path.name
-        instance = self.robot_instance(self._worker_id)
         self.logger.info(
             f"Importing MCAP file {label} ({item.index + 1}/{len(self.mcap_files)})"
         )
@@ -192,26 +199,18 @@ class MCAPDatasetImporter(NeuracoreDatasetImporter):
         recording_stop_us = recording_start_us
 
         if not self.dry_run:
-            nc.start_recording(
-                robot_name=self.robot_name,
-                instance=instance,
-                timestamp=recording_start_us / MICROSECONDS_PER_SECOND,
-            )
-        try:
-            message_count, recording_stop_us = self._stream_episode_file(
-                episode_file_path=file_path,
-                item=item,
-                label=label,
-                recording_start_us=recording_start_us,
-            )
-        finally:
-            if not self.dry_run:
-                nc.stop_recording(
-                    robot_name=self.robot_name,
-                    instance=instance,
-                    wait=True,
-                    timestamp=recording_stop_us / MICROSECONDS_PER_SECOND,
-                )
+            self._start_recording(item, recording_start_us / MICROSECONDS_PER_SECOND)
+        message_count, recording_stop_us = self._stream_episode_file(
+            episode_file_path=file_path,
+            item=item,
+            label=label,
+            recording_start_us=recording_start_us,
+        )
+        if message_count == 0:
+            # An empty recording would still count as the episode being saved.
+            raise ImportError(f"MCAP file {label} has no messages on its topics.")
+        if not self.dry_run:
+            self._stop_recording(recording_stop_us / MICROSECONDS_PER_SECOND)
 
         self.logger.info(f"Completed MCAP file {label} | messages={message_count}")
 

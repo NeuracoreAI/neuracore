@@ -28,7 +28,7 @@
 //! # The thin-shipper model
 //!
 //! The producer is a *thin shipper*: it knows nothing about recordings. Every
-//! envelope is tagged only with its **source** (`robot_id`, `robot_instance`)
+//! envelope is tagged only with its [`Source`]
 //! and — for data — its **sensor** (`data_type`, `sensor_name`) and capture
 //! `timestamp_us`. The producer publishes three fire-and-forget lifecycle
 //! events ([`Envelope::StartRecording`] / [`Envelope::StopRecording`] /
@@ -398,6 +398,24 @@ pub mod service_name {
     /// the reply are a nonce plus a short version string.
     pub const VERSION_MAX_PAYLOAD_BYTES: usize = 1024;
 
+    /// Request-response service for asking what the daemon is waiting on
+    /// before recordings can upload.
+    ///
+    /// A service of its own rather than more of [`crate::VersionReply`]: the
+    /// version check has to decode replies from daemons of every version, and
+    /// it runs on every `start_recording`, while answering this one reads the
+    /// state store. See [`crate::StatusRequest`] / [`crate::StatusReply`].
+    pub const STATUS: &str = "neuracore/data_daemon/status";
+
+    /// Maximum size of a single status-service sample. The reply is a few
+    /// counts and at most a handful of short reason codes.
+    pub const STATUS_MAX_PAYLOAD_BYTES: usize = 4 * 1024;
+
+    /// How long the SDK waits for the reply to one status request, in
+    /// milliseconds, before asking again. A reply the daemon sends later is
+    /// lost, so the daemon answers well within it.
+    pub const STATUS_RESPONSE_WAIT_MS: u64 = 250;
+
     /// Request-response service the SDK uses to read a source's *current*
     /// recording state.
     ///
@@ -415,6 +433,17 @@ pub mod service_name {
     /// generous.
     pub const RECORDING_STATE_MAX_PAYLOAD_BYTES: usize = 4 * 1024;
 
+    /// Request-response service the SDK uses to connect robots and select
+    /// datasets through the daemon, and to read whether the server has
+    /// confirmed them.
+    ///
+    /// See [`crate::RegistryRequest`] / [`crate::RegistryReply`].
+    pub const REGISTRY: &str = "neuracore/data_daemon/registry";
+
+    /// Maximum size of a single `registry` service sample. A request carries a
+    /// robot or dataset name, a dataset description and tags, and a file path.
+    pub const REGISTRY_MAX_PAYLOAD_BYTES: usize = 64 * 1024;
+
     /// Maximum number of concurrent request-response clients. Mirrors
     /// [`MAX_PUBLISHERS_PER_SERVICE`]: the data bridge parks one client port
     /// per OS thread (iceoryx2 ports are `!Sync`), so the cap must cover the
@@ -425,23 +454,113 @@ pub mod service_name {
     pub const MAX_REQUEST_RESPONSE_SERVERS_PER_SERVICE: usize = 1;
 }
 
-/// Who a message or a recording belongs to: `(robot_id, robot_instance)`.
+/// Who a message or a recording belongs to.
 ///
-/// The one identity the producer and the daemon both speak — every [`Envelope`]
-/// is tagged with it and [`RecordingStateQuery`] carries both halves — so it
-/// belongs here rather than being re-declared privately on each side of the
-/// wire.
-///
-/// An alias rather than a struct because the two sides use it differently: the
-/// daemon keys a map with it, while the bridge passes it as a message and
-/// deliberately nests its maps instead of keying on it (a tuple key cannot be
-/// looked up by borrow, which would put a `String` allocation on the log path).
-/// A struct would inherit that same limitation without paying for itself.
-pub type Source = (String, i64);
+/// The one identity the producer and the daemon both speak: every [`Envelope`]
+/// and [`RecordingStateQuery`] carries it, and the daemon keys its windows by
+/// it. An import item is its own source rather than a robot instance, so
+/// concurrent imports on one host never share a window with each other or with
+/// a live robot, and an import needs no robot row.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Source {
+    /// A live robot instance. `robot_index` is the daemon's row for the robot.
+    RobotInstance { robot_index: i64, instance: i64 },
+    /// One item of a backend import session.
+    ImportSession {
+        import_session_id: String,
+        item_key: String,
+        /// Unique per recording attempt. Two processes importing the same item
+        /// would otherwise share one source, and one attempt's start, data and
+        /// stop would land in the other's window.
+        attempt: String,
+    },
+}
+
+impl Source {
+    pub fn robot_instance(robot_index: i64, instance: i64) -> Self {
+        Source::RobotInstance {
+            robot_index,
+            instance,
+        }
+    }
+
+    pub fn import_item(
+        import_session_id: impl Into<String>,
+        item_key: impl Into<String>,
+        attempt: impl Into<String>,
+    ) -> Self {
+        Source::ImportSession {
+            import_session_id: import_session_id.into(),
+            item_key: item_key.into(),
+            attempt: attempt.into(),
+        }
+    }
+
+    pub fn is_import(&self) -> bool {
+        matches!(self, Source::ImportSession { .. })
+    }
+
+    /// The source's video spool directory relative to the spool root. The
+    /// producer and the daemon both build spool paths from this, so they agree
+    /// byte-for-byte.
+    ///
+    /// Import identifiers are arbitrary caller strings (an item key may hold
+    /// `/` or `..`, or exceed a filename's length), so they are hashed into a
+    /// fixed-width segment. A collision only shares a directory: chunk
+    /// filenames are already unique per producer thread and open time.
+    pub fn spool_subdir(&self) -> std::path::PathBuf {
+        match self {
+            Source::RobotInstance {
+                robot_index,
+                instance,
+            } => std::path::Path::new(&robot_index.to_string()).join(instance.to_string()),
+            Source::ImportSession {
+                import_session_id,
+                item_key,
+                ..
+            } => std::path::Path::new("import").join(format!(
+                "{:016x}",
+                fnv1a_64(&[import_session_id.as_bytes(), item_key.as_bytes()])
+            )),
+        }
+    }
+}
+
+impl std::fmt::Display for Source {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Source::RobotInstance {
+                robot_index,
+                instance,
+            } => write!(formatter, "robot {robot_index}/{instance}"),
+            Source::ImportSession {
+                import_session_id,
+                item_key,
+                ..
+            } => write!(formatter, "import {import_session_id}/{item_key}"),
+        }
+    }
+}
+
+/// FNV-1a over `parts`, each followed by a NUL so `("ab", "c")` and
+/// `("a", "bc")` differ. Stable across processes and releases, unlike
+/// [`std::hash::DefaultHasher`].
+fn fnv1a_64(parts: &[&[u8]]) -> u64 {
+    const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut hash = OFFSET_BASIS;
+    for part in parts {
+        for byte in part.iter().chain(std::iter::once(&0)) {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(PRIME);
+        }
+    }
+    hash
+}
 
 /// A single message exchanged between the producer and the daemon.
 ///
-/// Every variant is tagged with its **source** (`robot_id`, `robot_instance`).
+/// Every variant is tagged with its [`Source`].
 /// Data variants additionally carry their **sensor** (`data_type`,
 /// `sensor_name`) and capture `timestamp_us`. No recording or trace identity
 /// travels on the wire — the daemon owns it (see the crate-level docs).
@@ -449,17 +568,16 @@ pub type Source = (String, i64);
 pub enum Envelope {
     /// Producer announces that a recording has started for a source.
     ///
-    /// The daemon opens an active window for `(robot_id, robot_instance)` at
+    /// The daemon opens an active window for `source` at
     /// `publish_timestamp_ns`, allocates the local `recording_index`, and
     /// inserts the recording row. Processed immediately on arrival (bypasses
     /// the holdback).
     StartRecording {
-        robot_id: String,
-        robot_instance: i64,
+        source: Source,
         /// Optional robot human-readable name.
         robot_name: Option<String>,
-        /// Optional dataset identifier.
-        dataset_id: Option<String>,
+        /// The daemon's row for the dataset to record into.
+        dataset_index: Option<i64>,
         /// Optional dataset human-readable name.
         dataset_name: Option<String>,
         /// Producer wall-clock publish time (Unix nanoseconds) at which the
@@ -473,14 +591,18 @@ pub enum Envelope {
         /// caller supplied none. Stored as the row's start and POSTed to the
         /// backend as `start_time`; never used for routing.
         timestamp_us: i64,
+        /// The organisation an import item records into, captured when the
+        /// import started. Present exactly when `source` is an import: an
+        /// import has no robot row to take its organisation from, and the
+        /// daemon's selected organisation may change before it uploads.
+        import_org_id: Option<String>,
     },
     /// Producer announces that the source's active recording has stopped.
     ///
     /// The daemon sets the window's exclusive upper bound and begins the
     /// drain/finalise countdown. Processed immediately on arrival.
     StopRecording {
-        robot_id: String,
-        robot_instance: i64,
+        source: Source,
         /// Producer wall-clock publish time (Unix nanoseconds) at which the
         /// recording window closes — the exclusive upper bound of the
         /// membership range, on the same publish clock as the data envelopes.
@@ -499,8 +621,7 @@ pub enum Envelope {
     /// recording row cancelled, and uploads nothing. Processed immediately on
     /// arrival; the daemon is idempotent.
     CancelRecording {
-        robot_id: String,
-        robot_instance: i64,
+        source: Source,
         /// Caller-supplied capture time (microseconds) for the cancel, or
         /// the publish time when the caller supplied none. A cancel is a
         /// recording stop that discards data, so the daemon stores this as the
@@ -521,8 +642,7 @@ pub enum Envelope {
     /// disk by the producer and announced via [`Envelope::VideoChunkReady`]
     /// instead.
     Data {
-        robot_id: String,
-        robot_instance: i64,
+        source: Source,
         /// Wire data-type label (e.g. `"JOINT_POSITIONS"`, `"RGB_IMAGES"`).
         data_type: String,
         /// Per-stream sensor label (joint name, camera id, …) — disambiguates
@@ -554,8 +674,7 @@ pub enum Envelope {
     /// `publish_timestamp_ns`, the whole batch belongs to one window, and the
     /// daemon holds and routes it as a single unit.
     BatchedData {
-        robot_id: String,
-        robot_instance: i64,
+        source: Source,
         /// Wire data-type label shared by every item (e.g. `"JOINT_POSITIONS"`).
         /// A batch is one `log_*` call for a single sensor group, so the type
         /// is constant across the batch — carried once here rather than
@@ -584,8 +703,7 @@ pub enum Envelope {
     /// times in microseconds are carried inline for the daemon-side
     /// `trace.json` sidecar.
     VideoChunkReady {
-        robot_id: String,
-        robot_instance: i64,
+        source: Source,
         /// Wire data-type label (e.g. `"RGB_IMAGES"`).
         data_type: String,
         /// Per-stream sensor label (camera id).
@@ -646,8 +764,7 @@ pub enum Envelope {
     /// strictly behind every chunk it vouches for and the dispatcher can evict
     /// the closing window with no timing assumption.
     SourceFlushed {
-        robot_id: String,
-        robot_instance: i64,
+        source: Source,
         /// Publish time at the marker's send. Diagnostic only: deliberately
         /// not used for window membership.
         publish_timestamp_ns: i64,
@@ -657,8 +774,7 @@ pub enum Envelope {
     /// Producer asserts that it is currently logging video for a source —
     /// published *before* any of that video has been sealed into a chunk.
     VideoProducerActive {
-        robot_id: String,
-        robot_instance: i64,
+        source: Source,
         /// Publish time of the frame that triggered the claim, stamped on the
         /// logging thread, so it is the window-membership key here too.
         publish_timestamp_ns: i64,
@@ -815,8 +931,7 @@ pub enum EnvelopeCodecError {
 /// if any, is currently open for a source.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecordingStateQuery {
-    pub robot_id: String,
-    pub robot_instance: i64,
+    pub source: Source,
 }
 
 /// The recording a source has open, as the daemon sees it.
@@ -841,6 +956,113 @@ pub struct LiveRecording {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecordingStateReply {
     pub recording: Option<LiveRecording>,
+}
+
+/// A robot instance to connect, as `nc.connect_robot` names it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RobotSpec {
+    /// The organization to connect it in.
+    pub org_id: String,
+    pub name: String,
+    pub shared: bool,
+    pub instance: i64,
+    /// Overwrite the server's URDF with this package.
+    pub overwrite_urdf: bool,
+    /// The URDF package the SDK saved for the server, if the robot has one.
+    /// The daemon deletes the file once the server has it.
+    pub package_path: Option<String>,
+}
+
+/// A dataset to record into, as `nc.create_dataset` names it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DatasetSpec {
+    /// The organization to find or create it in.
+    pub org_id: String,
+    pub name: String,
+    pub shared: bool,
+    pub description: Option<String>,
+    pub tags: Vec<String>,
+}
+
+/// Request sent over [`service_name::REGISTRY`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RegistryRequest {
+    /// Find or create the robot's row and have the server confirm it.
+    /// Answered with [`RegistryReply::Index`].
+    ConnectRobot(RobotSpec),
+    /// Find or create the dataset's row and have the server confirm it.
+    /// Answered with [`RegistryReply::Index`].
+    SelectDataset(DatasetSpec),
+    /// Answered with [`RegistryReply::State`].
+    RobotState { robot_index: i64 },
+    /// Answered with [`RegistryReply::State`].
+    DatasetState { dataset_index: i64 },
+    /// Find or make the row for a dataset the server already has, by its
+    /// server id. A new row starts confirmed. Answered with
+    /// [`RegistryReply::Index`].
+    DatasetForCloudId {
+        org_id: String,
+        cloud_dataset_id: String,
+    },
+    /// Send the URDF package of a robot the server already registered, as
+    /// the robot resolver does for a connected robot, without a robot row.
+    /// Answered once the upload is over, with [`RegistryReply::Sent`].
+    SendRobotPackage(RobotPackageSpec),
+}
+
+/// A robot package to send for a robot the server already registered.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RobotPackageSpec {
+    pub org_id: String,
+    /// The server's id for the robot.
+    pub robot_id: String,
+    pub shared: bool,
+    /// Whether the server already has a URDF for the robot.
+    pub has_urdf: bool,
+    pub overwrite_urdf: bool,
+    /// The package the SDK saved under the daemon's package folder.
+    pub package_path: String,
+}
+
+/// Whether the server has confirmed a robot or dataset row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RowStatus {
+    /// Not confirmed yet; `reason` says why it is held, if it is.
+    Pending,
+    /// Confirmed; `cloud_id` is the server's id.
+    Done,
+    /// Refused for good; `reason` says why.
+    Failed,
+}
+
+/// The reason a daemon running offline gives for a pending row that nothing
+/// else holds: it never asks the server, so the row stays pending until the
+/// daemon runs online.
+pub const DAEMON_OFFLINE_REASON: &str = "daemon_offline";
+
+/// A robot or dataset row as the daemon holds it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RowState {
+    pub status: RowStatus,
+    /// The server's id, once the row is confirmed.
+    pub cloud_id: Option<String>,
+    /// Why a pending row is held, or why the row failed, as a reason code.
+    pub reason: Option<String>,
+}
+
+/// Reply to a [`RegistryRequest`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RegistryReply {
+    /// The row's index.
+    Index(i64),
+    /// The row's state.
+    State(RowState),
+    /// No row has that index.
+    Unknown,
+    /// The daemon refused the request, and why.
+    Refused(String),
+    /// The robot package is dealt with.
+    Sent,
 }
 
 /// Side-effect-free readiness probe sent over [`service_name::HEALTH`].
@@ -874,6 +1096,295 @@ pub struct VersionReply {
     pub nonce: u64,
     /// The neuracore version the answering daemon was built from.
     pub version: String,
+}
+
+impl RegistryRequest {
+    /// Encode as a postcard byte vector for a `registry` request sample.
+    pub fn encode(&self) -> Result<Vec<u8>, EnvelopeCodecError> {
+        encode_postcard(self)
+    }
+
+    /// Decode from the byte slice carried in a `registry` request sample.
+    pub fn decode(bytes: &[u8]) -> Result<Self, EnvelopeCodecError> {
+        decode_postcard(bytes)
+    }
+}
+
+impl RegistryReply {
+    /// Encode as a postcard byte vector for a `registry` response sample.
+    pub fn encode(&self) -> Result<Vec<u8>, EnvelopeCodecError> {
+        encode_postcard(self)
+    }
+
+    /// Decode from the byte slice carried in a `registry` response sample.
+    pub fn decode(bytes: &[u8]) -> Result<Self, EnvelopeCodecError> {
+        decode_postcard(bytes)
+    }
+}
+
+/// Why a robot or dataset row is held `pending`, or why a recording will never
+/// upload: the codes the daemon stores in `robots.reason` and
+/// `datasets.reason`, and the ones it reports in [`StatusReply`].
+pub mod resolution_detail {
+    /// Pending: the robot is archived. Unarchiving it lets it register.
+    pub const ROBOT_ARCHIVED: &str = "robot_archived";
+    /// Pending: the account cannot record in the organization the robot or
+    /// dataset was made in: it is not a member, or its role may not record.
+    /// Logging in with an account that can, or being given a role that can,
+    /// lets it through.
+    pub const NOT_IN_ORG: &str = "not_in_org";
+    /// Pending: the backend rejected the API key, or none is saved. Logging
+    /// in fixes it.
+    pub const CREDENTIALS: &str = "credentials";
+    /// Pending: a dataset of the other kind (shared or private) has the
+    /// dataset's name. Renaming or deleting that one lets it through.
+    pub const NAME_TAKEN: &str = "name_taken";
+    /// Failed: the user may not create shared datasets.
+    pub const SHARED_NOT_ALLOWED: &str = "shared_not_allowed";
+    /// Failed: the backend rejected the request itself.
+    pub const REJECTED: &str = "rejected";
+    /// Failed: part of the recording could not be saved or uploaded. Only
+    /// reported, never stored.
+    pub const UPLOAD_FAILED: &str = "upload_failed";
+    /// Failed: the server no longer holds the recording. Only reported, never
+    /// stored.
+    pub const NOT_ON_SERVER: &str = "not_on_server";
+
+    /// What a reason code means to the user.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct Explanation {
+        /// Why the recordings are held back or failed, as a clause:
+        /// "the robot is archived".
+        pub cause: &'static str,
+        /// What the user can do about it, as a sentence, if anything.
+        pub fix: Option<&'static str>,
+    }
+
+    /// What `code` means to the user, or `None` for a code this build does
+    /// not know.
+    pub fn explain(code: &str) -> Option<Explanation> {
+        let (cause, fix) = match code {
+            ROBOT_ARCHIVED => (
+                "the robot is archived",
+                Some("Unarchive it on the Archived Robots page of the Neuracore dashboard."),
+            ),
+            NOT_IN_ORG => (
+                "the account cannot record in the organization the robot or dataset was made in",
+                Some("Log in with `neuracore login` as an account that can record there."),
+            ),
+            CREDENTIALS => (
+                "the API key was rejected or is missing",
+                Some("Log in with `neuracore login`."),
+            ),
+            NAME_TAKEN => (
+                "a dataset of the other kind, shared or private, has the dataset's name",
+                Some("Rename or delete that dataset on the Neuracore dashboard."),
+            ),
+            SHARED_NOT_ALLOWED => ("the account may not create shared datasets", None),
+            REJECTED => ("the server rejected the robot or dataset", None),
+            UPLOAD_FAILED => ("part of the recording could not be saved or uploaded", None),
+            NOT_ON_SERVER => ("the server no longer holds the recording", None),
+            _ => return None,
+        };
+        Some(Explanation { cause, fix })
+    }
+}
+
+/// Request sent over [`service_name::STATUS`] asking what the daemon is
+/// waiting on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatusRequest {
+    /// Caller-generated token echoed by the reply.
+    pub nonce: u64,
+}
+
+/// Reply to a [`StatusRequest`]: what stands between the recordings on this
+/// machine and the server.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatusReply {
+    /// Echo of [`StatusRequest::nonce`].
+    pub nonce: u64,
+    /// Whether the daemon can reach the server.
+    pub connection: Connection,
+    /// Whether an API key is saved for the daemon to upload with.
+    pub api_key_saved: bool,
+    /// Whether an organization is selected to upload to.
+    pub org_selected: bool,
+    /// Recordings the server has not heard of yet that can still upload,
+    /// including the blocked ones.
+    pub waiting: RecordingCount,
+    /// Recordings the server has started whose data is still uploading.
+    pub uploading: RecordingCount,
+    /// Why waiting recordings are held back until the user fixes something,
+    /// by [`resolution_detail`] code.
+    pub blocked: Vec<ReasonCount>,
+    /// Why recordings will never upload, by [`resolution_detail`] code.
+    pub failed: Vec<ReasonCount>,
+}
+
+/// Whether the daemon can reach the server, as far as it knows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Connection {
+    /// The daemon has just started and has not checked yet.
+    NotChecked,
+    /// The latest check reached the server.
+    Reachable,
+    /// The latest check did not reach the server.
+    Unreachable,
+    /// The daemon's profile is set to offline, so it does not try.
+    OfflineProfile,
+}
+
+impl Connection {
+    /// The name the SDK sees: `"not_checked"`, `"reachable"`,
+    /// `"unreachable"` or `"offline_profile"`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NotChecked => "not_checked",
+            Self::Reachable => "reachable",
+            Self::Unreachable => "unreachable",
+            Self::OfflineProfile => "offline_profile",
+        }
+    }
+}
+
+/// How many recordings are in one state, and how much of their data is left
+/// to upload.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecordingCount {
+    /// Number of recordings.
+    pub recordings: u64,
+    /// Bytes of their data not uploaded yet.
+    pub bytes: u64,
+}
+
+/// How many recordings share one reason code, and the robot or dataset it
+/// is about.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReasonCount {
+    /// The reason code.
+    pub reason: String,
+    /// Number of recordings with it.
+    pub recordings: u64,
+    /// For recordings that will never upload: the daemon deletes all of them
+    /// from this machine within this many seconds. `None` when it will not.
+    pub deleted_within_seconds: Option<u64>,
+    /// The robot or dataset the reason is about, so the user knows which.
+    /// `None` for a reason about the account (a rejected key, not being in
+    /// the org) or one past [`MAX_NAMED_REASONS`].
+    pub subject: Option<Subject>,
+    /// The organization a [`resolution_detail::NOT_IN_ORG`] reason is about:
+    /// the one the robot or dataset was made in. `None` for any other
+    /// reason, or one past [`MAX_NAMED_REASONS`].
+    pub org_id: Option<String>,
+    /// That organization's name when it is known, cut to
+    /// [`MAX_SUBJECT_NAME_BYTES`] by [`short_name`]. Otherwise `None`, and the
+    /// organization shows by its id.
+    pub org_name: Option<String>,
+}
+
+/// A robot or dataset, as the user named it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Subject {
+    /// Whether it is a robot or a dataset.
+    pub kind: SubjectKind,
+    /// Its name, cut to at most [`MAX_SUBJECT_NAME_BYTES`].
+    pub name: String,
+}
+
+/// What a [`Subject`] is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SubjectKind {
+    /// A robot.
+    Robot,
+    /// A dataset.
+    Dataset,
+}
+
+impl SubjectKind {
+    /// "robot" or "dataset", as stored and as shown.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SubjectKind::Robot => "robot",
+            SubjectKind::Dataset => "dataset",
+        }
+    }
+
+    /// Parse [`Self::as_str`].
+    pub fn parse(kind: &str) -> Option<Self> {
+        match kind {
+            "robot" => Some(SubjectKind::Robot),
+            "dataset" => Some(SubjectKind::Dataset),
+            _ => None,
+        }
+    }
+}
+
+/// How many reasons a [`StatusReply`] list names a robot or dataset for. The
+/// rest are merged, one per reason code, so the reply stays within
+/// [`service_name::STATUS_MAX_PAYLOAD_BYTES`].
+pub const MAX_NAMED_REASONS: usize = 10;
+
+/// How much of a robot or dataset name a [`StatusReply`] carries.
+pub const MAX_SUBJECT_NAME_BYTES: usize = 64;
+
+impl Subject {
+    /// A subject named `name`, cut on a character boundary to
+    /// [`MAX_SUBJECT_NAME_BYTES`].
+    pub fn new(kind: SubjectKind, name: &str) -> Self {
+        Subject {
+            kind,
+            name: short_name(name),
+        }
+    }
+}
+
+/// `name` cut on a character boundary to [`MAX_SUBJECT_NAME_BYTES`], as a
+/// [`StatusReply`] carries a robot, dataset or organization name.
+pub fn short_name(name: &str) -> String {
+    let mut end = name.len().min(MAX_SUBJECT_NAME_BYTES);
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    name[..end].to_string()
+}
+
+/// Keep the first [`MAX_NAMED_REASONS`] named reasons of `reasons` and merge
+/// the rest into one unnamed entry per reason code, so a [`StatusReply`]
+/// fits its service. A reason naming an organization counts as named. Order
+/// is kept; a merged entry deletes its recordings by the latest of the times
+/// it merged.
+pub fn limit_reasons(reasons: Vec<ReasonCount>) -> Vec<ReasonCount> {
+    let mut named = 0;
+    let mut kept: Vec<ReasonCount> = Vec::new();
+    for reason in reasons {
+        if reason.subject.is_some() || reason.org_id.is_some() {
+            named += 1;
+            if named <= MAX_NAMED_REASONS {
+                kept.push(reason);
+                continue;
+            }
+        }
+        match kept.iter_mut().find(|kept| {
+            kept.subject.is_none() && kept.org_id.is_none() && kept.reason == reason.reason
+        }) {
+            Some(merged) => {
+                merged.recordings = merged.recordings.saturating_add(reason.recordings);
+                merged.deleted_within_seconds =
+                    match (merged.deleted_within_seconds, reason.deleted_within_seconds) {
+                        (Some(a), Some(b)) => Some(a.max(b)),
+                        (a, b) => a.or(b),
+                    };
+            }
+            None => kept.push(ReasonCount {
+                subject: None,
+                org_id: None,
+                org_name: None,
+                ..reason
+            }),
+        }
+    }
+    kept
 }
 
 impl RecordingStateQuery {
@@ -948,6 +1459,233 @@ impl VersionReply {
     }
 }
 
+impl StatusRequest {
+    /// Encode as a postcard byte vector for a status-service request sample.
+    pub fn encode(&self) -> Result<Vec<u8>, EnvelopeCodecError> {
+        encode_postcard(self)
+    }
+
+    /// Decode from the byte slice carried in a status-service request sample.
+    pub fn decode(bytes: &[u8]) -> Result<Self, EnvelopeCodecError> {
+        decode_postcard(bytes)
+    }
+}
+
+impl StatusReply {
+    /// Encode as a postcard byte vector for a status-service response sample.
+    pub fn encode(&self) -> Result<Vec<u8>, EnvelopeCodecError> {
+        encode_postcard(self)
+    }
+
+    /// Decode from the byte slice carried in a status-service response sample.
+    pub fn decode(bytes: &[u8]) -> Result<Self, EnvelopeCodecError> {
+        decode_postcard(bytes)
+    }
+
+    /// What the user needs to hear about, one sentence each: what they must
+    /// fix for recordings to upload, recordings that never will and when they
+    /// are deleted, and recordings held on this machine because the server
+    /// cannot be reached. Empty when nothing is wrong.
+    pub fn problems(&self) -> Vec<String> {
+        let mut problems = Vec::new();
+        if !self.api_key_saved {
+            problems.push(
+                "No API key is saved: log in with `neuracore login` so recordings can upload."
+                    .to_string(),
+            );
+        }
+        if !self.org_selected {
+            problems.push(
+                "No organization is selected: select one with `neuracore select-org` so \
+                 recordings can upload."
+                    .to_string(),
+            );
+        }
+        for blocked in &self.blocked {
+            problems.push(reason_sentence(blocked, "is waiting", "are waiting"));
+        }
+        if !self.blocked.is_empty() {
+            // Blocked recordings are kept until the problem is fixed, however
+            // long that takes; reset is the only way to give up on them.
+            problems.push(DISCARD_BLOCKED.to_string());
+        }
+        for failed in &self.failed {
+            problems.push(reason_sentence(
+                failed,
+                "will not upload",
+                "will not upload",
+            ));
+        }
+        let held = self
+            .waiting
+            .recordings
+            .saturating_add(self.uploading.recordings);
+        let until = match self.connection {
+            Connection::Unreachable => "until the Neuracore server can be reached.",
+            Connection::OfflineProfile => {
+                "because the daemon's profile is set to offline. Relaunch the daemon \
+                 without offline mode to upload them."
+            }
+            Connection::NotChecked | Connection::Reachable => "",
+        };
+        if held > 0 && !until.is_empty() {
+            let bytes = self.waiting.bytes.saturating_add(self.uploading.bytes);
+            problems.push(format!(
+                "{} ({}) {} kept on this machine {until}",
+                recordings(held),
+                format_bytes(bytes),
+                if held == 1 { "is" } else { "are" },
+            ));
+        }
+        problems
+    }
+
+    /// Everything `neuracore data-daemon status` shows: the connection, the
+    /// recordings still to upload, then the [`problems`](Self::problems).
+    pub fn summary(&self) -> Vec<String> {
+        let connection = match self.connection {
+            Connection::Reachable => "Neuracore server: reachable.",
+            Connection::Unreachable => "Neuracore server: not reachable.",
+            Connection::NotChecked => "Neuracore server: not checked yet.",
+            Connection::OfflineProfile => {
+                "Neuracore server: not contacted (the daemon's profile is set to offline)."
+            }
+        };
+        let mut summary = vec![
+            connection.to_string(),
+            format!(
+                "Waiting to start on the server: {} ({}).",
+                recordings(self.waiting.recordings),
+                format_bytes(self.waiting.bytes),
+            ),
+            format!(
+                "Uploading: {} ({} left).",
+                recordings(self.uploading.recordings),
+                format_bytes(self.uploading.bytes),
+            ),
+        ];
+        summary.extend(self.problems());
+        summary
+    }
+}
+
+/// Shown after the recordings waiting on a problem the user must fix, which
+/// are kept until it is fixed.
+const DISCARD_BLOCKED: &str = "Waiting recordings are kept until the problem is fixed. To \
+     discard them instead, run `neuracore data-daemon reset`: it deletes every recording on \
+     this machine that has not finished uploading, not only these.";
+
+/// "2 recordings are waiting because the robot is archived. Unarchive it ...",
+/// then when they are deleted, if they are.
+fn reason_sentence(reason: &ReasonCount, one: &str, many: &str) -> String {
+    let verb = if reason.recordings == 1 { one } else { many };
+    let count = recordings(reason.recordings);
+    let sentence = match resolution_detail::explain(&reason.reason) {
+        Some(explanation) => {
+            let fix = explanation
+                .fix
+                .map(|fix| format!(" {fix}"))
+                .unwrap_or_default();
+            let cause = match (&reason.subject, &reason.org_id) {
+                (Some(subject), _) => named_cause(&reason.reason, subject)
+                    .unwrap_or_else(|| explanation.cause.to_string()),
+                (None, Some(org_id)) if reason.reason == resolution_detail::NOT_IN_ORG => {
+                    let org = reason.org_name.as_deref().unwrap_or(org_id);
+                    format!("the account cannot record in organization {org}")
+                }
+                (None, _) => explanation.cause.to_string(),
+            };
+            if reason.recordings == 0 {
+                // A robot or dataset row held with no recording waiting on it.
+                format!("{}.{fix}", capitalized(&cause))
+            } else {
+                format!("{count} {verb} because {cause}.{fix}")
+            }
+        }
+        None => match &reason.subject {
+            Some(subject) => format!(
+                "{count} {verb} (reason: {}, {} \"{}\").",
+                reason.reason,
+                subject.kind.as_str(),
+                subject.name
+            ),
+            None => format!("{count} {verb} (reason: {}).", reason.reason),
+        },
+    };
+    match reason.deleted_within_seconds {
+        Some(seconds) => format!(
+            "{sentence} {} deleted from this machine within {}.",
+            if reason.recordings == 1 {
+                "It will be"
+            } else {
+                "They will be"
+            },
+            days(seconds),
+        ),
+        None => sentence,
+    }
+}
+
+/// `text` with its first letter in upper case.
+fn capitalized(text: &str) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
+
+/// [`resolution_detail::explain`]'s cause naming the robot or dataset, for
+/// the codes about one.
+fn named_cause(code: &str, subject: &Subject) -> Option<String> {
+    let Subject { kind, name } = subject;
+    let kind = kind.as_str();
+    Some(match code {
+        resolution_detail::ROBOT_ARCHIVED => format!("the robot \"{name}\" is archived"),
+        resolution_detail::NAME_TAKEN => {
+            format!("a dataset of the other kind, shared or private, has the name \"{name}\"")
+        }
+        resolution_detail::SHARED_NOT_ALLOWED => {
+            format!("the account may not create the shared dataset \"{name}\"")
+        }
+        resolution_detail::REJECTED => format!("the server rejected the {kind} \"{name}\""),
+        _ => return None,
+    })
+}
+
+/// "a day", "6 days": whole days, rounded up.
+fn days(seconds: u64) -> String {
+    const SECONDS_PER_DAY: u64 = 24 * 60 * 60;
+    match seconds.div_ceil(SECONDS_PER_DAY) {
+        0 | 1 => "a day".to_string(),
+        days => format!("{days} days"),
+    }
+}
+
+/// "1 recording", "3 recordings".
+fn recordings(count: u64) -> String {
+    if count == 1 {
+        "1 recording".to_string()
+    } else {
+        format!("{count} recordings")
+    }
+}
+
+/// A byte count in decimal units: "512 B", "1.5 MB".
+fn format_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["KB", "MB", "GB", "TB", "PB"];
+    if bytes < 1_000 {
+        return format!("{bytes} B");
+    }
+    let mut value = bytes as f64 / 1_000.0;
+    let mut unit = 0;
+    while value >= 1_000.0 && unit + 1 < UNITS.len() {
+        value /= 1_000.0;
+        unit += 1;
+    }
+    format!("{value:.1} {}", UNITS[unit])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -979,6 +1717,96 @@ mod tests {
     }
 
     #[test]
+    fn a_held_row_with_no_recordings_is_reported_as_a_fact() {
+        let reason = ReasonCount {
+            reason: resolution_detail::ROBOT_ARCHIVED.into(),
+            recordings: 0,
+            subject: Some(Subject::new(SubjectKind::Robot, "arm")),
+            org_id: None,
+            org_name: None,
+            deleted_within_seconds: None,
+        };
+        assert_eq!(
+            reason_sentence(&reason, "is waiting", "are waiting"),
+            "The robot \"arm\" is archived. Unarchive it on the Archived Robots page of the \
+             Neuracore dashboard."
+        );
+        let rejected = ReasonCount {
+            reason: resolution_detail::REJECTED.into(),
+            recordings: 2,
+            subject: Some(Subject::new(SubjectKind::Dataset, "warehouse")),
+            org_id: None,
+            org_name: None,
+            deleted_within_seconds: None,
+        };
+        assert_eq!(
+            reason_sentence(&rejected, "will not upload", "will not upload"),
+            "2 recordings will not upload because the server rejected the dataset \
+             \"warehouse\"."
+        );
+    }
+
+    #[test]
+    fn registry_requests_and_replies_round_trip() {
+        let requests = [
+            RegistryRequest::ConnectRobot(RobotSpec {
+                org_id: "org-1".into(),
+                name: "arm".into(),
+                shared: false,
+                instance: 7,
+                overwrite_urdf: true,
+                package_path: Some("/tmp/package.zip".into()),
+            }),
+            RegistryRequest::SelectDataset(DatasetSpec {
+                org_id: "org-1".into(),
+                name: "warehouse".into(),
+                shared: true,
+                description: Some("pick and place".into()),
+                tags: vec!["shelf-a".into()],
+            }),
+            RegistryRequest::RobotState { robot_index: 3 },
+            RegistryRequest::DatasetState { dataset_index: 4 },
+            RegistryRequest::DatasetForCloudId {
+                org_id: "org-1".into(),
+                cloud_dataset_id: "cloud-dataset-1".into(),
+            },
+            RegistryRequest::SendRobotPackage(RobotPackageSpec {
+                org_id: "org-1".into(),
+                robot_id: "cloud-robot-1".into(),
+                shared: false,
+                has_urdf: false,
+                overwrite_urdf: true,
+                package_path: "/tmp/package.zip".into(),
+            }),
+        ];
+        for request in requests {
+            let bytes = request.encode().unwrap();
+            assert_eq!(RegistryRequest::decode(&bytes).unwrap(), request);
+        }
+        let replies = [
+            RegistryReply::Index(12),
+            RegistryReply::State(RowState {
+                status: RowStatus::Pending,
+                cloud_id: None,
+                reason: Some("robot_archived".into()),
+            }),
+            RegistryReply::State(RowState {
+                status: RowStatus::Done,
+                cloud_id: Some("cloud-robot-1".into()),
+                reason: None,
+            }),
+            RegistryReply::Unknown,
+            RegistryReply::Refused("no organization".into()),
+            RegistryReply::Sent,
+        ];
+        for reply in replies {
+            let bytes = reply.encode().unwrap();
+            assert_eq!(RegistryReply::decode(&bytes).unwrap(), reply);
+            assert!(bytes.len() <= service_name::REGISTRY_MAX_PAYLOAD_BYTES);
+        }
+    }
+
+    #[test]
     fn version_request_and_reply_round_trip() {
         let request = VersionRequest { nonce: 42 };
         assert_eq!(
@@ -996,16 +1824,517 @@ mod tests {
         );
     }
 
+    fn status_reply(blocked: Vec<ReasonCount>, failed: Vec<ReasonCount>) -> StatusReply {
+        StatusReply {
+            nonce: 7,
+            connection: Connection::Unreachable,
+            api_key_saved: true,
+            org_selected: false,
+            waiting: RecordingCount {
+                recordings: 3,
+                bytes: 4_096,
+            },
+            uploading: RecordingCount::default(),
+            blocked,
+            failed,
+        }
+    }
+
+    #[test]
+    fn status_request_and_reply_round_trip() {
+        let request = StatusRequest { nonce: 7 };
+        assert_eq!(
+            StatusRequest::decode(&request.encode().unwrap()).unwrap(),
+            request
+        );
+
+        let reply = status_reply(
+            vec![ReasonCount {
+                reason: "robot_archived".into(),
+                recordings: 2,
+                deleted_within_seconds: None,
+                subject: Some(Subject::new(SubjectKind::Robot, "arm")),
+                org_id: None,
+                org_name: None,
+            }],
+            vec![ReasonCount {
+                reason: "not_in_org".into(),
+                recordings: 1,
+                deleted_within_seconds: Some(600),
+                subject: None,
+                org_id: Some("org-1".into()),
+                org_name: Some("Acme Robotics".into()),
+            }],
+        );
+        assert_eq!(
+            StatusReply::decode(&reply.encode().unwrap()).unwrap(),
+            reply
+        );
+
+        let not_checked_yet = StatusReply {
+            connection: Connection::NotChecked,
+            ..reply
+        };
+        assert_eq!(
+            StatusReply::decode(&not_checked_yet.encode().unwrap()).unwrap(),
+            not_checked_yet
+        );
+    }
+
+    fn healthy() -> StatusReply {
+        StatusReply {
+            nonce: 1,
+            connection: Connection::Reachable,
+            api_key_saved: true,
+            org_selected: true,
+            waiting: RecordingCount::default(),
+            uploading: RecordingCount::default(),
+            blocked: Vec::new(),
+            failed: Vec::new(),
+        }
+    }
+
+    fn reason(reason: &str, recordings: u64) -> ReasonCount {
+        ReasonCount {
+            reason: reason.into(),
+            recordings,
+            deleted_within_seconds: None,
+            subject: None,
+            org_id: None,
+            org_name: None,
+        }
+    }
+
+    fn about(reason: ReasonCount, kind: SubjectKind, name: &str) -> ReasonCount {
+        ReasonCount {
+            subject: Some(Subject::new(kind, name)),
+            ..reason
+        }
+    }
+
+    fn deleted_within(reason: ReasonCount, seconds: u64) -> ReasonCount {
+        ReasonCount {
+            deleted_within_seconds: Some(seconds),
+            ..reason
+        }
+    }
+
+    #[test]
+    fn nothing_to_report_when_recordings_are_uploading_normally() {
+        let reply = StatusReply {
+            waiting: RecordingCount {
+                recordings: 2,
+                bytes: 10,
+            },
+            uploading: RecordingCount {
+                recordings: 1,
+                bytes: 10,
+            },
+            ..healthy()
+        };
+
+        assert!(reply.problems().is_empty());
+    }
+
+    #[test]
+    fn problems_say_what_to_fix_for_each_reason() {
+        let reply = StatusReply {
+            api_key_saved: false,
+            org_selected: false,
+            blocked: vec![
+                reason(resolution_detail::ROBOT_ARCHIVED, 2),
+                reason(resolution_detail::CREDENTIALS, 1),
+            ],
+            failed: vec![reason(resolution_detail::SHARED_NOT_ALLOWED, 1)],
+            ..healthy()
+        };
+
+        assert_eq!(
+            reply.problems(),
+            vec![
+                "No API key is saved: log in with `neuracore login` so recordings can upload."
+                    .to_string(),
+                "No organization is selected: select one with `neuracore select-org` so \
+                 recordings can upload."
+                    .to_string(),
+                "2 recordings are waiting because the robot is archived. Unarchive it on the \
+                 Archived Robots page of the Neuracore dashboard."
+                    .to_string(),
+                "1 recording is waiting because the API key was rejected or is missing. Log in \
+                 with `neuracore login`."
+                    .to_string(),
+                "Waiting recordings are kept until the problem is fixed. To discard them \
+                 instead, run `neuracore data-daemon reset`: it deletes every recording on this \
+                 machine that has not finished uploading, not only these."
+                    .to_string(),
+                "1 recording will not upload because the account may not create shared datasets."
+                    .to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn recordings_that_will_not_upload_say_when_they_are_deleted() {
+        const DAY: u64 = 24 * 60 * 60;
+        let reply = StatusReply {
+            failed: vec![
+                deleted_within(reason(resolution_detail::NOT_ON_SERVER, 1), 6 * DAY + 1),
+                deleted_within(reason(resolution_detail::UPLOAD_FAILED, 2), DAY),
+                deleted_within(reason(resolution_detail::REJECTED, 1), 0),
+            ],
+            ..healthy()
+        };
+
+        assert_eq!(
+            reply.problems(),
+            vec![
+                "1 recording will not upload because the server no longer holds the recording. \
+                 It will be deleted from this machine within 7 days."
+                    .to_string(),
+                "2 recordings will not upload because part of the recording could not be saved \
+                 or uploaded. They will be deleted from this machine within a day."
+                    .to_string(),
+                "1 recording will not upload because the server rejected the robot or dataset. \
+                 It will be deleted from this machine within a day."
+                    .to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn recordings_held_offline_are_reported_with_their_size() {
+        let reply = StatusReply {
+            connection: Connection::Unreachable,
+            waiting: RecordingCount {
+                recordings: 3,
+                bytes: 1_500_000,
+            },
+            uploading: RecordingCount {
+                recordings: 1,
+                bytes: 2_000_000_000,
+            },
+            ..healthy()
+        };
+
+        assert_eq!(
+            reply.problems(),
+            vec![
+                "4 recordings (2.0 GB) are kept on this machine until the Neuracore server can \
+                 be reached."
+                    .to_string()
+            ]
+        );
+        // Nothing to say before the daemon has checked, or with nothing held.
+        let not_checked = StatusReply {
+            connection: Connection::NotChecked,
+            ..reply.clone()
+        };
+        assert!(not_checked.problems().is_empty());
+        let nothing_held = StatusReply {
+            connection: Connection::Unreachable,
+            ..healthy()
+        };
+        assert!(nothing_held.problems().is_empty());
+    }
+
+    #[test]
+    fn recordings_held_by_an_offline_profile_say_how_to_upload_them() {
+        let reply = StatusReply {
+            connection: Connection::OfflineProfile,
+            waiting: RecordingCount {
+                recordings: 1,
+                bytes: 2_000,
+            },
+            ..healthy()
+        };
+
+        assert_eq!(
+            reply.problems(),
+            vec![
+                "1 recording (2.0 KB) is kept on this machine because the daemon's profile is \
+                 set to offline. Relaunch the daemon without offline mode to upload them."
+                    .to_string()
+            ]
+        );
+        assert_eq!(
+            reply.summary()[0],
+            "Neuracore server: not contacted (the daemon's profile is set to offline)."
+        );
+    }
+
+    #[test]
+    fn problems_name_the_robot_or_dataset() {
+        let reply = StatusReply {
+            blocked: vec![
+                about(
+                    reason(resolution_detail::ROBOT_ARCHIVED, 2),
+                    SubjectKind::Robot,
+                    "arm",
+                ),
+                about(
+                    reason(resolution_detail::NAME_TAKEN, 1),
+                    SubjectKind::Dataset,
+                    "warehouse",
+                ),
+            ],
+            failed: vec![about(
+                reason(resolution_detail::REJECTED, 1),
+                SubjectKind::Dataset,
+                "pick-test",
+            )],
+            ..healthy()
+        };
+
+        let problems = reply.problems();
+
+        assert_eq!(
+            problems[0],
+            "2 recordings are waiting because the robot \"arm\" is archived. Unarchive it on \
+             the Archived Robots page of the Neuracore dashboard."
+        );
+        assert_eq!(
+            problems[1],
+            "1 recording is waiting because a dataset of the other kind, shared or private, \
+             has the name \"warehouse\". Rename or delete that dataset on the Neuracore \
+             dashboard."
+        );
+        assert_eq!(
+            problems[3],
+            "1 recording will not upload because the server rejected the dataset \"pick-test\"."
+        );
+    }
+
+    #[test]
+    fn names_past_the_limit_are_merged_by_reason() {
+        let named = |name: &str, seconds: u64| {
+            deleted_within(
+                about(
+                    reason(resolution_detail::REJECTED, 1),
+                    SubjectKind::Robot,
+                    name,
+                ),
+                seconds,
+            )
+        };
+        let reasons: Vec<ReasonCount> = (0..MAX_NAMED_REASONS + 3)
+            .map(|index| named(&format!("arm-{index}"), index as u64))
+            .collect();
+
+        let limited = limit_reasons(reasons);
+
+        assert_eq!(limited.len(), MAX_NAMED_REASONS + 1);
+        assert!(limited[..MAX_NAMED_REASONS]
+            .iter()
+            .all(|reason| reason.subject.is_some()));
+        let merged = &limited[MAX_NAMED_REASONS];
+        assert_eq!(merged.subject, None);
+        assert_eq!(merged.recordings, 3);
+        assert_eq!(
+            merged.deleted_within_seconds,
+            Some(MAX_NAMED_REASONS as u64 + 2)
+        );
+    }
+
+    #[test]
+    fn a_long_name_is_cut_on_a_character_boundary() {
+        let name = format!("{}\u{e9}", "a".repeat(MAX_SUBJECT_NAME_BYTES - 1));
+
+        let subject = Subject::new(SubjectKind::Robot, &name);
+
+        assert_eq!(subject.name, "a".repeat(MAX_SUBJECT_NAME_BYTES - 1));
+    }
+
+    #[test]
+    fn not_being_able_to_record_in_the_org_names_it() {
+        let in_org = |org_name: Option<&str>| ReasonCount {
+            org_id: Some("org-1".into()),
+            org_name: org_name.map(str::to_string),
+            ..reason(resolution_detail::NOT_IN_ORG, 2)
+        };
+        let reply = StatusReply {
+            blocked: vec![
+                in_org(Some("Acme Robotics")),
+                in_org(None),
+                reason(resolution_detail::NOT_IN_ORG, 1),
+            ],
+            ..healthy()
+        };
+
+        let problems = reply.problems();
+
+        let fix = "Log in with `neuracore login` as an account that can record there.";
+        assert_eq!(
+            problems[0],
+            format!(
+                "2 recordings are waiting because the account cannot record in organization \
+                 Acme Robotics. {fix}"
+            )
+        );
+        assert_eq!(
+            problems[1],
+            format!(
+                "2 recordings are waiting because the account cannot record in organization \
+                 org-1. {fix}"
+            )
+        );
+        assert_eq!(
+            problems[2],
+            format!(
+                "1 recording is waiting because the account cannot record in the organization \
+                 the robot or dataset was made in. {fix}"
+            )
+        );
+    }
+
+    #[test]
+    fn organizations_count_towards_the_named_limit_and_stay_apart() {
+        let in_org = |org_id: String| ReasonCount {
+            org_id: Some(org_id),
+            org_name: None,
+            ..reason(resolution_detail::NOT_IN_ORG, 1)
+        };
+        let reasons: Vec<ReasonCount> = (0..MAX_NAMED_REASONS + 2)
+            .map(|index| in_org(format!("org-{index}")))
+            .collect();
+
+        let limited = limit_reasons(reasons);
+
+        assert_eq!(limited.len(), MAX_NAMED_REASONS + 1);
+        assert_eq!(limited[0].org_id.as_deref(), Some("org-0"));
+        assert_eq!(limited[1].org_id.as_deref(), Some("org-1"));
+        let merged = &limited[MAX_NAMED_REASONS];
+        assert_eq!((merged.org_id.as_deref(), merged.recordings), (None, 2));
+    }
+
+    #[test]
+    fn a_reason_this_build_does_not_know_is_shown_by_its_code() {
+        let reply = StatusReply {
+            blocked: vec![reason("something_new", 1)],
+            ..healthy()
+        };
+
+        assert_eq!(
+            reply.problems()[0],
+            "1 recording is waiting (reason: something_new)."
+        );
+    }
+
+    #[test]
+    fn every_reason_code_is_explained() {
+        for code in [
+            resolution_detail::ROBOT_ARCHIVED,
+            resolution_detail::NOT_IN_ORG,
+            resolution_detail::CREDENTIALS,
+            resolution_detail::NAME_TAKEN,
+            resolution_detail::SHARED_NOT_ALLOWED,
+            resolution_detail::REJECTED,
+            resolution_detail::UPLOAD_FAILED,
+            resolution_detail::NOT_ON_SERVER,
+        ] {
+            assert!(resolution_detail::explain(code).is_some(), "{code}");
+        }
+    }
+
+    #[test]
+    fn the_summary_always_shows_the_connection_and_the_counts() {
+        let reply = StatusReply {
+            connection: Connection::NotChecked,
+            waiting: RecordingCount {
+                recordings: 1,
+                bytes: 512,
+            },
+            ..healthy()
+        };
+
+        assert_eq!(
+            reply.summary(),
+            vec![
+                "Neuracore server: not checked yet.".to_string(),
+                "Waiting to start on the server: 1 recording (512 B).".to_string(),
+                "Uploading: 0 recordings (0 B left).".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn bytes_are_shown_in_decimal_units() {
+        assert_eq!(format_bytes(999), "999 B");
+        assert_eq!(format_bytes(1_000), "1.0 KB");
+        assert_eq!(format_bytes(1_250_000), "1.2 MB");
+        assert_eq!(format_bytes(3_000_000_000_000), "3.0 TB");
+        assert_eq!(format_bytes(u64::MAX), "18446.7 PB");
+    }
+
+    #[test]
+    fn the_largest_status_reply_fits_in_one_sample() {
+        // Every reason code the daemon has, in both lists, with the largest
+        // counts, and as many named ones as a reply keeps, with the longest
+        // names: `limit_reasons` merges any more. The waiting list names
+        // organizations, an id (a UUID) and a name each, which is longer than
+        // a robot or dataset name; the failed list never does.
+        let codes = [
+            resolution_detail::ROBOT_ARCHIVED,
+            resolution_detail::NOT_IN_ORG,
+            resolution_detail::CREDENTIALS,
+            resolution_detail::NAME_TAKEN,
+            resolution_detail::SHARED_NOT_ALLOWED,
+            resolution_detail::REJECTED,
+            resolution_detail::UPLOAD_FAILED,
+            resolution_detail::NOT_ON_SERVER,
+        ];
+        let longest = "\u{1F916}".repeat(MAX_SUBJECT_NAME_BYTES);
+        let reason = |code: &str| ReasonCount {
+            reason: code.into(),
+            recordings: u64::MAX,
+            deleted_within_seconds: Some(u64::MAX),
+            subject: None,
+            org_id: None,
+            org_name: None,
+        };
+        let unnamed = || codes.into_iter().map(reason);
+        let in_org = || ReasonCount {
+            org_id: Some("00000000-0000-0000-0000-000000000000".into()),
+            org_name: Some(short_name(&longest)),
+            ..reason(resolution_detail::NOT_IN_ORG)
+        };
+        let about = || ReasonCount {
+            subject: Some(Subject::new(SubjectKind::Dataset, &longest)),
+            ..reason(resolution_detail::NAME_TAKEN)
+        };
+        let blocked = (0..MAX_NAMED_REASONS * 2)
+            .map(|_| in_org())
+            .chain(unnamed());
+        let failed = (0..MAX_NAMED_REASONS * 2).map(|_| about()).chain(unnamed());
+        let mut reply = status_reply(
+            limit_reasons(blocked.collect()),
+            limit_reasons(failed.collect()),
+        );
+        reply.nonce = u64::MAX;
+        reply.waiting = RecordingCount {
+            recordings: u64::MAX,
+            bytes: u64::MAX,
+        };
+        reply.uploading = reply.waiting;
+
+        let encoded = reply.encode().unwrap();
+
+        assert!(
+            encoded.len() <= service_name::STATUS_MAX_PAYLOAD_BYTES,
+            "{} bytes",
+            encoded.len()
+        );
+    }
+
     #[test]
     fn start_recording_round_trips_through_postcard() {
         let original = Envelope::StartRecording {
-            robot_id: "robot-1".into(),
-            robot_instance: 3,
+            source: Source::robot_instance(1, 3),
             robot_name: Some("arm".into()),
-            dataset_id: Some("ds-1".into()),
+            dataset_index: Some(4),
             dataset_name: Some("warehouse".into()),
             publish_timestamp_ns: 1_700_000_000_000_000_000,
             timestamp_us: 1_700_000_000_000_000,
+            import_org_id: None,
         };
         let bytes = original.encode().expect("encode");
         let decoded = Envelope::decode(&bytes).expect("decode");
@@ -1014,10 +2343,83 @@ mod tests {
     }
 
     #[test]
+    fn a_robot_instance_spools_under_its_robot_and_instance() {
+        assert_eq!(
+            Source::robot_instance(1, 3).spool_subdir(),
+            std::path::PathBuf::from("1/3")
+        );
+    }
+
+    #[test]
+    fn an_import_source_round_trips_on_every_kind_of_envelope() {
+        let source = Source::import_item("session-1", "episodes/0001.mcap", "attempt-1");
+        for original in [
+            Envelope::StartRecording {
+                source: source.clone(),
+                robot_name: None,
+                dataset_index: Some(4),
+                dataset_name: None,
+                publish_timestamp_ns: 1_700_000_000_000_000_000,
+                timestamp_us: 1_700_000_000_000_000,
+                import_org_id: Some("org-1".into()),
+            },
+            Envelope::Data {
+                source: source.clone(),
+                data_type: "JOINT_POSITIONS".into(),
+                sensor_name: Some("waist".into()),
+                publish_timestamp_ns: 1,
+                timestamp_us: 1,
+                payload: vec![1, 2, 3],
+            },
+            Envelope::StopRecording {
+                source: source.clone(),
+                publish_timestamp_ns: 2,
+                timestamp_us: 2,
+                tags: vec!["good-run".into()],
+            },
+        ] {
+            let bytes = original.encode().expect("encode");
+            assert_eq!(Envelope::decode(&bytes).expect("decode"), original);
+        }
+
+        let query = RecordingStateQuery {
+            source: source.clone(),
+        };
+        let bytes = postcard::to_allocvec(&query).expect("encode");
+        assert_eq!(
+            postcard::from_bytes::<RecordingStateQuery>(&bytes).expect("decode"),
+            query
+        );
+    }
+
+    #[test]
+    fn import_items_spool_in_separate_fixed_width_directories() {
+        let first = Source::import_item("session-1", "episode-0", "attempt-1").spool_subdir();
+        let second = Source::import_item("session-1", "episode-1", "attempt-1").spool_subdir();
+        let other_session =
+            Source::import_item("session-2", "episode-0", "attempt-1").spool_subdir();
+        let split_differently =
+            Source::import_item("session-", "1episode-0", "attempt-1").spool_subdir();
+
+        assert_ne!(first, second);
+        assert_ne!(first, other_session);
+        assert_ne!(first, split_differently);
+        assert_eq!(
+            first,
+            Source::import_item("session-1", "episode-0", "attempt-1").spool_subdir()
+        );
+
+        let hostile = Source::import_item("../..", "/".repeat(512), "attempt-1").spool_subdir();
+        let components: Vec<_> = hostile.components().collect();
+        assert_eq!(components.len(), 2);
+        assert_eq!(hostile.parent(), Some(std::path::Path::new("import")));
+        assert_eq!(hostile.file_name().unwrap().len(), 16);
+    }
+
+    #[test]
     fn data_envelope_preserves_payload_bytes() {
         let original = Envelope::Data {
-            robot_id: "robot-1".into(),
-            robot_instance: 0,
+            source: Source::robot_instance(1, 0),
             data_type: "JOINT_POSITIONS".into(),
             sensor_name: Some("waist".into()),
             publish_timestamp_ns: 1_700_000_000_000_000_000,
@@ -1034,8 +2436,7 @@ mod tests {
     fn data_timestamp_us_round_trips_over_postcard_wire() {
         let timestamp_us = 1_747_740_000_123_457_i64;
         let original = Envelope::Data {
-            robot_id: "robot-1".into(),
-            robot_instance: 0,
+            source: Source::robot_instance(1, 0),
             data_type: "RGB_IMAGES".into(),
             sensor_name: Some("camera_right".into()),
             publish_timestamp_ns: 1_700_000_000_000_000_000,
@@ -1063,8 +2464,7 @@ mod tests {
         // bytes (variant tag + length prefix + source/sensor + timestamps).
         const PAYLOAD_LEN: usize = 1024 * 1024;
         let original = Envelope::Data {
-            robot_id: "robot-1".into(),
-            robot_instance: 0,
+            source: Source::robot_instance(1, 0),
             data_type: "RGB_IMAGES".into(),
             sensor_name: None,
             publish_timestamp_ns: 0,
@@ -1087,8 +2487,7 @@ mod tests {
     #[test]
     fn batched_data_round_trips() {
         let original = Envelope::BatchedData {
-            robot_id: "robot-1".into(),
-            robot_instance: 0,
+            source: Source::robot_instance(1, 0),
             data_type: "JOINT_POSITIONS".into(),
             publish_timestamp_ns: 1_700_000_000_000_000_000,
             timestamp_us: 1_700_000_000_500_000,
@@ -1125,8 +2524,7 @@ mod tests {
             })
             .collect();
         let envelope = Envelope::BatchedData {
-            robot_id: "11111111-2222-3333-4444-555555555555".into(),
-            robot_instance: 0,
+            source: Source::robot_instance(4, 0),
             data_type: "JOINT_POSITIONS".into(),
             publish_timestamp_ns: 1_747_740_000_123_456_700,
             timestamp_us: 1_747_740_000_123_457,
@@ -1144,8 +2542,7 @@ mod tests {
     #[test]
     fn stop_and_cancel_round_trip() {
         let stop = Envelope::StopRecording {
-            robot_id: "robot-1".into(),
-            robot_instance: 2,
+            source: Source::robot_instance(1, 2),
             publish_timestamp_ns: 1_700_000_000_000_000_000,
             timestamp_us: 1_700_000_000_000_000,
             tags: vec!["good-run".into(), "edge".into()],
@@ -1155,8 +2552,7 @@ mod tests {
         assert_eq!(stop.kind(), "stop_recording");
 
         let cancel = Envelope::CancelRecording {
-            robot_id: "robot-1".into(),
-            robot_instance: 2,
+            source: Source::robot_instance(1, 2),
             timestamp_us: 1_700_000_000_000_000,
         };
         let bytes = cancel.encode().expect("encode");
@@ -1175,8 +2571,7 @@ mod tests {
     #[test]
     fn video_producer_active_round_trips() {
         let claim = Envelope::VideoProducerActive {
-            robot_id: "robot-1".into(),
-            robot_instance: 3,
+            source: Source::robot_instance(1, 3),
             publish_timestamp_ns: 1_700_000_000_000_000_000,
             producer_pid: 4242,
         };
@@ -1188,8 +2583,7 @@ mod tests {
     #[test]
     fn video_chunk_ready_round_trips() {
         let original = Envelope::VideoChunkReady {
-            robot_id: "robot-1".into(),
-            robot_instance: 0,
+            source: Source::robot_instance(1, 0),
             data_type: "RGB_IMAGES".into(),
             sensor_name: Some("camera_right".into()),
             publish_timestamp_ns: 1_700_000_000_000_000_000,
@@ -1239,8 +2633,7 @@ mod tests {
             ("DEPTH_IMAGES", FrameDtype::depth_u16(1e-4)),
         ] {
             let original = Envelope::VideoChunkReady {
-                robot_id: "robot-1".into(),
-                robot_instance: 0,
+                source: Source::robot_instance(1, 0),
                 data_type: data_type.into(),
                 sensor_name: Some("depth_camera".into()),
                 publish_timestamp_ns: 1_700_000_000_000_000_000,
@@ -1312,8 +2705,7 @@ mod tests {
         let frame_timestamps_us: Vec<i64> = (0..10_000).map(|i| i as i64 * 1_000).collect();
         let frame_publish_offsets_us: Vec<u32> = (0..10_000).collect();
         let envelope = Envelope::VideoChunkReady {
-            robot_id: "11111111-2222-3333-4444-555555555555".into(),
-            robot_instance: 0,
+            source: Source::robot_instance(4, 0),
             data_type: "RGB_IMAGES".into(),
             sensor_name: Some("camera_right".into()),
             publish_timestamp_ns: 1_700_000_000_000_000_000,
@@ -1357,8 +2749,7 @@ mod tests {
             .collect();
         let frame_publish_offsets_us: Vec<u32> = (0..count).map(|_| u32::MAX).collect();
         let envelope = Envelope::VideoChunkReady {
-            robot_id: "11111111-2222-3333-4444-555555555555".into(),
-            robot_instance: i64::MAX,
+            source: Source::robot_instance(4, i64::MAX),
             data_type: "RGB_IMAGES".into(),
             sensor_name: Some("camera_with_a_deliberately_long_sensor_label".into()),
             publish_timestamp_ns: i64::MAX,

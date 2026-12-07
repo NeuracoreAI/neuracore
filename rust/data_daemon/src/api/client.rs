@@ -13,14 +13,15 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use data_daemon_shared::microseconds_to_seconds;
 use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION};
 use reqwest::{Client, Method, Request, Response, StatusCode};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::time::sleep;
 
 use crate::api::auth::{AuthError, AuthProvider};
 use crate::api::models::{
-    BatchRegisterResponse, RecordingStartResponse, RegisterTraceRequest,
-    ResumableUploadUrlResponse, TraceStatusUpdate,
+    BatchRegisterResponse, DatasetSummary, OrgSummary, RecordingStartResponse,
+    RegisterTraceRequest, ResumableUploadUrlResponse, RobotRegistrationResponse, TraceStatusUpdate,
+    UploadPartsRequest, UploadPartsResponse,
 };
 
 /// Retry policy constants — match `const.py::BACKEND_API_*`.
@@ -106,10 +107,37 @@ impl ApiClientError {
         self.error_type(StatusCode::GONE).as_deref() == Some("RECORDING_CANCELLED")
     }
 
+    /// True when the robot upsert was refused because the robot is archived
+    /// (409 `ROBOT_ARCHIVED`). Unarchiving it on the dashboard lifts this.
+    pub fn is_robot_archived(&self) -> bool {
+        self.error_type(StatusCode::CONFLICT).as_deref() == Some("ROBOT_ARCHIVED")
+    }
+
+    /// True when creating a shared dataset was refused because the account
+    /// may not upload shared data (403 `SHARED_UPLOAD_NOT_ALLOWED`). Any other
+    /// 403 is the organisation and role check.
+    pub fn is_shared_upload_refused(&self) -> bool {
+        self.error_type(StatusCode::FORBIDDEN).as_deref() == Some("SHARED_UPLOAD_NOT_ALLOWED")
+    }
+
     /// True when a cancel lost the race with upload completion (409
     /// `RECORDING_ALREADY_UPLOADED`). Other conflicts are not terminal.
     pub fn is_recording_already_uploaded(&self) -> bool {
         self.error_type(StatusCode::CONFLICT).as_deref() == Some("RECORDING_ALREADY_UPLOADED")
+    }
+
+    /// True when an import recording's session is gone (404
+    /// `IMPORT_SESSION_NOT_FOUND`). A plain 404 may come from a backend
+    /// without the import endpoint, so it does not count.
+    pub fn is_import_session_not_found(&self) -> bool {
+        self.error_type(StatusCode::NOT_FOUND).as_deref() == Some("IMPORT_SESSION_NOT_FOUND")
+    }
+
+    /// True when another recording already holds an import item (409
+    /// `IMPORT_SESSION_ITEM_ALREADY_SAVED`).
+    pub fn is_import_item_already_saved(&self) -> bool {
+        self.error_type(StatusCode::CONFLICT).as_deref()
+            == Some("IMPORT_SESSION_ITEM_ALREADY_SAVED")
     }
 
     /// The backend's `detail.error_type` when it responded with `expected`.
@@ -127,6 +155,20 @@ impl ApiClientError {
             .as_str()
             .map(str::to_owned)
     }
+}
+
+/// The slowest link a robot package upload is given time for, in bytes per
+/// second.
+const PACKAGE_UPLOAD_MIN_BYTES_PER_SEC: u64 = 50_000;
+
+/// How long uploading a robot package of `bytes` may take: the usual
+/// `request_timeout` plus the time to send it at
+/// [`PACKAGE_UPLOAD_MIN_BYTES_PER_SEC`]. A large package on a slow link is
+/// not cut off, and a small one still fails about as fast as any request.
+fn package_upload_timeout(request_timeout: Duration, bytes: usize) -> Duration {
+    let bytes = u64::try_from(bytes).unwrap_or(u64::MAX);
+    request_timeout
+        + Duration::from_millis(bytes.saturating_mul(1000) / PACKAGE_UPLOAD_MIN_BYTES_PER_SEC)
 }
 
 /// Upload connection-pool tuning for [`build_upload_client`]. Sized together for
@@ -259,6 +301,44 @@ impl ApiClient {
             .await?;
         let bytes = response.bytes().await?;
         serde_json::from_slice::<BatchRegisterResponse>(&bytes).map_err(ApiClientError::Decode)
+    }
+
+    /// `POST /v2/org/{org}/recording/traces/batch-register`.
+    pub async fn batch_register_multipart(
+        &self,
+        org_id: &str,
+        traces: &[RegisterTraceRequest],
+    ) -> Result<BatchRegisterResponse, ApiClientError> {
+        let path = format!("/v2/org/{org_id}/recording/traces/batch-register");
+        #[derive(Serialize)]
+        struct Body<'a> {
+            traces: &'a [RegisterTraceRequest],
+        }
+        let body = Body { traces };
+        let response = self
+            .send_with_retry(Method::POST, &path, |builder| builder.json(&body))
+            .await?;
+        let bytes = response.bytes().await?;
+        serde_json::from_slice::<BatchRegisterResponse>(&bytes).map_err(ApiClientError::Decode)
+    }
+
+    /// `POST /v2/org/{org}/uploads/parts`.
+    pub async fn upload_parts(
+        &self,
+        org_id: &str,
+        uploads: &[UploadPartsRequest],
+    ) -> Result<UploadPartsResponse, ApiClientError> {
+        let path = format!("/v2/org/{org_id}/uploads/parts");
+        #[derive(Serialize)]
+        struct Body<'a> {
+            uploads: &'a [UploadPartsRequest],
+        }
+        let body = Body { uploads };
+        let response = self
+            .send_with_retry(Method::POST, &path, |builder| builder.json(&body))
+            .await?;
+        let bytes = response.bytes().await?;
+        serde_json::from_slice::<UploadPartsResponse>(&bytes).map_err(ApiClientError::Decode)
     }
 
     /// `GET /org/{org}/recording/{rec}/resumable_upload_url`.
@@ -445,6 +525,176 @@ impl ApiClient {
         Ok(parsed.id)
     }
 
+    /// `POST /org/{org}/robots?is_shared=`: register a robot instance.
+    ///
+    /// An upsert by name: it returns the robot of that name, creating it if
+    /// there is none, and registers `instance` on it.
+    pub async fn robot_upsert(
+        &self,
+        org_id: &str,
+        name: &str,
+        instance: i64,
+        shared: bool,
+    ) -> Result<RobotRegistrationResponse, ApiClientError> {
+        let path = format!("/org/{org_id}/robots");
+        #[derive(Serialize)]
+        struct Body<'a> {
+            name: &'a str,
+            instance: i64,
+        }
+        let body = Body { name, instance };
+        let response = self
+            .send_with_retry(Method::POST, &path, |builder| {
+                builder.query(&[("is_shared", shared)]).json(&body)
+            })
+            .await?;
+        let bytes = response.bytes().await?;
+        serde_json::from_slice(&bytes).map_err(ApiClientError::Decode)
+    }
+
+    /// `PUT /org/{org}/robots/{robot}/package?is_shared=`: upload a robot's
+    /// URDF package, the zip `nc.connect_robot` builds.
+    pub async fn upload_robot_package(
+        &self,
+        org_id: &str,
+        robot_id: &str,
+        shared: bool,
+        package: &[u8],
+    ) -> Result<(), ApiClientError> {
+        let path = format!("/org/{org_id}/robots/{robot_id}/package");
+        let timeout = package_upload_timeout(self.options.timeout, package.len());
+        let _ = self
+            .send_with_retry(Method::PUT, &path, |builder| {
+                // A form is consumed by sending, so each attempt builds its own.
+                let part = reqwest::multipart::Part::bytes(package.to_vec())
+                    .file_name("robot_package.zip")
+                    .mime_str("application/zip")
+                    .expect("a valid MIME type");
+                builder
+                    .timeout(timeout)
+                    .query(&[("is_shared", shared)])
+                    .multipart(reqwest::multipart::Form::new().part("robot_package", part))
+            })
+            .await?;
+        Ok(())
+    }
+
+    /// `GET /org/{org}/datasets/search/by-name?name=`: the dataset of that
+    /// name in the org, or `None` when there is none.
+    pub async fn dataset_by_name(
+        &self,
+        org_id: &str,
+        name: &str,
+    ) -> Result<Option<DatasetSummary>, ApiClientError> {
+        let path = format!("/org/{org_id}/datasets/search/by-name");
+        let response = match self
+            .send_with_retry(Method::GET, &path, |builder| {
+                builder.query(&[("name", name)])
+            })
+            .await
+        {
+            Ok(response) => response,
+            Err(error) if error.is_not_found() => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let bytes = response.bytes().await?;
+        serde_json::from_slice(&bytes)
+            .map(Some)
+            .map_err(ApiClientError::Decode)
+    }
+
+    /// `GET /org-management/my-orgs`: the organisations the account is a
+    /// member of, whatever its role. The backend names no other.
+    pub async fn my_orgs(&self) -> Result<Vec<OrgSummary>, ApiClientError> {
+        #[derive(Deserialize)]
+        struct Membership {
+            org: OrgSummary,
+        }
+        let response = self
+            .send_with_retry(Method::GET, "/org-management/my-orgs", |builder| builder)
+            .await?;
+        let bytes = response.bytes().await?;
+        let memberships: Vec<Membership> =
+            serde_json::from_slice(&bytes).map_err(ApiClientError::Decode)?;
+        Ok(memberships
+            .into_iter()
+            .map(|membership| membership.org)
+            .collect())
+    }
+
+    /// `POST /org/{org}/datasets`: create a dataset, or `None` when one of
+    /// that name already exists (409).
+    pub async fn dataset_create(
+        &self,
+        org_id: &str,
+        name: &str,
+        description: Option<&str>,
+        tags: &[String],
+        shared: bool,
+    ) -> Result<Option<DatasetSummary>, ApiClientError> {
+        let path = format!("/org/{org_id}/datasets");
+        #[derive(Serialize)]
+        struct Body<'a> {
+            name: &'a str,
+            description: Option<&'a str>,
+            tags: &'a [String],
+            is_shared: bool,
+        }
+        let body = Body {
+            name,
+            description,
+            tags,
+            is_shared: shared,
+        };
+        let response = match self
+            .send_with_retry(Method::POST, &path, |builder| builder.json(&body))
+            .await
+        {
+            Ok(response) => response,
+            Err(ApiClientError::Status { status, .. }) if status == StatusCode::CONFLICT => {
+                return Ok(None)
+            }
+            Err(error) => return Err(error),
+        };
+        let bytes = response.bytes().await?;
+        serde_json::from_slice(&bytes)
+            .map(Some)
+            .map_err(ApiClientError::Decode)
+    }
+
+    /// `POST /org/{org}/import-sessions/{session}/recordings`.
+    ///
+    /// The import counterpart of [`recording_start`](Self::recording_start):
+    /// the backend takes the robot and dataset from the session, so the body
+    /// carries only the item and the start instant.
+    pub async fn import_recording_start(
+        &self,
+        org_id: &str,
+        import_session_id: &str,
+        item_key: &str,
+        start_timestamp_us: i64,
+    ) -> Result<String, ApiClientError> {
+        let path = format!("/org/{org_id}/import-sessions/{import_session_id}/recordings");
+        #[derive(Serialize)]
+        struct Body<'a> {
+            item_key: &'a str,
+            start_time: f64,
+            start_timestamp_us: i64,
+        }
+        let body = Body {
+            item_key,
+            start_time: microseconds_to_seconds(start_timestamp_us),
+            start_timestamp_us,
+        };
+        let response = self
+            .send_with_retry(Method::POST, &path, |builder| builder.json(&body))
+            .await?;
+        let bytes = response.bytes().await?;
+        let parsed: RecordingStartResponse =
+            serde_json::from_slice(&bytes).map_err(ApiClientError::Decode)?;
+        Ok(parsed.id)
+    }
+
     /// `PUT /org/{org}/recording/{rec}/expected-trace-count`.
     ///
     /// Tells the backend how many traces to expect for this recording so it
@@ -614,7 +864,7 @@ mod tests {
     use crate::api::auth::StaticAuthProvider;
     use crate::encoding::video_encoder::LossyVideoCodec;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use wiremock::matchers::{body_json, method, path};
+    use wiremock::matchers::{body_json, body_string_contains, method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     fn options(base_url: String) -> ApiClientOptions {
@@ -662,6 +912,258 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn robot_upsert_sends_the_name_instance_and_namespace() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/org/org-1/robots"))
+            .and(query_param("is_shared", "true"))
+            .and(body_json(serde_json::json!({"name": "arm", "instance": 2})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "robot_id": "robot-9",
+                "has_urdf": false,
+                "archived": null,
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let registered = client(&server)
+            .robot_upsert("org-1", "arm", 2, true)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            registered,
+            RobotRegistrationResponse {
+                robot_id: "robot-9".into(),
+                has_urdf: false,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn robot_upsert_surfaces_a_403() {
+        // The role or org check: the user is not allowed to connect robots here.
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/org/org-1/robots"))
+            .respond_with(ResponseTemplate::new(403))
+            .mount(&server)
+            .await;
+
+        let error = client(&server)
+            .robot_upsert("org-1", "arm", 0, false)
+            .await
+            .unwrap_err();
+
+        assert!(error.is_forbidden());
+    }
+
+    #[tokio::test]
+    async fn upload_robot_package_sends_the_zip_as_robot_package() {
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .and(path("/org/org-1/robots/robot-9/package"))
+            .and(query_param("is_shared", "false"))
+            .and(body_string_contains("name=\"robot_package\""))
+            .and(body_string_contains("filename=\"robot_package.zip\""))
+            .and(body_string_contains("zip bytes"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        client(&server)
+            .upload_robot_package("org-1", "robot-9", false, b"zip bytes")
+            .await
+            .unwrap();
+    }
+
+    #[test]
+    fn a_package_upload_gets_time_for_its_size_on_a_slow_link() {
+        let request_timeout = Duration::from_secs(30);
+        assert_eq!(package_upload_timeout(request_timeout, 0), request_timeout);
+        assert_eq!(
+            package_upload_timeout(request_timeout, 1_000_000),
+            Duration::from_secs(50)
+        );
+        assert_eq!(
+            package_upload_timeout(request_timeout, 10_000_000),
+            Duration::from_secs(230)
+        );
+    }
+
+    #[tokio::test]
+    async fn upload_robot_package_resends_the_zip_on_a_retry() {
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .and(path("/org/org-1/robots/robot-9/package"))
+            .respond_with(ResponseTemplate::new(503))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/org/org-1/robots/robot-9/package"))
+            .and(body_string_contains("zip bytes"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        client(&server)
+            .upload_robot_package("org-1", "robot-9", false, b"zip bytes")
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn dataset_by_name_returns_the_dataset() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/org/org-1/datasets/search/by-name"))
+            .and(query_param("name", "pick & place"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "dataset-3",
+                "name": "pick & place",
+                "is_shared": false,
+                "size_bytes": 0,
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let dataset = client(&server)
+            .dataset_by_name("org-1", "pick & place")
+            .await
+            .unwrap();
+
+        assert_eq!(
+            dataset,
+            Some(DatasetSummary {
+                id: "dataset-3".into(),
+                is_shared: false,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn my_orgs_lists_the_organisations_the_account_is_in() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/org-management/my-orgs"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!([{
+                    "org_membership": { "role": "viewer" },
+                    "org": { "id": "org-1", "name": "Acme Robotics", "created_at": 0.0 },
+                }])),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let orgs = client(&server).my_orgs().await.unwrap();
+
+        assert_eq!(
+            orgs,
+            vec![OrgSummary {
+                id: "org-1".into(),
+                name: "Acme Robotics".into(),
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn dataset_by_name_is_none_when_there_is_no_such_dataset() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/org/org-1/datasets/search/by-name"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+
+        let dataset = client(&server)
+            .dataset_by_name("org-1", "warehouse")
+            .await
+            .unwrap();
+
+        assert_eq!(dataset, None);
+    }
+
+    #[tokio::test]
+    async fn dataset_create_sends_the_details() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/org/org-1/datasets"))
+            .and(body_json(serde_json::json!({
+                "name": "warehouse",
+                "description": "pick and place",
+                "tags": ["day-1", "shelf-a"],
+                "is_shared": false,
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "dataset-4",
+                "name": "warehouse",
+                "is_shared": false,
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let dataset = client(&server)
+            .dataset_create(
+                "org-1",
+                "warehouse",
+                Some("pick and place"),
+                &["day-1".to_string(), "shelf-a".to_string()],
+                false,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            dataset,
+            Some(DatasetSummary {
+                id: "dataset-4".into(),
+                is_shared: false,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn dataset_create_is_none_when_the_dataset_already_exists() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/org/org-1/datasets"))
+            .respond_with(ResponseTemplate::new(409))
+            .mount(&server)
+            .await;
+
+        let dataset = client(&server)
+            .dataset_create("org-1", "warehouse", None, &[], false)
+            .await
+            .unwrap();
+
+        assert_eq!(dataset, None);
+    }
+
+    #[tokio::test]
+    async fn dataset_create_surfaces_a_forbidden_shared_dataset() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/org/org-1/datasets"))
+            .respond_with(ResponseTemplate::new(403))
+            .mount(&server)
+            .await;
+
+        let error = client(&server)
+            .dataset_create("org-1", "warehouse", None, &[], true)
+            .await
+            .unwrap_err();
+
+        assert!(error.is_forbidden());
+    }
+
+    #[tokio::test]
     async fn batch_register_round_trips_response() {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
@@ -687,6 +1189,44 @@ mod tests {
             daemon_id: "daemon-1".to_string(),
         }];
         let outcome = client.batch_register("org-1", &traces).await.unwrap();
+        assert_eq!(outcome.registered_traces.len(), 1);
+        assert_eq!(outcome.registered_traces[0].trace_id, "trace-1");
+    }
+
+    #[tokio::test]
+    async fn batch_register_round_trips_multipart_uploads() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v2/org/org-1/recording/traces/batch-register"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "registered_traces": [{
+                    "trace_id": "trace-1",
+                    "uploads": [{
+                        "filepath": "rgb/cam_0/lossy.mp4",
+                        "upload_id": "upload-1",
+                        "part_size_bytes": 16_777_216,
+                        "complete_url": "https://upload.example/complete"
+                    }]
+                }],
+                "failed_traces": []
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = client(&server);
+
+        let traces = vec![RegisterTraceRequest {
+            recording_id: "rec-1".to_string(),
+            data_type: "RGB_IMAGES".to_string(),
+            trace_id: "trace-1".to_string(),
+            cloud_files: vec![],
+            codec: Some(LossyVideoCodec::LosslessPlusPreview),
+            daemon_id: "daemon-1".to_string(),
+        }];
+        let outcome = client
+            .batch_register_multipart("org-1", &traces)
+            .await
+            .unwrap();
         assert_eq!(outcome.registered_traces.len(), 1);
         assert_eq!(outcome.registered_traces[0].trace_id, "trace-1");
     }
@@ -776,6 +1316,56 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(url, "https://upload.example/abc");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn upload_parts_reloads_auth_on_401() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v2/org/org-1/uploads/parts"))
+            .respond_with(ResponseTemplate::new(401))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v2/org/org-1/uploads/parts"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "uploads": [], "missing_upload_ids": ["upload-1"]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        struct CountingProvider {
+            calls: Arc<AtomicUsize>,
+        }
+        #[async_trait::async_trait]
+        impl AuthProvider for CountingProvider {
+            async fn bearer_token(&self) -> Result<String, AuthError> {
+                Ok("token".to_string())
+            }
+            async fn reload(&self) -> Result<(), AuthError> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+        let auth = Arc::new(CountingProvider {
+            calls: Arc::clone(&calls),
+        });
+        let client = ApiClient::new(options(server.uri()), auth).unwrap();
+        let response = client
+            .upload_parts(
+                "org-1",
+                &[UploadPartsRequest {
+                    upload_id: "upload-1".to_string(),
+                    part_numbers: vec![1],
+                }],
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.missing_upload_ids, vec!["upload-1"]);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
@@ -877,6 +1467,30 @@ mod tests {
             serde_json::json!({ "detail": { "error_type": "RECORDING_CANCELLED" } }),
         );
         assert!(!wrong_status.is_recording_cancelled());
+    }
+
+    #[test]
+    fn only_the_shared_upload_code_marks_a_shared_refusal() {
+        let refused = status_error(
+            403,
+            serde_json::json!({ "detail": { "error_type": "SHARED_UPLOAD_NOT_ALLOWED" } }),
+        );
+        assert!(refused.is_shared_upload_refused());
+
+        // The organisation and role check, and the same words with no code.
+        for body in [
+            serde_json::json!({ "detail": "Insufficient permissions" }),
+            serde_json::json!({
+                "detail": { "error": "User is not authorized to upload shared datasets." }
+            }),
+        ] {
+            assert!(!status_error(403, body).is_shared_upload_refused());
+        }
+        let wrong_status = status_error(
+            409,
+            serde_json::json!({ "detail": { "error_type": "SHARED_UPLOAD_NOT_ALLOWED" } }),
+        );
+        assert!(!wrong_status.is_shared_upload_refused());
     }
 
     #[tokio::test]

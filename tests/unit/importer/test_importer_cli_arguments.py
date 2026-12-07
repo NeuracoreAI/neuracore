@@ -3,6 +3,7 @@ import importlib
 import logging
 
 import pytest
+from neuracore_types import IMPORT_SESSION_LABEL_MAX_LENGTH
 from typer.testing import CliRunner
 
 from neuracore.importer.cli.app import app
@@ -51,6 +52,7 @@ def test_import_command_invokes_run_import_with_defaults(monkeypatch, tmp_path):
     assert called["skip_on_error"] == "episode"
     assert called["suppress_validation_warnings"] is False
     assert called["random_sample"] is None
+    assert called["new_session"] is None
     assert called["storage_limit"] == 5 * 1024**3
 
 
@@ -87,6 +89,8 @@ def test_import_command_propagates_flags(monkeypatch, tmp_path):
             "--no-validation-warnings",
             "--random-sample",
             "3",
+            "--new-session",
+            "retake",
             "--storage-limit",
             "500mb",
         ],
@@ -100,6 +104,7 @@ def test_import_command_propagates_flags(monkeypatch, tmp_path):
     assert captured["skip_on_error"] == "step"
     assert captured["suppress_validation_warnings"] is True
     assert captured["random_sample"] == 3
+    assert captured["new_session"] == "retake"
     assert captured["storage_limit"] == 500 * 1024**2
 
 
@@ -222,7 +227,26 @@ def test_cli_args_validation_valid_args(tmp_path):
         dataset_config=config_path,
         dataset_dir=dataset_dir,
         robot_dir=robot_dir,
+        new_session=None,
     )
 
     # Should not raise any exception
     cli_args_validation(args)
+
+
+@pytest.mark.parametrize("label", ["", "x" * (IMPORT_SESSION_LABEL_MAX_LENGTH + 1)])
+def test_cli_args_validation_rejects_a_new_session_label_out_of_range(tmp_path, label):
+    config_path = tmp_path / "config.yaml"
+    config_path.touch()
+    dataset_dir = tmp_path / "dataset_dir"
+    dataset_dir.mkdir()
+
+    args = argparse.Namespace(
+        dataset_config=config_path,
+        dataset_dir=dataset_dir,
+        robot_dir=None,
+        new_session=label,
+    )
+
+    with pytest.raises(CLIError, match="--new-session must be"):
+        cli_args_validation(args)

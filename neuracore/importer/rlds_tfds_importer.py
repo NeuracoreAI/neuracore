@@ -25,7 +25,6 @@ from neuracore_types.importer.data_config import (
 from neuracore_types.nc_data import DatasetImportConfig
 from neuracore_types.timestamps import MICROSECONDS_PER_SECOND, now_us
 
-import neuracore as nc
 from neuracore.core.robot import JointInfo
 from neuracore.importer.core.base import (
     ImportItem,
@@ -73,6 +72,7 @@ class RLDSAndTFDSDatasetImporterBase(NeuracoreDatasetImporter):
         shared: bool = False,
         debug_target_ee_frame: str | None = None,
         robot_id: str | None = None,
+        new_session_label: str | None = None,
     ):
         """Initialize the RLDS/TFDS dataset importer.
 
@@ -95,7 +95,9 @@ class RLDSAndTFDSDatasetImporterBase(NeuracoreDatasetImporter):
             debug_target_ee_frame: Optional end-effector frame name used
                 to log target joint actions as end-effector target poses
                 for debugging.
-            robot_id: Neuracore robot ID used for instance allocation/cleanup.
+            robot_id: ID of the Neuracore robot the workers record for.
+            new_session_label: Imports into a separate session labelled with
+                this name instead of resuming an earlier import of the items.
         """
         super().__init__(
             dataset_dir=dataset_dir,
@@ -113,6 +115,7 @@ class RLDSAndTFDSDatasetImporterBase(NeuracoreDatasetImporter):
             shared=shared,
             debug_target_ee_frame=debug_target_ee_frame,
             robot_id=robot_id,
+            new_session_label=new_session_label,
         )
         self.dataset_name = input_dataset_name
         self.builder_dir = self._resolve_builder_dir()
@@ -124,6 +127,7 @@ class RLDSAndTFDSDatasetImporterBase(NeuracoreDatasetImporter):
         builder = self._load_builder()
         self.split = self._pick_split(builder)
         self.num_episodes = self._count_episodes(builder, self.split)
+        self.source_episodes = self._list_source_episodes(builder, self.split)
 
         self._builder: tfds.core.DatasetBuilder | None = None
         self._episode_iter = None
@@ -148,8 +152,17 @@ class RLDSAndTFDSDatasetImporterBase(NeuracoreDatasetImporter):
     def build_work_items(self) -> Sequence[ImportItem]:
         """Build work items for the dataset importer."""
         return [
-            ImportItem(index=i, split=str(self.split)) for i in range(self.num_episodes)
+            ImportItem(
+                index=i,
+                split=str(self.split),
+                metadata={"source_split": source_split, "source_index": source_index},
+            )
+            for i, (source_split, source_index) in enumerate(self.source_episodes)
         ]
+
+    def item_key(self, item: ImportItem) -> str:
+        """Key an item by its concrete split and its position in that split."""
+        return f"{item.metadata['source_split']}/{item.metadata['source_index']}"
 
     def prepare_worker(
         self, worker_id: int, chunk: Sequence[ImportItem] | None = None
@@ -158,7 +171,7 @@ class RLDSAndTFDSDatasetImporterBase(NeuracoreDatasetImporter):
         super().prepare_worker(worker_id, chunk)
         self._builder = self._load_builder()
 
-        sliced_split = self._build_sliced_split(chunk, self._builder)
+        sliced_split = self._build_sliced_split(chunk)
         self.logger.info(
             "[worker %s] Loading split=%s from %s",
             worker_id,
@@ -169,43 +182,32 @@ class RLDSAndTFDSDatasetImporterBase(NeuracoreDatasetImporter):
         dataset = self._load_dataset(self._builder, sliced_split)
         self._episode_iter = iter(dataset)
 
-    def _build_sliced_split(
-        self,
-        chunk: Sequence[ImportItem] | None,
-        builder: tfds.core.DatasetBuilder,
-    ) -> str:
-        """Build a TFDS split string that selects only this worker's range.
+    def _build_sliced_split(self, chunk: Sequence[ImportItem] | None) -> str:
+        """Build a TFDS split string that selects exactly this worker's episodes.
 
         Uses TFDS split slicing (e.g. ``"train[300:400]"``) so the reader
         can seek directly to the relevant shard offsets instead of reading
-        and discarding skipped episodes.
-
-        For the ``all`` pseudo-split, enumerates the concrete split names
-        from the builder info, maps the absolute ``[start, end)`` range
-        onto per-split slices, and joins them with ``+``.
+        and discarding skipped episodes. A resumed import leaves gaps in a
+        chunk, so each contiguous run of episodes within a concrete split
+        gets its own slice, and the slices are joined with ``+`` in chunk
+        order so the reader yields the episodes in the order of the chunk.
         """
         if not chunk:
             return str(self.split)
 
-        start = chunk[0].index
-        end = start + len(chunk)
-
-        if str(self.split).lower() != "all" and self.split != tfds.Split.ALL:
-            return f"{self.split}[{start}:{end}]"
-
         parts: list[str] = []
-        offset = 0
-        for name, info in builder.info.splits.items():
-            split_len = int(info.num_examples)
-            split_end = offset + split_len
-            if start < split_end and end > offset:
-                lo = max(start - offset, 0)
-                hi = min(end - offset, split_len)
-                parts.append(f"{name}[{lo}:{hi}]")
-            offset = split_end
-
-        if not parts:
-            return str(self.split)
+        run_split: str | None = None
+        run_start = run_end = 0
+        for item in chunk:
+            source_split = item.metadata["source_split"]
+            source_index = item.metadata["source_index"]
+            if source_split == run_split and source_index == run_end:
+                run_end += 1
+                continue
+            if run_split is not None:
+                parts.append(f"{run_split}[{run_start}:{run_end}]")
+            run_split, run_start, run_end = source_split, source_index, source_index + 1
+        parts.append(f"{run_split}[{run_start}:{run_end}]")
         return "+".join(parts)
 
     def import_item(self, item: ImportItem) -> None:
@@ -226,11 +228,7 @@ class RLDSAndTFDSDatasetImporterBase(NeuracoreDatasetImporter):
         base_us = now_us()
         recording_stop_us = base_us
         if not self.dry_run:
-            nc.start_recording(
-                robot_name=self.robot_name,
-                instance=self.robot_instance(self._worker_id),
-                timestamp=base_us / MICROSECONDS_PER_SECOND,
-            )
+            self._start_recording(item, base_us / MICROSECONDS_PER_SECOND)
         episode_label = (
             f"{item.split or 'episode'} #{item.index}"
             if item.split is not None
@@ -250,7 +248,9 @@ class RLDSAndTFDSDatasetImporterBase(NeuracoreDatasetImporter):
         self._emit_progress(
             item.index, step=0, total_steps=total_steps, episode_label=episode_label
         )
+        step_count = 0
         for idx, step in enumerate(steps, start=1):
+            step_count = idx
             self._reset_step_state()
             timestamp_us = self._step_timestamp_us(base_us, idx, self.frequency)
             recording_stop_us = self._step_timestamp_us(
@@ -268,13 +268,11 @@ class RLDSAndTFDSDatasetImporterBase(NeuracoreDatasetImporter):
                 total_steps=total_steps,
                 episode_label=episode_label,
             )
+        if step_count == 0:
+            # An empty recording would still count as the episode being saved.
+            raise ImportError(f"Episode {episode_label} has no steps.")
         if not self.dry_run:
-            nc.stop_recording(
-                robot_name=self.robot_name,
-                instance=self.robot_instance(self._worker_id),
-                wait=True,
-                timestamp=recording_stop_us / MICROSECONDS_PER_SECOND,
-            )
+            self._stop_recording(recording_stop_us / MICROSECONDS_PER_SECOND)
         self.logger.info("[%s] Completed %s", worker_label, episode_label)
 
     def _handle_step_error(
@@ -375,6 +373,23 @@ class RLDSAndTFDSDatasetImporterBase(NeuracoreDatasetImporter):
                 f"'{self.builder_dir}'."
             )
         return tfds.Split.ALL
+
+    @staticmethod
+    def _list_source_episodes(
+        builder: tfds.core.DatasetBuilder, split: tfds.typing.SplitArg
+    ) -> list[tuple[str, int]]:
+        """List each episode's concrete split and index within that split."""
+        if split == tfds.Split.ALL or str(split).lower() == "all":
+            return [
+                (str(name), index)
+                for name, info in builder.info.splits.items()
+                for index in range(int(info.num_examples))
+            ]
+        try:
+            split_info = builder.info.splits[split]
+        except KeyError:
+            split_info = builder.info.splits[str(split)]
+        return [(str(split), index) for index in range(int(split_info.num_examples))]
 
     def _count_episodes(
         self, builder: tfds.core.DatasetBuilder, split: tfds.typing.SplitArg
@@ -586,6 +601,7 @@ class RLDSDatasetImporter(RLDSAndTFDSDatasetImporterBase):
         shared: bool = False,
         debug_target_ee_frame: str | None = None,
         robot_id: str | None = None,
+        new_session_label: str | None = None,
     ):
         """Initialize the RLDS/TFDS dataset importer.
 
@@ -608,7 +624,9 @@ class RLDSDatasetImporter(RLDSAndTFDSDatasetImporterBase):
             debug_target_ee_frame: Optional end-effector frame name used
                 to log target joint actions as end-effector target poses
                 for debugging.
-            robot_id: Neuracore robot ID used for instance allocation/cleanup.
+            robot_id: ID of the Neuracore robot the workers record for.
+            new_session_label: Imports into a separate session labelled with
+                this name instead of resuming an earlier import of the items.
         """
         super().__init__(
             input_dataset_name=input_dataset_name,
@@ -627,6 +645,7 @@ class RLDSDatasetImporter(RLDSAndTFDSDatasetImporterBase):
             shared=shared,
             debug_target_ee_frame=debug_target_ee_frame,
             robot_id=robot_id,
+            new_session_label=new_session_label,
         )
 
 
