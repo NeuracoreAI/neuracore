@@ -26,6 +26,7 @@ from neuracore.core.utils.embodiment_description_utils import (
 )
 from neuracore.core.utils.http_errors import extract_error_detail
 from neuracore.core.utils.http_session import thread_local_session
+from neuracore.core.utils.synthesized_done import validate_synthesize_done_tail_s
 from neuracore.core.utils.training_input_args_validation import (
     _get_data_types_for_algorithms,
     get_algorithm_id,
@@ -160,6 +161,7 @@ def start_training_run(
     max_delay_s: float = sys.float_info.max,
     allow_duplicates: bool = True,
     trim_no_movement_at_start_threshold: float | None = None,
+    synthesize_done_tail_s: float | None = None,
     name_auto_increment: bool = False,
     disk_size_gb: int = 500,
     resume_from_job_id: str | None = None,
@@ -182,6 +184,11 @@ def start_training_run(
         trim_no_movement_at_start_threshold: If set, drop frames at the start of
             each episode while every joint position stays within this threshold
             of its value in the first frame. None keeps every frame.
+        synthesize_done_tail_s: If set, recordings that never logged DONE get
+            a done flag made up by the server before synchronization: done for
+            their last this many seconds, not done before. Lets a model with a
+            DONE output train on such datasets. Must cover at least 2 frames
+            at ``frequency``.
         name_auto_increment: If True and a job with this name already exists, use
             name_1, name_2, ... instead of failing or duplicating the name.
         disk_size_gb: Disk size in GB for the training VM (default: 500).
@@ -241,6 +248,7 @@ def start_training_run(
             f"{disk_size_gb} GB. Please increase disk_size_gb."
         )
 
+    validate_synthesize_done_tail_s(synthesize_done_tail_s, frequency)
     validate_training_params(
         dataset,
         dataset_name,
@@ -249,6 +257,7 @@ def start_training_run(
         output_cross_embodiment_description or {},
         supported_input_data_types,
         supported_output_data_types,
+        synthesize_done=synthesize_done_tail_s is not None,
     )
 
     data = TrainingJobRequest(
@@ -264,6 +273,7 @@ def start_training_run(
             max_delay_s=max_delay_s,
             allow_duplicates=allow_duplicates,
             trim_no_movement_at_start_threshold=trim_no_movement_at_start_threshold,
+            synthesize_done_tail_s=synthesize_done_tail_s,
             cross_embodiment_union=merge_cross_embodiment_description(
                 input_cross_embodiment_description, output_cross_embodiment_description
             ),

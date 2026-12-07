@@ -129,6 +129,7 @@ class Recording:
         allow_duplicates: bool = True,
         trim_start_end: bool = True,
         trim_no_movement_at_start_threshold: float | None = None,
+        synthesize_done_tail_s: float | None = None,
     ) -> SynchronizedRecording:
         """Synchronize the episode with specified frequency and data types.
 
@@ -145,6 +146,9 @@ class Recording:
                 start of the episode while every joint position stays within
                 this threshold of its value in the first frame. None keeps
                 every frame.
+            synthesize_done_tail_s: If set and the recording never logged DONE,
+                the server makes up a done flag before synchronization: done
+                for the recording's last this many seconds, not done before.
 
         Raises:
             SynchronizationError: If synchronization fails.
@@ -163,7 +167,10 @@ class Recording:
                     "Invalid data types provided. "
                     "All items must be DataType enum values."
                 )
-            if not set(data_types).issubset(set(self.dataset.data_types)):
+            available_data_types = set(self.dataset.data_types)
+            if synthesize_done_tail_s is not None:
+                available_data_types.add(DataType.DONE)
+            if not set(data_types).issubset(available_data_types):
                 raise SynchronizationError(
                     "Invalid data type requested for synchronization"
                 )
@@ -183,6 +190,7 @@ class Recording:
                 trim_no_movement_at_start_threshold=(
                     trim_no_movement_at_start_threshold
                 ),
+                synthesize_done_tail_s=synthesize_done_tail_s,
             ),
         )
 

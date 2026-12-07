@@ -13,6 +13,7 @@ from omegaconf import DictConfig
 
 from neuracore.core.data.dataset import Dataset, EmbodimentDescription
 from neuracore.core.utils.embodiment_description_utils import is_robot_id
+from neuracore.core.utils.synthesized_done import with_synthesized_done
 
 
 def _validate_per_recording_data_types(
@@ -68,6 +69,7 @@ def _validate_cross_embodiment_description(
     cross_embodiment_description: CrossEmbodimentDescription,
     supported_data_types: set[DataType],
     description_kind: str,
+    synthesize_done: bool = False,
 ) -> None:
     """Validate a cross-embodiment description against dataset and algorithm limits.
 
@@ -83,6 +85,8 @@ def _validate_cross_embodiment_description(
             description.
         description_kind: Label describing the description being validated, such as
             ``"input"`` or ``"output"``.
+        synthesize_done: Whether recordings that never logged DONE get a done
+            flag made up during synchronization.
 
     Raises:
         AssertionError: If a key in ``cross_embodiment_description`` is not a valid
@@ -96,6 +100,7 @@ def _validate_cross_embodiment_description(
         dataset_name=dataset_name,
         cross_embodiment_description=cross_embodiment_description,
         description_kind=description_kind,
+        synthesize_done=synthesize_done,
     )
     _validate_cross_embodiment_description_against_algorithm(
         algorithm_name=algorithm_name,
@@ -110,16 +115,26 @@ def _validate_cross_embodiment_description_against_dataset(
     dataset_name: str,
     cross_embodiment_description: CrossEmbodimentDescription,
     description_kind: str,
+    synthesize_done: bool = False,
 ) -> None:
-    """Validate description robot IDs, types, and values against dataset metadata."""
+    """Validate description robot IDs, types, and values against dataset metadata.
+
+    With ``synthesize_done``, DONE counts as present for every robot, under the
+    sensor name the synthesized done flag has.
+    """
+    available_data_types = set(dataset.data_types)
+    if synthesize_done:
+        available_data_types.add(DataType.DONE)
     for robot_id, robot_data in cross_embodiment_description.items():
         assert is_robot_id(robot_id), f"Expected robot_id format for {robot_id}"
         dataset_embodiment: EmbodimentDescription = (
             dataset.get_full_embodiment_description(robot_id)
         )
+        if synthesize_done:
+            dataset_embodiment = with_synthesized_done(dataset_embodiment)
 
         for data_type, data_value in robot_data.items():
-            if data_type not in dataset.data_types:
+            if data_type not in available_data_types:
                 raise ValueError(
                     f"{description_kind} data type {data_type} is not present in "
                     f"dataset {dataset_name}. Please check the dataset contents."
@@ -252,6 +267,7 @@ def validate_training_params(
     output_cross_embodiment_description: CrossEmbodimentDescription,
     supported_input_data_types: set[DataType],
     supported_output_data_types: set[DataType],
+    synthesize_done: bool = False,
 ) -> None:
     """Validate all training parameters.
 
@@ -273,6 +289,8 @@ def validate_training_params(
             keyed by robot ID.
         supported_input_data_types: Supported input data types.
         supported_output_data_types: Supported output data types.
+        synthesize_done: Whether recordings that never logged DONE get a done
+            flag made up during synchronization, so DONE counts as present.
 
     Raises:
         ValueError: If any validation check fails.
@@ -293,6 +311,7 @@ def validate_training_params(
         cross_embodiment_description=input_cross_embodiment_description,
         supported_data_types=supported_input_data_types,
         description_kind="input",
+        synthesize_done=synthesize_done,
     )
 
     _validate_cross_embodiment_description(
@@ -302,4 +321,5 @@ def validate_training_params(
         cross_embodiment_description=output_cross_embodiment_description,
         supported_data_types=supported_output_data_types,
         description_kind="output",
+        synthesize_done=synthesize_done,
     )

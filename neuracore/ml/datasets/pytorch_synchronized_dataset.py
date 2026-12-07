@@ -293,17 +293,28 @@ class PytorchSynchronizedDataset(PytorchNeuracoreDataset):
         Raises:
             ValueError: If robot IDs or data types are missing from the dataset.
         """
+        # A done flag the server synthesized is in the synchronized data but not
+        # in the raw dataset's data types.
+        synchronization_details = getattr(
+            synchronized_dataset, "synchronization_details", None
+        )
+        synthesize_done = isinstance(
+            getattr(synchronization_details, "synthesize_done_tail_s", None),
+            (int, float),
+        )
         _validate_cross_embodiment_description_against_dataset(
             dataset=synchronized_dataset.dataset,
             dataset_name=f"synchronized dataset {synchronized_dataset.id}",
             cross_embodiment_description=input_cross_embodiment_description,
             description_kind="Input",
+            synthesize_done=synthesize_done,
         )
         _validate_cross_embodiment_description_against_dataset(
             dataset=synchronized_dataset.dataset,
             dataset_name=f"synchronized dataset {synchronized_dataset.id}",
             cross_embodiment_description=output_cross_embodiment_description,
             description_kind="Output",
+            synthesize_done=synthesize_done,
         )
 
     def _get_sample_to_episode_mapping(

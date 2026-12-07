@@ -797,6 +797,7 @@ class Dataset:
         trim_start_end: bool = True,
         trim_no_movement_at_start_threshold: float | None = None,
         cross_embodiment_union: CrossEmbodimentUnion | None = None,
+        synthesize_done_tail_s: float | None = None,
     ) -> SynchronizedDatasetModel:
         """Synchronize the dataset with specified frequency and data types.
 
@@ -813,6 +814,10 @@ class Dataset:
                 start of each episode while every joint position stays within
                 this threshold of its value in the first frame. None keeps
                 every frame.
+            synthesize_done_tail_s: If set, recordings that never logged DONE
+                get a done flag made up by the server before synchronization:
+                done for their last this many seconds, not done before.
+                Recordings that logged DONE are unchanged.
 
         Returns:
             SynchronizedDataset instance containing synchronized data.
@@ -835,6 +840,7 @@ class Dataset:
                     trim_no_movement_at_start_threshold=(
                         trim_no_movement_at_start_threshold
                     ),
+                    synthesize_done_tail_s=synthesize_done_tail_s,
                     cross_embodiment_union=cross_embodiment_union,
                 ),
             ).model_dump(mode="json"),
@@ -872,6 +878,7 @@ class Dataset:
         allow_duplicates: bool = True,
         trim_start_end: bool = True,
         trim_no_movement_at_start_threshold: float | None = None,
+        synthesize_done_tail_s: float | None = None,
         synchronization_progress_reporter: Callable[[int, int], None] | None = None,
         download_progress_reporter: Callable[[int, int], None] | None = None,
     ) -> SynchronizedDataset:
@@ -893,6 +900,10 @@ class Dataset:
                 start of each episode while every joint position stays within
                 this threshold of its value in the first frame. None keeps
                 every frame.
+            synthesize_done_tail_s: If set, recordings that never logged DONE
+                get a done flag made up by the server before synchronization:
+                done for their last this many seconds, not done before.
+                Recordings that logged DONE are unchanged.
             synchronization_progress_reporter: Optional callback ``(done, total)``
                 invoked while waiting for recordings to synchronize.
             download_progress_reporter: Optional callback ``(done, total)``
@@ -911,6 +922,7 @@ class Dataset:
             allow_duplicates=allow_duplicates,
             trim_start_end=trim_start_end,
             trim_no_movement_at_start_threshold=trim_no_movement_at_start_threshold,
+            synthesize_done_tail_s=synthesize_done_tail_s,
             cross_embodiment_union=cross_embodiment_union,
         )
 
@@ -955,6 +967,7 @@ class Dataset:
             allow_duplicates=allow_duplicates,
             trim_start_end=trim_start_end,
             trim_no_movement_at_start_threshold=trim_no_movement_at_start_threshold,
+            synthesize_done_tail_s=synthesize_done_tail_s,
             download_progress_reporter=download_progress_reporter,
         )
 

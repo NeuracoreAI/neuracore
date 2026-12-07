@@ -58,6 +58,7 @@ class SynchronizedDataset:
         allow_duplicates: bool = True,
         trim_start_end: bool = True,
         trim_no_movement_at_start_threshold: float | None = None,
+        synthesize_done_tail_s: float | None = None,
         synced_recording_cache: dict[int, SynchronizedRecording] | None = None,
         download_progress_reporter: Callable[[int, int], None] | None = None,
     ):
@@ -81,6 +82,9 @@ class SynchronizedDataset:
             trim_no_movement_at_start_threshold: The joint movement threshold
                 the dataset was synchronized with, below which leading frames
                 were dropped, or None if no such trimming was applied.
+            synthesize_done_tail_s: The done tail the dataset was synchronized
+                with for recordings that never logged DONE, or None if the done
+                flag was not synthesized.
             synced_recording_cache: Already-fetched synced recordings keyed by
                 index, used when slicing to avoid re-fetching data the parent
                 dataset already loaded.
@@ -98,6 +102,7 @@ class SynchronizedDataset:
             allow_duplicates=allow_duplicates,
             trim_start_end=trim_start_end,
             trim_no_movement_at_start_threshold=(trim_no_movement_at_start_threshold),
+            synthesize_done_tail_s=synthesize_done_tail_s,
         )
         self._prefetch_videos = prefetch_videos
         self._max_prefetch_decode_workers = max_prefetch_decode_workers
@@ -227,6 +232,9 @@ class SynchronizedDataset:
                 trim_start_end=self.synchronization_details.trim_start_end,
                 trim_no_movement_at_start_threshold=(
                     self.synchronization_details.trim_no_movement_at_start_threshold
+                ),
+                synthesize_done_tail_s=(
+                    self.synchronization_details.synthesize_done_tail_s
                 ),
                 synced_recording_cache=sliced_cache,
             )

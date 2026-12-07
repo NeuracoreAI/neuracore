@@ -18,6 +18,10 @@ from neuracore.core.utils.embodiment_description_utils import (
     convert_cross_embodiment_description_names_to_ids,
     is_robot_id,
 )
+from neuracore.core.utils.synthesized_done import (
+    validate_synthesize_done_tail_s,
+    with_synthesized_done,
+)
 from neuracore.core.utils.training_input_args_validation import (
     _get_data_types_for_algorithms,
     get_algorithm_id,
@@ -343,8 +347,13 @@ def _resolve_algorithm_name_and_supported_data_types(
 def build_cross_embodiment_description_from_data_types(
     data_types_cfg: list[str],
     dataset: Dataset,
+    synthesize_done: bool = False,
 ) -> CrossEmbodimentDescription:
-    """Construct a cross-embodiment description from data types and dataset specs."""
+    """Construct a cross-embodiment description from data types and dataset specs.
+
+    With ``synthesize_done``, every robot has DONE under the name the
+    synthesized done flag has, whether or not its recordings logged it.
+    """
     data_types = [DataType(data_type) for data_type in data_types_cfg]
     robot_ids = dataset.robot_ids
     robot_names = (
@@ -358,6 +367,10 @@ def build_cross_embodiment_description_from_data_types(
         robot_full_embodiment_description = dataset.get_full_embodiment_description(
             robot_id
         )
+        if synthesize_done:
+            robot_full_embodiment_description = with_synthesized_done(
+                robot_full_embodiment_description
+            )
         robot_name = robot_names[robot_id] if is_robot_id(robot_id) else robot_id
         cross_embodiment_description[robot_name] = {
             data_type: dict(robot_full_embodiment_description.get(data_type, {}))
@@ -397,6 +410,7 @@ def _resolve_cross_embodiment_description(
     data_types_cfg: list[str],
     dataset: Dataset,
     field_name: str,
+    synthesize_done: bool = False,
 ) -> CrossEmbodimentDescription:
     """Resolve an explicit cross-embodiment config or build one from data types."""
     if _is_provided(cross_embodiment_description_cfg):
@@ -406,6 +420,7 @@ def _resolve_cross_embodiment_description(
     return build_cross_embodiment_description_from_data_types(
         data_types_cfg=data_types_cfg,
         dataset=dataset,
+        synthesize_done=synthesize_done,
     )
 
 
@@ -456,17 +471,23 @@ def resolve_to_complete_config(
             _resolve_algorithm_name_and_supported_data_types(cfg, algorithms_jsons)
         )
 
+    synthesize_done_tail_s = cfg.get("synthesize_done_tail_s")
+    validate_synthesize_done_tail_s(synthesize_done_tail_s, cfg.get("frequency") or 0)
+    synthesize_done = synthesize_done_tail_s is not None
+
     cfg.input_cross_embodiment_description = _resolve_cross_embodiment_description(
         cross_embodiment_description_cfg=cfg.input_cross_embodiment_description,
         data_types_cfg=cfg.input_data_types,
         dataset=dataset,
         field_name="input_cross_embodiment_description",
+        synthesize_done=synthesize_done,
     )
     cfg.output_cross_embodiment_description = _resolve_cross_embodiment_description(
         cross_embodiment_description_cfg=cfg.output_cross_embodiment_description,
         data_types_cfg=cfg.output_data_types,
         dataset=dataset,
         field_name="output_cross_embodiment_description",
+        synthesize_done=synthesize_done,
     )
 
     input_cross_embodiment_description = (
@@ -490,6 +511,7 @@ def resolve_to_complete_config(
         output_cross_embodiment_description=output_cross_embodiment_description,
         supported_input_data_types=supported_input_data_types,
         supported_output_data_types=supported_output_data_types,
+        synthesize_done=synthesize_done,
     )
 
     return cfg

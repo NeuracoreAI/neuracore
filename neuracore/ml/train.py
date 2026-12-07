@@ -190,6 +190,7 @@ def _save_local_training_metadata(
             "trim_no_movement_at_start_threshold": getattr(
                 cfg, "trim_no_movement_at_start_threshold", None
             ),
+            "synthesize_done_tail_s": getattr(cfg, "synthesize_done_tail_s", None),
             "cross_embodiment_union": _serialize_cross_embodiment_union(
                 cross_embodiment_union
             ),
@@ -837,6 +838,7 @@ def _main(cfg: DictConfig) -> None:
             trim_no_movement_at_start_threshold=getattr(
                 cfg, "trim_no_movement_at_start_threshold", None
             ),
+            synthesize_done_tail_s=getattr(cfg, "synthesize_done_tail_s", None),
             synchronization_progress_reporter=_report_sync_progress,
             download_progress_reporter=_report_download_progress,
         )

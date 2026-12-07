@@ -903,6 +903,79 @@ class TestTrainingConfigMerge:
             }
         }
 
+    @staticmethod
+    def _patch_algorithm_lookup(monkeypatch) -> Mock:
+        monkeypatch.setattr(
+            "neuracore.ml.utils.training_config.get_algorithm",
+            Mock(
+                return_value={
+                    "id": "test-algorithm-id",
+                    "name": "TestAlgorithm",
+                    "supported_input_data_types": [DataType.JOINT_POSITIONS],
+                    "supported_output_data_types": [DataType.DONE],
+                }
+            ),
+        )
+        monkeypatch.setattr(
+            "neuracore.ml.utils.training_config.get_algorithm_name",
+            Mock(return_value="TestAlgorithm"),
+        )
+        validate = Mock()
+        monkeypatch.setattr(
+            "neuracore.ml.utils.training_config.validate_training_params", validate
+        )
+        monkeypatch.setattr(
+            "neuracore.ml.utils.training_config.convert_cross_embodiment_description_names_to_ids",
+            Mock(side_effect=lambda x: x),
+        )
+        return validate
+
+    @staticmethod
+    def _dataset_without_done() -> Mock:
+        dataset = Mock(id="dataset-id")
+        dataset.name = "test-dataset"
+        dataset.robot_ids = ["robot-id-1"]
+        dataset.get_full_embodiment_description.return_value = {
+            DataType.JOINT_POSITIONS: {0: "joint_1"},
+        }
+        return dataset
+
+    def test_complete_config_adds_a_synthesized_done_output(self, monkeypatch):
+        validate = self._patch_algorithm_lookup(monkeypatch)
+
+        cfg = resolve_to_complete_config(
+            OmegaConf.create({
+                "algorithm_id": "test-algorithm-id",
+                "dataset_id": "dataset-id",
+                "frequency": 10,
+                "synthesize_done_tail_s": 0.5,
+                "input_data_types": ["JOINT_POSITIONS"],
+                "output_data_types": ["DONE"],
+            }),
+            dataset=self._dataset_without_done(),
+        )
+
+        assert OmegaConf.to_container(cfg.output_cross_embodiment_description) == {
+            "robot-id-1": {"DONE": {0: "done"}}
+        }
+        assert validate.call_args.kwargs["synthesize_done"] is True
+
+    def test_complete_config_rejects_a_done_tail_under_two_frames(self, monkeypatch):
+        self._patch_algorithm_lookup(monkeypatch)
+
+        with pytest.raises(ValueError, match="fewer than 2 frames"):
+            resolve_to_complete_config(
+                OmegaConf.create({
+                    "algorithm_id": "test-algorithm-id",
+                    "dataset_id": "dataset-id",
+                    "frequency": 10,
+                    "synthesize_done_tail_s": 0.1,
+                    "input_data_types": ["JOINT_POSITIONS"],
+                    "output_data_types": ["DONE"],
+                }),
+                dataset=self._dataset_without_done(),
+            )
+
 
 class TestRaiseOpenFileLimit:
     @pytest.fixture

@@ -1297,6 +1297,25 @@ class TestDatasetSynchronization:
             TEST_ROBOT_ID: cross_embodiment_union[TEST_ROBOT_ID]
         }
 
+    def test_synchronize_sends_synthesize_done_tail_s(
+        self, mock_data_requests, dataset_dict, recordings_list
+    ):
+        """The done tail is sent with the sync request and kept on the result."""
+        nc.login("test_api_key")
+        dataset = Dataset(**dataset_dict, recordings=recordings_list)
+
+        synced = dataset.synchronize(frequency=30, synthesize_done_tail_s=0.5)
+
+        sync_request = next(
+            request
+            for request in mock_data_requests.request_history
+            if request.path.endswith("/synchronize/synchronize-dataset")
+        )
+        details = sync_request.json()["synchronization_details"]
+        assert details["synthesize_done_tail_s"] == 0.5
+        assert synced.synchronization_details.synthesize_done_tail_s == 0.5
+        assert synced[0:1].synchronization_details.synthesize_done_tail_s == 0.5
+
     def test_synchronize_polls_until_complete(
         self,
         mock_data_requests,

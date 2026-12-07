@@ -297,3 +297,54 @@ def test_validate_training_params_raises_when_no_input_types():
             supported_input_data_types=set(),
             supported_output_data_types=set(),
         )
+
+
+def _dataset_without_done(dataset: Dataset) -> Dataset:
+    dataset.data_types = [DataType.JOINT_POSITIONS]
+    dataset.get_full_embodiment_description = MagicMock(
+        return_value={DataType.JOINT_POSITIONS: _indexed_names("joint1")}
+    )
+    return dataset
+
+
+def test_done_output_is_rejected_when_the_dataset_never_logged_it(dataset: Dataset):
+    with pytest.raises(ValueError, match="not present in dataset"):
+        _validate_cross_embodiment_description(
+            dataset=_dataset_without_done(dataset),
+            dataset_name="test-dataset",
+            algorithm_name="test-algorithm",
+            cross_embodiment_description={
+                TEST_ROBOT_ID: {DataType.DONE: _indexed_names("done")}
+            },
+            supported_data_types={DataType.DONE},
+            description_kind="output",
+        )
+
+
+def test_done_output_is_accepted_when_it_is_synthesized(dataset: Dataset):
+    _validate_cross_embodiment_description(
+        dataset=_dataset_without_done(dataset),
+        dataset_name="test-dataset",
+        algorithm_name="test-algorithm",
+        cross_embodiment_description={
+            TEST_ROBOT_ID: {DataType.DONE: _indexed_names("done")}
+        },
+        supported_data_types={DataType.DONE},
+        description_kind="output",
+        synthesize_done=True,
+    )
+
+
+def test_synthesized_done_only_has_the_done_sensor_name(dataset: Dataset):
+    with pytest.raises(ValueError, match="data values .* not present in dataset"):
+        _validate_cross_embodiment_description(
+            dataset=_dataset_without_done(dataset),
+            dataset_name="test-dataset",
+            algorithm_name="test-algorithm",
+            cross_embodiment_description={
+                TEST_ROBOT_ID: {DataType.DONE: _indexed_names("episode_done")}
+            },
+            supported_data_types={DataType.DONE},
+            description_kind="output",
+            synthesize_done=True,
+        )
