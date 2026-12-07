@@ -364,13 +364,15 @@ fn log_json(
     Ok(())
 }
 
-/// Drain the data publisher, then publish one `StopRecording`.
+/// Stamp the window's upper bound, drain the data publisher, then publish one
+/// `StopRecording`.
 ///
-/// Two barriers, in order: the data publisher's queue is drained first, so the
-/// recording's joint/JSON tail is on the wire before the window's upper bound
-/// is stamped, and only then is the stop published. The writer's tail video
-/// chunks are *not* sealed here — [`flush_source`] does that, and every caller
-/// must invoke it straight after this call.
+/// The bound is stamped when the stop is asked for, before the drain, so a
+/// slow drain (a daemon too busy to read) cannot pull data logged after this
+/// call into the recording. The drain then puts the recording's joint/JSON
+/// tail on the wire, and only then is the stop published. The writer's tail
+/// video chunks are *not* sealed here — [`flush_source`] does that, and every
+/// caller must invoke it straight after this call.
 ///
 /// The stop goes out BEFORE the writer flush barrier because it shares the
 /// calling thread's publisher with `StartRecording`: sending it first is what
@@ -379,7 +381,7 @@ fn log_json(
 /// holdback and the `SourceFlushed` marker.
 ///
 /// The producer stamps the window's upper bound on the publish clock here
-/// (`publish_timestamp_ns`, always wall-clock now at the send), so the whole
+/// (`publish_timestamp_ns`, wall-clock now on entry), so the whole
 /// publish clock is owned by the producer (consistent with the data
 /// envelopes). The recording's *capture* stop time (`timestamp_us` when
 /// supplied, else the publish time) is separate: it is stored as the row's
@@ -395,29 +397,26 @@ fn stop_recording(
 ) -> PyResult<()> {
     let source = &source.0;
     py.detach(|| -> PyResult<()> {
-        // Drain the data publisher before stamping the window's upper bound.
         // `log_joint_*` / `log_json` only hand their envelope to the background
         // publisher thread's unbounded queue, which nothing drains at process
-        // exit — so the recording's samples are only durable once this returns.
-        // Draining before the stop (rather than after) also puts them ahead of
-        // it on the wire, so they never depend on the daemon's closing-window
-        // retention to be routed.
+        // exit — so the recording's samples are only durable once the drain
+        // returns. Draining before the stop (rather than after) also puts them
+        // ahead of it on the wire, so they never depend on the daemon's
+        // closing-window retention to be routed.
         //
         // Ordering with the stop below is unaffected: data rides the background
         // publisher's port, while `StartRecording`/`StopRecording` share the
         // calling thread's own publisher and stay in program order on it.
-        flush_published_data();
-        let publish_timestamp_ns = now_ns();
+        let publish_timestamp_ns = stamp_stop_bound_then_drain(flush_published_data);
         // Caller-supplied capture time, mirroring the `log_*` timestamp default
         // (publish clock when omitted). Decoupled from the window boundary.
         let capture_timestamp_us =
             timestamp_us.unwrap_or(publish_timestamp_ns / NANOSECONDS_PER_MICROSECOND);
         // Publish `StopRecording` FIRST, from THIS (the calling) thread's
-        // publisher — the same port as `StartRecording` — stamping the window's
-        // upper bound at the actual send. Publishing before the (possibly slow)
-        // flush barrier keeps consecutive recordings' start/stop boundaries
-        // strictly ordered: the stop can never be reordered behind the next
-        // recording's `StartRecording` on this thread.
+        // publisher — the same port as `StartRecording`. Publishing before the
+        // (possibly slow) flush barrier keeps consecutive recordings' start/stop
+        // boundaries strictly ordered: the stop can never be reordered behind
+        // the next recording's `StartRecording` on this thread.
         publish(&Envelope::StopRecording {
             source: source.clone(),
             publish_timestamp_ns,
@@ -429,6 +428,13 @@ fn stop_recording(
         // in between, rather than after a backlog-length barrier.
         Ok(())
     })
+}
+
+/// Stamp a recording's stop bound, then run `drain_queued_data`; returns the stamp.
+fn stamp_stop_bound_then_drain(drain_queued_data: impl FnOnce() -> bool) -> i64 {
+    let stop_bound_ns = now_ns();
+    drain_queued_data();
+    stop_bound_ns
 }
 
 /// Run the writer's stop barrier for a source: drain every frame still queued
@@ -1125,5 +1131,21 @@ mod tests {
             let error = parse_frame_dtype(data_type, dtype, Some(1e-3)).unwrap_err();
             assert!(error.contains("incompatible"), "unexpected error: {error}");
         }
+    }
+
+    #[test]
+    fn stop_bound_is_stamped_before_a_slow_drain_starts() {
+        // A daemon too busy to read makes the drain slow; data logged
+        // meanwhile must fall after the bound, not inside the recording.
+        let mut drain_started_ns = 0;
+        let stop_bound_ns = stamp_stop_bound_then_drain(|| {
+            drain_started_ns = now_ns();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            true
+        });
+        assert!(
+            stop_bound_ns <= drain_started_ns,
+            "stop bound {stop_bound_ns} was stamped after the drain began at {drain_started_ns}"
+        );
     }
 }
