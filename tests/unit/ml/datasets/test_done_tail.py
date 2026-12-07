@@ -22,6 +22,7 @@ from neuracore.core.data.synced_recording import SynchronizedRecording
 from neuracore.ml.datasets import pytorch_synchronized_dataset as psd
 from neuracore.ml.datasets.done_tail import (
     DONE_SENSOR_NAME,
+    MIN_DONE_TAIL_FRAMES,
     DoneTailDataset,
     DoneTailRecording,
     add_done_to_cross_embodiment_description,
@@ -178,10 +179,22 @@ def _velocity(sync_point: SynchronizedPoint) -> float:
 class TestDoneTailLength:
     @pytest.mark.parametrize(
         ("tail_s", "frequency", "expected"),
-        [(0.5, 10, 5), (0.5, 30, 15), (0.01, 10, 1), (0.26, 10, 3)],
+        [(0.5, 10, 5), (0.5, 30, 15), (0.01, 10, 2), (0.26, 10, 3)],
     )
     def test_rounds_to_whole_frames(self, tail_s, frequency, expected):
         assert done_tail_length(tail_s, frequency) == expected
+
+    def test_short_tail_keeps_a_done_frame_training_can_sample(self):
+        # Training samples timesteps 0 .. length - 2, so the last frame is
+        # never a current-step target. A short tail must still leave a done
+        # frame before it.
+        real_frames = 10
+        tail = done_tail_length(0.01, 10)
+        last_sampled = real_frames + tail - 2
+        first_done = real_frames
+
+        assert tail == MIN_DONE_TAIL_FRAMES
+        assert last_sampled >= first_done
 
     @pytest.mark.parametrize(("tail_s", "frequency"), [(0, 10), (-1, 10), (0.5, 0)])
     def test_rejects_non_positive_values(self, tail_s, frequency):

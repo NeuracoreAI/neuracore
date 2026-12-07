@@ -45,6 +45,12 @@ DONE_SENSOR_NAME = "done"
 _DONE_EMBODIMENT: dict[int, str] = {0: DONE_SENSOR_NAME}
 
 
+# Training never samples an episode's last frame as the current step, and the
+# done target is the current step's label. One done frame would never be a
+# target, so the tail keeps at least two.
+MIN_DONE_TAIL_FRAMES = 2
+
+
 def done_tail_length(tail_s: float, frequency: float) -> int:
     """Return the number of virtual done frames appended to each episode.
 
@@ -53,7 +59,7 @@ def done_tail_length(tail_s: float, frequency: float) -> int:
         frequency: Synchronization frequency in Hz.
 
     Returns:
-        The tail length in frames, at least one.
+        The tail length in frames, at least ``MIN_DONE_TAIL_FRAMES``.
 
     Raises:
         ValueError: If ``tail_s`` or ``frequency`` is not positive.
@@ -62,7 +68,7 @@ def done_tail_length(tail_s: float, frequency: float) -> int:
         raise ValueError(f"Done tail length must be positive, got {tail_s}s.")
     if frequency <= 0:
         raise ValueError(f"Frequency must be positive, got {frequency}Hz.")
-    return max(1, round(tail_s * frequency))
+    return max(MIN_DONE_TAIL_FRAMES, round(tail_s * frequency))
 
 
 def should_synthesize_done(tail_s: float | None, dataset: "Dataset") -> bool:
