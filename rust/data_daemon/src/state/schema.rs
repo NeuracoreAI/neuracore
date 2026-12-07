@@ -156,17 +156,19 @@ string_enum! {
     /// Why a robot or dataset row is held `pending`, or why it `failed`.
     pub enum ResolutionReason {
         /// The account cannot record in the row's organization.
-        NotInOrg         => "not_in_org",
+        NotInOrg           => "not_in_org",
         /// The API key was rejected or is missing.
-        Credentials      => "credentials",
+        Credentials        => "credentials",
         /// A dataset of the other kind, shared or private, has the name.
-        NameTaken        => "name_taken",
+        NameTaken          => "name_taken",
         /// The robot instance is archived.
-        RobotArchived    => "robot_archived",
+        RobotArchived      => "robot_archived",
+        /// The organization is at its robot instance limit.
+        RobotInstanceLimit => "robot_instance_limit",
         /// The account may not create shared datasets. Final.
-        SharedNotAllowed => "shared_not_allowed",
+        SharedNotAllowed   => "shared_not_allowed",
         /// The server rejected the request itself. Final.
-        Rejected         => "rejected",
+        Rejected           => "rejected",
     }
 }
 

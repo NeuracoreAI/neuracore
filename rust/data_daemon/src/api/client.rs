@@ -113,6 +113,15 @@ impl ApiClientError {
         self.error_type(StatusCode::CONFLICT).as_deref() == Some("ROBOT_ARCHIVED")
     }
 
+    /// True when registering a new robot instance was refused because the
+    /// organization is at its plan's robot instance limit (406
+    /// `ROBOT_INSTANCE_LIMIT_REACHED`). Archiving an instance or upgrading the
+    /// plan lifts this. A plain 406 does not count.
+    pub fn is_robot_instance_limit_reached(&self) -> bool {
+        self.error_type(StatusCode::NOT_ACCEPTABLE).as_deref()
+            == Some("ROBOT_INSTANCE_LIMIT_REACHED")
+    }
+
     /// True when creating a shared dataset was refused because the account
     /// may not upload shared data (403 `SHARED_UPLOAD_NOT_ALLOWED`). Any other
     /// 403 is the organisation and role check.
@@ -1467,6 +1476,24 @@ mod tests {
             serde_json::json!({ "detail": { "error_type": "RECORDING_CANCELLED" } }),
         );
         assert!(!wrong_status.is_recording_cancelled());
+    }
+
+    #[test]
+    fn only_the_instance_limit_code_marks_an_instance_limit_refusal() {
+        let limited = status_error(
+            406,
+            serde_json::json!({ "detail": { "error_type": "ROBOT_INSTANCE_LIMIT_REACHED" } }),
+        );
+        assert!(limited.is_robot_instance_limit_reached());
+
+        let plain = status_error(406, serde_json::json!({ "detail": "not acceptable" }));
+        assert!(!plain.is_robot_instance_limit_reached());
+
+        let wrong_status = status_error(
+            409,
+            serde_json::json!({ "detail": { "error_type": "ROBOT_INSTANCE_LIMIT_REACHED" } }),
+        );
+        assert!(!wrong_status.is_robot_instance_limit_reached());
     }
 
     #[test]

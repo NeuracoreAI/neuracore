@@ -184,14 +184,19 @@ pub(crate) enum Failure {
 /// shared datasets (`SHARED_UPLOAD_NOT_ALLOWED`); any other 403 is the
 /// organization and role check, which logging in with an account that can
 /// record there fixes. An archived robot (409 `ROBOT_ARCHIVED`) can be
-/// unarchived. A rejected or missing API key can be fixed by logging in
-/// again; any other failure to exchange the key is the server's and passes.
+/// unarchived, and an organization at its robot instance limit (406
+/// `ROBOT_INSTANCE_LIMIT_REACHED`) can archive an instance or upgrade. A
+/// rejected or missing API key can be fixed by logging in again; any other
+/// failure to exchange the key is the server's and passes.
 pub(crate) fn classify(error: &ApiClientError) -> Failure {
     if error.is_shared_upload_refused() {
         return Failure::Refused(ResolutionReason::SharedNotAllowed);
     }
     if error.is_robot_archived() {
         return Failure::Blocked(ResolutionReason::RobotArchived);
+    }
+    if error.is_robot_instance_limit_reached() {
+        return Failure::Blocked(ResolutionReason::RobotInstanceLimit);
     }
     match error {
         ApiClientError::Status { status, .. } => match *status {
@@ -232,6 +237,11 @@ pub(crate) fn blocked_message(reason: ResolutionReason) -> &'static str {
         ResolutionReason::RobotArchived => {
             "the robot is archived; unarchive it on the Neuracore dashboard so the \
              recordings can upload"
+        }
+        ResolutionReason::RobotInstanceLimit => {
+            "the organization has reached its robot instance limit; archive a robot \
+             instance you no longer use on the Neuracore dashboard so the recordings \
+             can upload"
         }
         ResolutionReason::SharedNotAllowed | ResolutionReason::Rejected => {
             "recordings are waiting; retrying later"
@@ -290,6 +300,19 @@ mod tests {
             classify(&archived),
             Failure::Blocked(ResolutionReason::RobotArchived)
         );
+        let instance_limit = ApiClientError::Status {
+            status: StatusCode::NOT_ACCEPTABLE,
+            body: serde_json::json!({
+                "detail": { "error_type": "ROBOT_INSTANCE_LIMIT_REACHED" }
+            })
+            .to_string(),
+        };
+        assert_eq!(
+            classify(&instance_limit),
+            Failure::Blocked(ResolutionReason::RobotInstanceLimit)
+        );
+        // A 406 without the error type is any other failure and passes.
+        assert_eq!(classify(&status(406)), Failure::Retry);
         for code in [400, 409, 422] {
             assert_eq!(
                 classify(&status(code)),

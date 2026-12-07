@@ -86,6 +86,16 @@ def test_selecting_a_dataset_returns_its_row_index(native) -> None:
     )
 
 
+def test_a_row_held_for_the_instance_limit_is_read_back(native) -> None:
+    native.robot_state.return_value = SimpleNamespace(
+        status="pending", cloud_id=None, reason="robot_instance_limit"
+    )
+
+    assert bridge.robot_row_state(12) == bridge.RowState(
+        status="pending", cloud_id=None, reason="robot_instance_limit"
+    )
+
+
 def test_a_row_state_is_read_back(native) -> None:
     native.robot_state.return_value = SimpleNamespace(
         status="pending", cloud_id=None, reason="robot_archived"
