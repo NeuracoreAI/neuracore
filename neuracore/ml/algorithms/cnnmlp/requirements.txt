@@ -1,1 +1,2 @@
 transformers==4.53.2
+kernels<0.13

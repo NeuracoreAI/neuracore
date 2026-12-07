@@ -216,9 +216,11 @@ def test_video_fallback_only_on_not_found(dataset, recording, tmp_path):
     response = requests.Response()
     response.status_code = 404
 
+    signed_url = "https://storage.example.com/lossless.mp4?X-Goog-Signature=secret"
+
     def download(path):
         if path.endswith("lossless.mp4"):
-            raise requests.HTTPError(response=response)
+            raise requests.HTTPError(f"GET {signed_url}", response=response)
         return files[path]
 
     recording.download = Mock(side_effect=download)
@@ -231,8 +233,9 @@ def test_video_fallback_only_on_not_found(dataset, recording, tmp_path):
 
     response.status_code = 403
     recording.download = Mock(side_effect=download)
-    with pytest.raises(requests.HTTPError):
+    with pytest.raises(RuntimeError, match="HTTP 403") as failure:
         export_recordings(dataset, [recording], tmp_path / "forbidden", McapExporter())
+    assert "X-Goog-Signature" not in str(failure.value)
 
 
 def test_cli_requires_dataset(tmp_path, monkeypatch):

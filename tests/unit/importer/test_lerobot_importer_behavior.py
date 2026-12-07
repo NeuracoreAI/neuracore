@@ -60,19 +60,41 @@ def test_lerobot_getstate_drops_worker_local_handles():
     importer = object.__new__(LeRobotDatasetImporter)
     importer.dataset_name = "demo"
     importer._dataset = object()
-    importer._episode_iter = iter([1, 2, 3])
     importer.frequency = 30.0
 
     state = importer.__getstate__()
 
     assert "_dataset" not in state
-    assert "_episode_iter" not in state
     assert state["dataset_name"] == "demo"
     assert state["frequency"] == 30.0
 
 
-def test_lerobot_prepare_worker_uses_chunk_bounds(monkeypatch):
-    """Worker prep should initialize dataset and episode iterator for its chunk."""
+def test_lerobot_work_items_carry_their_episode_id():
+    """Work items should name their episode so any chunk imports the right one."""
+    importer = object.__new__(LeRobotDatasetImporter)
+    importer.episode_ids = [10, 20, 40]
+
+    items = importer.build_work_items()
+
+    assert [item.index for item in items] == [0, 1, 2]
+    assert [importer.item_key(item) for item in items] == ["10", "20", "40"]
+
+
+def test_lerobot_metadata_episode_ids_are_sorted_and_unique():
+    meta = SimpleNamespace(
+        total_episodes=4, episodes={"episode_index": [3, 1, 2, 3, 1]}
+    )
+
+    assert LeRobotDatasetImporter._metadata_episode_ids(meta) == [1, 2, 3]
+
+
+def test_lerobot_metadata_episode_ids_fall_back_to_the_episode_count():
+    meta = SimpleNamespace(total_episodes=3, episodes=None)
+
+    assert LeRobotDatasetImporter._metadata_episode_ids(meta) == [0, 1, 2]
+
+
+def test_lerobot_prepare_worker_loads_the_dataset(monkeypatch):
     importer = object.__new__(LeRobotDatasetImporter)
     base_calls = []
 
@@ -85,53 +107,53 @@ def test_lerobot_prepare_worker_uses_chunk_bounds(monkeypatch):
     )
     fake_dataset = object()
     importer._load_dataset = MagicMock(return_value=fake_dataset)
-    importer._collect_episode_ids = MagicMock(return_value=[10, 20, 30, 40, 50])
 
     chunk = [ImportItem(index=2), ImportItem(index=3)]
     importer.prepare_worker(worker_id=7, chunk=chunk)
 
     assert base_calls == [(7, chunk)]
-    importer._load_dataset.assert_called_once_with()
-    importer._collect_episode_ids.assert_called_once_with(fake_dataset)
     assert importer._dataset is fake_dataset
-    assert list(importer._episode_iter) == [30, 40]
 
 
-def test_lerobot_import_item_step_mode_skips_failing_steps():
-    """LeRobot importer should continue when a step fails in step mode."""
+def _episode_item(index, episode_id):
+    return ImportItem(index=index, metadata={"episode_id": episode_id})
+
+
+def _step_importer(worker_id, skip_on_error):
     importer = object.__new__(LeRobotDatasetImporter)
     importer._dataset = object()
-    importer._episode_iter = iter([123])
     importer.ik_init_config = None
     importer.frequency = 10.0
-    importer._worker_id = 2
+    importer._worker_id = worker_id
     importer.num_episodes = 1
-    importer.skip_on_error = "step"
+    importer.skip_on_error = skip_on_error
     importer.robot_name = "test_robot"
     importer.dry_run = False
     importer.logger = MagicMock()
     importer._error_queue = MagicMock()
     importer._log_worker_error = MagicMock()
     importer._emit_progress = MagicMock()
+    importer._start_recording = MagicMock()
+    importer._stop_recording = MagicMock()
+    return importer
+
+
+def test_lerobot_import_item_step_mode_skips_failing_steps():
+    """LeRobot importer should continue when a step fails in step mode."""
+    importer = _step_importer(worker_id=2, skip_on_error="step")
     importer._iter_episode_steps = MagicMock(
         return_value=(iter([{"v": 1}, {"v": 2}]), 2)
     )
     importer._record_step = MagicMock(side_effect=[ValueError("bad step"), None])
+    item = _episode_item(0, 123)
 
-    with (
-        patch(
-            "neuracore.importer.lerobot_importer.now_us",
-            return_value=100_000_000,
-        ),
-        patch(
-            "neuracore.importer.lerobot_importer.nc.start_recording"
-        ) as start_recording,
-        patch(
-            "neuracore.importer.lerobot_importer.nc.stop_recording"
-        ) as stop_recording,
+    with patch(
+        "neuracore.importer.lerobot_importer.now_us",
+        return_value=100_000_000,
     ):
-        importer.import_item(ImportItem(index=0))
+        importer.import_item(item)
 
+    importer._iter_episode_steps.assert_called_once_with(importer._dataset, 123)
     step_timestamps = [call.args[1] for call in importer._record_step.call_args_list]
     assert [seconds_to_us(stamp) for stamp in step_timestamps] == [
         100_100_000,
@@ -150,86 +172,70 @@ def test_lerobot_import_item_step_mode_skips_failing_steps():
         call(0, step=0, total_steps=2, episode_label="123"),
         call(0, step=2, total_steps=2, episode_label="123"),
     ])
-
-    start_recording.assert_called_once_with(
-        robot_name="test_robot",
-        instance=2,
-        timestamp=100_000_000 / MICROSECONDS_PER_SECOND,
+    importer._start_recording.assert_called_once_with(
+        item, 100_000_000 / MICROSECONDS_PER_SECOND
     )
-
-    stop_recording.assert_called_once()
-    stop_kwargs = stop_recording.call_args.kwargs
-    assert stop_kwargs["robot_name"] == "test_robot"
-    assert stop_kwargs["instance"] == 2
-    assert stop_kwargs["wait"] is True
-    assert stop_kwargs["timestamp"] == 100_300_000 / MICROSECONDS_PER_SECOND
+    importer._stop_recording.assert_called_once_with(
+        100_300_000 / MICROSECONDS_PER_SECOND
+    )
 
 
 def test_lerobot_import_item_non_step_mode_re_raises():
     """LeRobot importer should re-raise step errors when not in step mode."""
-    importer = object.__new__(LeRobotDatasetImporter)
-    importer._dataset = object()
-    importer._episode_iter = iter([555])
-    importer.ik_init_config = None
-    importer.frequency = 10.0
-    importer._worker_id = 1
-    importer.num_episodes = 1
-    importer.skip_on_error = "episode"
-    importer.robot_name = "test_robot"
-    importer.dry_run = False
-    importer.logger = MagicMock()
-    importer._error_queue = MagicMock()
-    importer._log_worker_error = MagicMock()
-    importer._emit_progress = MagicMock()
+    importer = _step_importer(worker_id=1, skip_on_error="episode")
     importer._iter_episode_steps = MagicMock(return_value=(iter([{"v": 1}]), 1))
     importer._record_step = MagicMock(side_effect=RuntimeError("explode"))
 
-    with (
-        patch("neuracore.importer.lerobot_importer.nc.start_recording"),
-        patch("neuracore.importer.lerobot_importer.nc.stop_recording"),
-    ):
-        with pytest.raises(RuntimeError, match="explode"):
-            importer.import_item(ImportItem(index=0))
+    with pytest.raises(RuntimeError, match="explode"):
+        importer.import_item(_episode_item(0, 555))
 
     importer._error_queue.put.assert_not_called()
     importer._log_worker_error.assert_not_called()
+    importer._stop_recording.assert_not_called()
+
+
+def test_lerobot_import_item_imports_the_episode_of_a_non_contiguous_item():
+    """Resumed chunks skip saved episodes, so items need not be contiguous."""
+    importer = _step_importer(worker_id=0, skip_on_error="episode")
+    importer._iter_episode_steps = MagicMock(return_value=(iter([{"v": 1}]), 1))
+    importer._record_step = MagicMock()
+
+    importer.import_item(_episode_item(5, 42))
+
+    importer._iter_episode_steps.assert_called_once_with(importer._dataset, 42)
+
+
+def test_lerobot_an_episode_without_frames_fails_before_recording():
+    importer = _step_importer(worker_id=0, skip_on_error="episode")
+    importer._iter_episode_steps = MagicMock(return_value=(iter([]), 0))
+
+    with pytest.raises(ImportError, match="Episode 7 has no frames"):
+        importer.import_item(_episode_item(0, 7))
+
+    importer._start_recording.assert_not_called()
 
 
 def test_lerobot_import_item_requires_initialized_worker_dataset():
     """Importer should fail if worker-local dataset state is missing."""
     importer = object.__new__(LeRobotDatasetImporter)
     importer._dataset = None
-    importer._episode_iter = None
     importer.ik_init_config = None
 
     with pytest.raises(ImportError, match="Worker dataset was not initialized"):
-        importer.import_item(ImportItem(index=0))
-
-
-def test_lerobot_import_item_raises_when_episode_iterator_is_exhausted():
-    """Importer should fail when chunk has no remaining episodes."""
-    importer = object.__new__(LeRobotDatasetImporter)
-    importer._dataset = object()
-    importer._episode_iter = iter([])
-    importer.ik_init_config = None
-    importer.num_episodes = 3
-
-    with pytest.raises(ImportError, match="No episode available for index 4"):
-        importer.import_item(ImportItem(index=4))
+        importer.import_item(_episode_item(0, 1))
 
 
 def test_lerobot_import_item_requires_frequency():
     """Importer should require an explicit episode frequency before logging steps."""
     importer = object.__new__(LeRobotDatasetImporter)
     importer._dataset = object()
-    importer._episode_iter = iter([9])
     importer.ik_init_config = None
     importer.frequency = None
 
     with pytest.raises(
         ImportError, match="Frequency is required for importing episodes"
     ):
-        importer.import_item(ImportItem(index=0))
+        importer.import_item(_episode_item(0, 9))
 
 
 def test_lerobot_record_step_supports_empty_source_path_for_language():
@@ -540,16 +546,6 @@ def test_lerobot_resolve_frequency_raises_when_missing_everywhere():
         ImportError, match="Frequency not provided in config and missing from metadata"
     ):
         importer._resolve_frequency(meta_frequency=None)
-
-
-def test_lerobot_collect_episode_ids_returns_sorted_unique_ids():
-    """Episode IDs should be sorted and deduplicated."""
-    importer = object.__new__(LeRobotDatasetImporter)
-    dataset = SimpleNamespace(hf_dataset={"episode_index": [3, 1, 2, 3, 1]})
-
-    episode_ids = importer._collect_episode_ids(dataset)
-
-    assert episode_ids == [1, 2, 3]
 
 
 def test_lerobot_iter_episode_steps_uses_dataset_indices_when_available():

@@ -13,13 +13,14 @@ pub mod trace_event_database_writer;
 pub use events::{ConnectionState, DaemonEvent, EventBus};
 #[allow(unused_imports)]
 pub use schema::{
-    ProgressReportStatus, RecordingRow, TraceErrorCode, TraceRecord, TraceRegistrationStatus,
-    TraceUploadStatus, TraceWriteStatus,
+    DatasetRow, ImportItem, MultipartUpload, MultipartUploads, ProgressReportStatus, RecordingRow,
+    ResolutionReason, ResolutionStatus, RobotRow, TraceErrorCode, TraceRecord,
+    TraceRegistrationStatus, TraceUploadStatus, TraceWriteStatus, UploadedParts,
 };
 #[allow(unused_imports)]
 pub use store::{
-    CoalescedTraceWrite, NewRecording, RecordingTimestamp, SqliteStateStore, StateStore,
-    StateStoreError, TraceUpdate,
+    CoalescedTraceWrite, ConnectedRobot, NewRecording, RecordingTimestamp, SqliteStateStore,
+    StateStore, StateStoreError, StatusCounts, TraceUpdate, UnusedRows,
 };
 #[allow(unused_imports)]
 pub use trace_event_database_writer::{TraceEventDatabaseWriter, TraceWriteHandle};

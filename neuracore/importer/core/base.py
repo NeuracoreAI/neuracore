@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
 import inspect
+import json
 import logging
 import multiprocessing as mp
 import os
 import random
-import re
 import threading
 import time
 import traceback
@@ -19,6 +20,11 @@ from queue import Empty
 from typing import Any
 
 import numpy as np
+from neuracore_types import (
+    IMPORT_SESSION_ITEM_KEY_MAX_LENGTH,
+    ImportSession,
+    ImportSessionItemState,
+)
 from neuracore_types.importer.config import (
     ActionSpaceConfig,
     ActionTypeConfig,
@@ -43,7 +49,8 @@ from rich.progress import (
 from scipy.spatial.transform import Rotation as R
 
 import neuracore as nc
-from neuracore.core.robot import JointInfo, Robot
+from neuracore.api.core import _attach_robot
+from neuracore.core.robot import JointInfo
 from neuracore.data_daemon.const import DEFAULT_RECORDING_ROOT_PATH
 from neuracore.importer.core.robot_utils import RobotUtils
 from neuracore.importer.core.validation import (
@@ -64,6 +71,7 @@ from .exceptions import (
     ImporterError,
     ImportError,
 )
+from .import_session import create_import_session, list_import_session_item_keys
 
 JOINT_TARGET_CHECK_TOLERANCE = 1e-6
 TIMESTAMP_COLLISION_TOLERANCE_US = 1
@@ -112,7 +120,7 @@ class NeuracoreDatasetImporter(ABC):
     """Importer workflow that manages workers and Neuracore session setup."""
 
     DISK_CHECK_INTERVAL_SECS: float = 10.0
-    _instance_base: int = 0
+    dataset_name: str
 
     def __init__(
         self,
@@ -133,6 +141,7 @@ class NeuracoreDatasetImporter(ABC):
         shared: bool = False,
         debug_target_ee_frame: str | None = None,
         robot_id: str | None = None,
+        new_session_label: str | None = None,
     ) -> None:
         """Initialize the base dataset importer.
 
@@ -157,7 +166,9 @@ class NeuracoreDatasetImporter(ABC):
             debug_target_ee_frame: Optional end-effector frame name used
                 to log target joint actions as end-effector target poses
                 for debugging.
-            robot_id: Neuracore robot ID used for instance allocation/cleanup.
+            robot_id: ID of the Neuracore robot the workers record for.
+            new_session_label: Imports into a separate session labelled with
+                this name instead of resuming an earlier import of the items.
         """
         self.dataset_dir = Path(dataset_dir)
         self.dataset_config = dataset_config
@@ -166,6 +177,7 @@ class NeuracoreDatasetImporter(ABC):
         self.output_dataset_id = output_dataset_id
         self.robot_name = dataset_config.robot.name
         self.robot_id = robot_id
+        self.new_session_label = new_session_label
         self.frequency = dataset_config.frequency
         self.joint_info = joint_info
         self.urdf_path = urdf_path
@@ -198,54 +210,38 @@ class NeuracoreDatasetImporter(ABC):
         )
         self._progress_queue: mp.Queue[ProgressUpdate] | None = None
         self._worker_id: int = -1
-        # Resolved in import_all before workers spawn (collision-safe allocation).
-        self._instance_base: int = 0
+        # Set in import_all before live workers spawn, so it is pickled to them.
+        self._import_session_id: str | None = None
+        self._recording_open = False
         self._error_queue: mp.Queue[WorkerError] | None = None
-        self.completed_items_file = self._resolve_completed_items_file()
 
-    def robot_instance(self, worker_id: int) -> int:
-        """Robot instance for a worker, disjoint from other importer runs."""
-        return self._instance_base + max(0, worker_id)
-
-    def _api_robot(self) -> Robot:
-        """Build a Robot handle for instance list/delete API calls."""
-        if not self.robot_id:
-            raise ImporterError(
-                "robot_id is required for importer robot instance allocation/cleanup."
-            )
-        robot = Robot(self.robot_name, instance=0, shared=self.shared)
-        robot.id = self.robot_id
-        return robot
-
-    def _allocate_instance_base(self) -> None:
-        """Choose a worker instance base above existing instances and a floor."""
-        nc.login()
-        max_existing = self._api_robot().max_instance_id()
-        floor = max(max_existing, 100_000)
-        self._instance_base = random.randrange(floor + 1, floor + 100_000)
-        self.logger.info(
-            "Importer robot instance base=%d (floor=%d, max_existing=%d)",
-            self._instance_base,
-            floor,
-            max_existing,
+    def _start_recording(self, item: ImportItem, timestamp: float) -> None:
+        nc.start_recording(
+            timestamp=timestamp,
+            import_session_id=self._import_session_id,
+            item_key=self.item_key(item),
         )
+        self._recording_open = True
 
-    def _cleanup_worker_instances(self, max_workers_used: int) -> None:
-        """Best-effort delete of this run's worker instances."""
-        if self._instance_base <= 0 or max_workers_used <= 0:
-            return
-        robot = self._api_robot()
-        for instance in range(
-            self._instance_base, self._instance_base + max_workers_used
-        ):
-            try:
-                robot.remove_instance(instance)
-            except Exception as exc:  # noqa: BLE001 - never fail import on cleanup
-                self.logger.warning(
-                    "Failed to remove importer robot instance %s: %s",
-                    instance,
-                    exc,
-                )
+    def _stop_recording(self, timestamp: float) -> None:
+        """Stop the worker's recording, failing the episode if it never reached cloud.
+
+        Without a cloud recording ID the backend rejected or never saw the
+        recording start, so stopping would silently drop the episode. Failing it
+        instead gets the recording cancelled, and a resumed import retries the
+        episode unless the backend already saved it.
+        """
+        if not nc.get_cloud_recording_id():
+            raise ImportError(
+                "Recording was not registered with Neuracore, so the episode was "
+                "cancelled. The episode may already be saved in the import "
+                "session, or the session may no longer exist."
+            )
+        nc.stop_recording(
+            wait=True,
+            timestamp=timestamp,
+        )
+        self._recording_open = False
 
     @abstractmethod
     def build_work_items(self) -> Sequence[ImportItem]:
@@ -254,6 +250,15 @@ class NeuracoreDatasetImporter(ABC):
     @abstractmethod
     def import_item(self, item: ImportItem) -> None:
         """Perform the dataset-specific import for a single item."""
+
+    @abstractmethod
+    def item_key(self, item: ImportItem) -> str:
+        """Stable key that identifies the item within the source dataset.
+
+        The backend counts each key once towards the import session, and a
+        resumed import skips keys that are already saved, so the key must not
+        change between runs over the same dataset.
+        """
 
     @abstractmethod
     def _record_step(self, step: dict, timestamp: float) -> None:
@@ -867,15 +872,12 @@ class NeuracoreDatasetImporter(ABC):
         timestamp = self._strictly_increasing_timestamp(
             data_type=data_type, name=name, timestamp=timestamp
         )
-        instance = self.robot_instance(self._worker_id)
         if data_type == DataType.RGB_IMAGES:
             nc.log_rgb(
                 name=name,
                 rgb=transformed_data,
                 extrinsics=extrinsics,
                 intrinsics=intrinsics,
-                robot_name=self.dataset_config.robot.name,
-                instance=instance,
                 timestamp=timestamp,
                 dry_run=self.dry_run,
             )
@@ -888,8 +890,6 @@ class NeuracoreDatasetImporter(ABC):
                 depth_scale_m=depth_scale_m,
                 extrinsics=extrinsics,
                 intrinsics=intrinsics,
-                robot_name=self.dataset_config.robot.name,
-                instance=instance,
                 timestamp=timestamp,
                 dry_run=self.dry_run,
             )
@@ -899,8 +899,6 @@ class NeuracoreDatasetImporter(ABC):
                 points=transformed_data,
                 extrinsics=extrinsics,
                 intrinsics=intrinsics,
-                robot_name=self.dataset_config.robot.name,
-                instance=instance,
                 timestamp=timestamp,
                 dry_run=self.dry_run,
             )
@@ -908,8 +906,6 @@ class NeuracoreDatasetImporter(ABC):
             nc.log_language(
                 name=name,
                 language=transformed_data,
-                robot_name=self.dataset_config.robot.name,
-                instance=instance,
                 timestamp=timestamp,
                 dry_run=self.dry_run,
             )
@@ -919,8 +915,6 @@ class NeuracoreDatasetImporter(ABC):
             nc.log_joint_position(
                 name=name,
                 position=transformed_data,
-                robot_name=self.dataset_config.robot.name,
-                instance=instance,
                 timestamp=timestamp,
                 dry_run=self.dry_run,
             )
@@ -928,8 +922,6 @@ class NeuracoreDatasetImporter(ABC):
             nc.log_joint_velocity(
                 name=name,
                 velocity=transformed_data,
-                robot_name=self.dataset_config.robot.name,
-                instance=instance,
                 timestamp=timestamp,
                 dry_run=self.dry_run,
             )
@@ -937,8 +929,6 @@ class NeuracoreDatasetImporter(ABC):
             nc.log_joint_torque(
                 name=name,
                 torque=transformed_data,
-                robot_name=self.dataset_config.robot.name,
-                instance=instance,
                 timestamp=timestamp,
                 dry_run=self.dry_run,
             )
@@ -949,8 +939,6 @@ class NeuracoreDatasetImporter(ABC):
             nc.log_joint_target_position(
                 name=name,
                 target_position=transformed_data,
-                robot_name=self.dataset_config.robot.name,
-                instance=instance,
                 timestamp=timestamp,
                 dry_run=self.dry_run,
             )
@@ -958,8 +946,6 @@ class NeuracoreDatasetImporter(ABC):
             nc.log_visual_joint_position(
                 name=name,
                 position=transformed_data,
-                robot_name=self.dataset_config.robot.name,
-                instance=instance,
                 timestamp=timestamp,
                 dry_run=self.dry_run,
             )
@@ -967,8 +953,6 @@ class NeuracoreDatasetImporter(ABC):
             nc.log_parallel_gripper_open_amount(
                 name=name,
                 value=transformed_data,
-                robot_name=self.dataset_config.robot.name,
-                instance=instance,
                 timestamp=timestamp,
                 dry_run=self.dry_run,
             )
@@ -976,8 +960,6 @@ class NeuracoreDatasetImporter(ABC):
             nc.log_parallel_gripper_target_open_amount(
                 name=name,
                 value=transformed_data,
-                robot_name=self.dataset_config.robot.name,
-                instance=instance,
                 timestamp=timestamp,
                 dry_run=self.dry_run,
             )
@@ -986,8 +968,6 @@ class NeuracoreDatasetImporter(ABC):
             nc.log_end_effector_pose(
                 name=name,
                 pose=transformed_data,
-                robot_name=self.dataset_config.robot.name,
-                instance=instance,
                 timestamp=timestamp,
                 dry_run=self.dry_run,
             )
@@ -995,8 +975,6 @@ class NeuracoreDatasetImporter(ABC):
             nc.log_end_effector_target_pose(
                 name=name,
                 pose=transformed_data,
-                robot_name=self.dataset_config.robot.name,
-                instance=instance,
                 timestamp=timestamp,
                 dry_run=self.dry_run,
             )
@@ -1004,8 +982,6 @@ class NeuracoreDatasetImporter(ABC):
             nc.log_pose(
                 name=name,
                 pose=transformed_data,
-                robot_name=self.dataset_config.robot.name,
-                instance=instance,
                 timestamp=timestamp,
                 dry_run=self.dry_run,
             )
@@ -1013,8 +989,6 @@ class NeuracoreDatasetImporter(ABC):
             nc.log_custom_1d(
                 name=name,
                 data=transformed_data,
-                robot_name=self.dataset_config.robot.name,
-                instance=instance,
                 timestamp=timestamp,
                 dry_run=self.dry_run,
             )
@@ -1023,12 +997,11 @@ class NeuracoreDatasetImporter(ABC):
         self, worker_id: int, chunk: Sequence[ImportItem] | None = None
     ) -> None:
         """Log in and connect to Neuracore dataset for the worker."""
+        if not self.robot_id:
+            raise ImporterError("robot_id is required to attach import workers.")
         nc.login()
-        nc.connect_robot(
-            self.robot_name,
-            instance=self.robot_instance(worker_id),
-            shared=self.shared,
-        )
+        nc.stop_live_data()
+        _attach_robot(self.robot_name, self.robot_id, self.shared)
         nc.get_dataset(id=self.output_dataset_id)
         if self.urdf_path is not None:
             urdf_packages_dir = os.path.dirname(self.urdf_path)
@@ -1051,121 +1024,198 @@ class NeuracoreDatasetImporter(ABC):
 
         High-level flow:
         1) Build the list of work items (episodes).
-        2) Dry-run pre-check for errors
-        3) Determine if joint target positions should be skipped
-        4) Decide how many worker processes to spawn.
-        5) Spin up workers and a progress queue.
-        6) Listen for progress updates while workers run.
-        7) Collect and summarize any errors.
+        2) Select the items to import.
+        3) Dry-run pre-check for errors and decide whether joint target
+           positions should be skipped.
+        4) Unless dry-running, create the import session of the selected items,
+           or resume the one an earlier run created, and leave out the items
+           it has saved or is still uploading.
+        5) Decide how many worker processes to spawn.
+        6) Spin up workers, listen for progress, and summarize any errors.
         """
         items = list(self.build_work_items())
         if not items:
             self.logger.info("No import items found; nothing to do.")
             return
 
-        original_count = len(items)
-        completed_keys = self._load_completed_item_keys()
-        if completed_keys:
-            items = [
-                item for item in items if self._item_key(item) not in completed_keys
-            ]
-            skipped_count = original_count - len(items)
-            if skipped_count > 0:
-                self.logger.info(
-                    "Skipping %s previously completed episode(s) from %s.",
-                    skipped_count,
-                    self.completed_items_file,
-                )
-            if not items:
-                self.logger.info(
-                    "All episodes are already completed according to %s.",
-                    self.completed_items_file,
-                )
-                return
+        items = self._select_items(items)
+        if not items:
+            return
+        self._validate_item_keys(items)
+        self.validate_work_items(items)
+        self._run_pre_check(items)
 
+        to_import = items
+        if not self.dry_run:
+            session = self._create_import_session(items)
+            to_import = self._unimported_items(session, to_import)
+            if not to_import:
+                return
+            self._import_session_id = session.id
+
+        worker_count = self._resolve_worker_count(len(to_import))
+        self._import_items(to_import, worker_count)
+
+    def _select_items(self, items: list[ImportItem]) -> list[ImportItem]:
+        original_count = len(items)
         if self.random_sample is not None:
             n = min(self.random_sample, len(items))
-            start = random.randint(0, max(0, len(items) - n))
-            items = items[start : start + n]
+            # Seeded by the items so a rerun samples the same episodes and
+            # resumes their import session.
+            seed = int(self._source_fingerprint(items), 16)
+            items = random.Random(seed).sample(items, n)
             self.logger.info(
-                "Sampling %s random episode(s) from %s episodes.",
+                "Sampling %s episode(s) from %s episodes.",
                 n,
                 original_count,
             )
+        return items
 
-        self.validate_work_items(items)
-
-        max_workers_used = 0
-        try:
-            self._allocate_instance_base()
-            # Pre-check always uses 1 worker; raise this before spawning so a
-            # failed allocate-to-precheck gap still cleans that instance range.
-            max_workers_used = 1
-
-            # Pre-check: dry run to check for errors
-            precheck_items = [random.choice(items)]
-            original_dry_run = self.dry_run
-            self.dry_run = True
-            self.pre_check = True
-            skip_joint_target_positions = False
-            try:
-                self.logger.info(
-                    "Pre-check: importing %s episode(s) with 1 worker.",
-                    len(precheck_items),
+    def _validate_item_keys(self, items: Sequence[ImportItem]) -> None:
+        seen: set[str] = set()
+        for item in items:
+            key = self.item_key(item)
+            if not key or len(key) > IMPORT_SESSION_ITEM_KEY_MAX_LENGTH:
+                raise ImporterError(
+                    f"Item {item.index} has key {key!r}; item keys must be "
+                    f"1 to {IMPORT_SESSION_ITEM_KEY_MAX_LENGTH} characters."
                 )
-                precheck_errors, precheck_processes, precheck_result_queue = (
-                    self._run_import_workers(
-                        precheck_items, 1, use_precheck_result_queue=True
-                    )
+            if key in seen:
+                raise ImporterError(
+                    f"More than one item has the key {key!r}; item keys must be "
+                    "unique within the dataset."
                 )
-                self._report_process_status(precheck_processes)
-                if precheck_errors:
-                    first = precheck_errors[0]
-                    msg = f"Pre-check failed: {first.message}" + (
-                        f" (worker {first.worker_id}, item {first.item_index})"
-                        if first.item_index is not None
-                        else f" (worker {first.worker_id})"
-                    )
-                    raise ImporterError(msg)
-                if precheck_result_queue is not None:
-                    try:
-                        skip_joint_target_positions = precheck_result_queue.get_nowait()
-                    except Empty:
-                        skip_joint_target_positions = False
-            finally:
-                self.dry_run = original_dry_run
-                self.pre_check = False
-                if skip_joint_target_positions:
-                    self.ordered_import_configs = [
-                        c
-                        for c in self.ordered_import_configs
-                        if c[0] != DataType.JOINT_TARGET_POSITIONS
-                    ]
-                    self.logger.warning(
-                        "Joint target positions provided are equivalent to joint "
-                        "positions in next step. Skip importing joint target positions."
-                    )
+            seen.add(key)
 
-            worker_count = self._resolve_worker_count(len(items))
-            max_workers_used = max(1, worker_count)
-            live_status = "Live" if not self.dry_run else "Dry-run"
+    def _source_fingerprint(self, items: Sequence[ImportItem]) -> str:
+        """Identify the items of the source dataset, independent of the machine."""
+        source = {
+            "importer": type(self).__name__,
+            "input_dataset_name": self.dataset_name,
+            "item_keys": sorted(self.item_key(item) for item in items),
+        }
+        canonical = json.dumps(source, sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+    def _create_import_session(self, items: Sequence[ImportItem]) -> ImportSession:
+        if not self.robot_id:
+            raise ImporterError("robot_id is required to create an import session.")
+        return create_import_session(
+            robot_id=self.robot_id,
+            dataset_id=self.output_dataset_id,
+            fingerprint=self._source_fingerprint(items),
+            expected_recording_count=len(items),
+            label=self.new_session_label,
+        )
+
+    def _unimported_items(
+        self, session: ImportSession, items: Sequence[ImportItem]
+    ) -> list[ImportItem]:
+        """Return the items the session has neither saved nor is uploading.
+
+        The backend is the authority on what is saved, so a recording that
+        failed to upload is imported again, while one that is still uploading
+        is left alone rather than imported twice.
+        """
+        if session.is_complete:
             self.logger.info(
-                "%s: importing %s episodes with %s workers",
-                live_status,
+                "Import session %s is complete: %s of %s episode(s) are saved. "
+                "Use --new-session with a new label to import them again.",
+                session.id,
+                session.recording_count,
+                session.expected_recording_count,
+            )
+            return []
+
+        # In-flight keys are listed first so an upload finishing between the two
+        # requests still appears in the saved keys.
+        in_flight_keys = list_import_session_item_keys(
+            session.id, ImportSessionItemState.IN_FLIGHT
+        )
+        saved_keys = list_import_session_item_keys(
+            session.id, ImportSessionItemState.SAVED
+        )
+        uploading_count = len(in_flight_keys - saved_keys)
+        done_keys = in_flight_keys | saved_keys
+        remaining = [item for item in items if self.item_key(item) not in done_keys]
+        if not done_keys:
+            self.logger.info(
+                "Importing %s episode(s) into import session %s.",
+                len(remaining),
+                session.id,
+            )
+        else:
+            self.logger.info(
+                "Resuming import session %s: %s of %s saved, %s uploading; "
+                "importing %s episode(s).",
+                session.id,
+                len(saved_keys),
                 len(items),
-                worker_count,
+                uploading_count,
+                len(remaining),
             )
+        return remaining
 
-            self.worker_errors, processes, _ = self._run_import_workers(
-                items, worker_count
+    def _run_pre_check(self, items: Sequence[ImportItem]) -> None:
+        """Dry-run one item to surface errors before the import starts."""
+        precheck_items = [random.choice(items)]
+        original_dry_run = self.dry_run
+        self.dry_run = True
+        self.pre_check = True
+        skip_joint_target_positions = False
+        try:
+            self.logger.info(
+                "Pre-check: importing %s episode(s) with 1 worker.",
+                len(precheck_items),
             )
-            self._report_process_status(processes)
-            self._report_errors(self.worker_errors)
-
-            if self.worker_errors and self.skip_on_error == "all":
-                raise ImporterError("Import aborted due to worker errors.")
+            precheck_errors, precheck_processes, precheck_result_queue = (
+                self._run_import_workers(
+                    precheck_items, 1, use_precheck_result_queue=True
+                )
+            )
+            self._report_process_status(precheck_processes)
+            if precheck_errors:
+                first = precheck_errors[0]
+                msg = f"Pre-check failed: {first.message}" + (
+                    f" (worker {first.worker_id}, item {first.item_index})"
+                    if first.item_index is not None
+                    else f" (worker {first.worker_id})"
+                )
+                raise ImporterError(msg)
+            if precheck_result_queue is not None:
+                try:
+                    skip_joint_target_positions = precheck_result_queue.get_nowait()
+                except Empty:
+                    skip_joint_target_positions = False
         finally:
-            self._cleanup_worker_instances(max_workers_used)
+            self.dry_run = original_dry_run
+            self.pre_check = False
+            if skip_joint_target_positions:
+                self.ordered_import_configs = [
+                    c
+                    for c in self.ordered_import_configs
+                    if c[0] != DataType.JOINT_TARGET_POSITIONS
+                ]
+                self.logger.warning(
+                    "Joint target positions provided are equivalent to joint "
+                    "positions in next step. Skip importing joint target positions."
+                )
+
+    def _import_items(self, items: Sequence[ImportItem], worker_count: int) -> None:
+        live_status = "Live" if not self.dry_run else "Dry-run"
+        self.logger.info(
+            "%s: importing %s episodes with %s workers",
+            live_status,
+            len(items),
+            worker_count,
+        )
+
+        self.worker_errors, processes, _ = self._run_import_workers(items, worker_count)
+        self._report_process_status(processes)
+        self._report_errors(self.worker_errors)
+
+        if self.worker_errors and self.skip_on_error == "all":
+            raise ImporterError("Import aborted due to worker errors.")
 
     def _run_import_workers(
         self,
@@ -1181,7 +1231,6 @@ class NeuracoreDatasetImporter(ABC):
         ctx = mp.get_context("spawn")
         error_queue: mp.Queue[WorkerError] = ctx.Queue()
         progress_queue: mp.Queue[ProgressUpdate] = ctx.Queue()
-        completed_queue: mp.Queue[str] = ctx.Queue()
         pause_event = ctx.Event()  # when set, workers pause at next item boundary
         precheck_result_queue: mp.Queue[bool] | None = (
             ctx.Queue() if use_precheck_result_queue else None
@@ -1199,7 +1248,6 @@ class NeuracoreDatasetImporter(ABC):
                     worker_id,
                     error_queue,
                     progress_queue,
-                    completed_queue,
                     ready_barrier,
                     pause_event,
                     precheck_result_queue,
@@ -1208,16 +1256,12 @@ class NeuracoreDatasetImporter(ABC):
             process.start()
             processes.append(process)
 
-        self._monitor_progress(
-            processes, progress_queue, len(items), pause_event, completed_queue
-        )
+        self._monitor_progress(processes, progress_queue, len(items), pause_event)
 
         for process in processes:
             process.join()
         progress_queue.close()
         progress_queue.join_thread()
-        completed_queue.close()
-        completed_queue.join_thread()
 
         return (
             self._collect_errors(error_queue),
@@ -1260,7 +1304,6 @@ class NeuracoreDatasetImporter(ABC):
         worker_id: int,
         error_queue: mp.Queue,
         progress_queue: mp.Queue | None,
-        completed_queue: mp.Queue[str] | None,
         ready_barrier: mp.synchronize.Barrier | None = None,
         pause_event: mp.synchronize.Event | None = None,
         precheck_result_queue: mp.Queue[bool] | None = None,
@@ -1309,14 +1352,7 @@ class NeuracoreDatasetImporter(ABC):
             while pause_event is not None and pause_event.is_set():
                 time.sleep(1)
             try:
-                self._step(
-                    item,
-                    worker_id,
-                    idx,
-                    len(chunk),
-                    error_queue,
-                    completed_queue,
-                )
+                self._step(item, worker_id, idx, len(chunk), error_queue)
             except Exception as exc:  # noqa: BLE001 - keep traceback for summary
                 if error_queue:
                     tb = traceback.format_exc()
@@ -1354,18 +1390,17 @@ class NeuracoreDatasetImporter(ABC):
         local_index: int,
         chunk_length: int,
         error_queue: mp.Queue,
-        completed_queue: mp.Queue[str] | None,
     ) -> None:
         """Centralized step handler for progress and error capture."""
         self._error_queue = error_queue
         try:
             self.import_item(item)
         except Exception as exc:  # noqa: BLE001 - keep traceback for summary
-            if not self.dry_run:
-                nc.cancel_recording(
-                    robot_name=self.robot_name,
-                    instance=self.robot_instance(worker_id),
-                )
+            # The handle stays bound to the previous item, whose recording
+            # may already be stopped.
+            if not self.dry_run and self._recording_open:
+                self._recording_open = False
+                nc.cancel_recording()
             tb = traceback.format_exc()
             if self.skip_on_error == "episode":
                 error_queue.put(
@@ -1382,11 +1417,6 @@ class NeuracoreDatasetImporter(ABC):
             self._log_worker_error(worker_id, item.index, str(exc))
             raise
 
-        if completed_queue is not None and not self.dry_run and not self.pre_check:
-            completed_queue.put(self._item_key(item))
-
-        # Progress bar already shows ongoing status; skip per-interval info logs.
-
     def _collect_errors(self, error_queue: mp.Queue) -> list[WorkerError]:
         """Drain the error queue after workers complete."""
         errors: list[WorkerError] = []
@@ -1396,49 +1426,6 @@ class NeuracoreDatasetImporter(ABC):
         except Empty:
             pass
         return errors
-
-    def _resolve_completed_items_file(self) -> Path:
-        """Return the file path used to persist completed imports."""
-        safe_id = re.sub(r"[^A-Za-z0-9_.-]+", "_", self.output_dataset_id)
-        base_dir = (
-            self.dataset_dir if self.dataset_dir.is_dir() else self.dataset_dir.parent
-        )
-        return base_dir / f".neuracore_import_completed_{safe_id}.txt"
-
-    def _item_key(self, item: ImportItem) -> str:
-        """Build a stable key for an import item."""
-        split = item.split if item.split is not None else ""
-        return f"{split}:{item.index}"
-
-    def _load_completed_item_keys(self) -> set[str]:
-        """Load completed item keys from disk."""
-        if not self.completed_items_file.exists():
-            return set()
-        try:
-            with self.completed_items_file.open("r", encoding="utf-8") as file:
-                return {line.strip() for line in file if line.strip()}
-        except Exception as exc:  # noqa: BLE001 - best effort
-            self.logger.warning(
-                "Failed to read completed imports file '%s': %s",
-                self.completed_items_file,
-                exc,
-            )
-            return set()
-
-    def _append_completed_item_keys(self, keys: Iterable[str]) -> None:
-        """Append completed item keys to disk immediately.
-
-        Used to periodically persist resume state while workers run.
-        """
-        if self.dry_run or self.pre_check:
-            return
-        keys = list(keys)
-        if not keys:
-            return
-        self.completed_items_file.parent.mkdir(parents=True, exist_ok=True)
-        with self.completed_items_file.open("a", encoding="utf-8") as file:
-            for key in keys:
-                file.write(f"{key}\n")
 
     def _report_process_status(
         self, processes: Iterable[mp.context.SpawnProcess]
@@ -1559,13 +1546,11 @@ class NeuracoreDatasetImporter(ABC):
         progress_queue: mp.Queue[ProgressUpdate],
         total_items: int,
         pause_event: mp.synchronize.Event | None = None,
-        completed_queue: mp.Queue[str] | None = None,
     ) -> None:
         """Render a progress bar by aggregating all worker updates.
 
         Workers are paused when disk usage reaches storage_limit until
-        usage drops below it. Completed item keys from completed_queue
-        are appended to the resume file periodically.
+        usage drops below it.
         """
         if not processes:
             return
@@ -1574,18 +1559,6 @@ class NeuracoreDatasetImporter(ABC):
         worker_states: dict[int, ProgressUpdate] = {}
         last_disk_check = 0.0
         workers_paused = False
-
-        def flush_completed_queue() -> None:
-            if completed_queue is None:
-                return
-            batch: list[str] = []
-            try:
-                while True:
-                    batch.append(completed_queue.get_nowait())
-            except Empty:
-                pass
-            if batch:
-                self._append_completed_item_keys(batch)
 
         with Progress(
             SpinnerColumn(style="cyan"),
@@ -1601,8 +1574,6 @@ class NeuracoreDatasetImporter(ABC):
             overall_task = progress.add_task("Importing episodes", total=total_items)
 
             while True:
-                flush_completed_queue()
-
                 now = time.monotonic()
                 if now - last_disk_check >= self.DISK_CHECK_INTERVAL_SECS:
                     last_disk_check = now
@@ -1681,7 +1652,6 @@ class NeuracoreDatasetImporter(ABC):
                             worker_states,
                             update,
                         )
-                    flush_completed_queue()
                     progress.update(overall_task, completed=total_items)
                     return
 

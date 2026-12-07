@@ -76,6 +76,7 @@ def setup_logging(output_dir: Path) -> None:
         handlers=[file_handler],
         force=True,
     )
+    logging.getLogger("neuracore").setLevel(logging.DEBUG)
 
 
 def run_validation(

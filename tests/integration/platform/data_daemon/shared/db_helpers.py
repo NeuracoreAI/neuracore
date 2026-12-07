@@ -41,6 +41,7 @@ if TYPE_CHECKING:
 import neuracore as nc
 from neuracore.data_daemon.helpers import get_daemon_db_path
 from tests.integration.platform.data_daemon.shared.db_constants import (
+    COLUMN_DATASET_INDEX,
     COLUMN_EXPECTED_TRACE_COUNT,
     COLUMN_EXPECTED_TRACE_COUNT_REPORTED,
     COLUMN_LAST_UPDATED,
@@ -48,14 +49,17 @@ from tests.integration.platform.data_daemon.shared.db_constants import (
     COLUMN_RECORDING_ID,
     COLUMN_RECORDING_INDEX,
     COLUMN_REGISTRATION_STATUS,
-    COLUMN_ROBOT_ID,
+    COLUMN_ROBOT_INDEX,
     COLUMN_ROBOT_INSTANCE,
     COLUMN_STOPPED_AT,
     COLUMN_TRACE_ID,
     COLUMN_UPLOAD_STATUS,
     COLUMN_WRITE_STATUS,
+    DATASETS_TABLE,
     RECORDING_PROGRESS_REPORTED,
     RECORDINGS_TABLE,
+    ROBOTS_TABLE,
+    ROW_PENDING,
     STAT_EXPECTED_TRACE_COUNT,
     STAT_EXPECTED_TRACE_COUNT_REPORTED,
     STAT_NON_PENDING_REGISTRATION_TRACES,
@@ -155,6 +159,18 @@ class DaemonDbStore:
         rows = conn.execute(f"PRAGMA table_info({table_name})").fetchall()  # noqa: S608
         return {str(row[1]) for row in rows}
 
+    def fetch_row_by_index(
+        self, table: str, index_column: str, index: int
+    ) -> dict[str, Any] | None:
+        """Return the ``table`` row whose ``index_column`` is ``index``, if any."""
+        table_name = self._table_name(table)
+        with closing(self.connect()) as conn:
+            row = conn.execute(
+                f"SELECT * FROM {table_name} WHERE {index_column} = ?",  # noqa: S608
+                (index,),
+            ).fetchone()
+        return dict(row) if row is not None else None
+
     def fetch_recording(self, recording_key: int | str) -> dict[str, Any] | None:
         """Return the recording row for ``recording_key`` if it exists.
 
@@ -171,22 +187,23 @@ class DaemonDbStore:
 
     def fetch_recordings_for_source(
         self,
-        robot_id: str,
+        robot_index: int,
         robot_instance: int,
     ) -> list[dict[str, Any]]:
         """Return recording rows for one source ordered by ``recording_index``.
 
-        Source identity is ``(robot_id, robot_instance)``. This mirrors the
-        daemon's own source lookup (``idx_recordings_source``) and is how tests
-        correlate a worker's recordings to daemon-minted ``recording_index``
-        values without seeing the local handle.
+        Source identity is ``(robot_index, robot_instance)``: the robot's row in
+        the daemon, which labels its logged data. This mirrors the daemon's own
+        source lookup (``idx_recordings_robot_row``) and is how tests correlate
+        a worker's recordings to daemon-minted ``recording_index`` values
+        without seeing the local handle.
         """
         with closing(self.connect()) as conn:
             rows = conn.execute(
                 f"SELECT * FROM {RECORDINGS_TABLE} "
-                f"WHERE {COLUMN_ROBOT_ID} = ? AND {COLUMN_ROBOT_INSTANCE} = ? "
+                f"WHERE {COLUMN_ROBOT_INDEX} = ? AND {COLUMN_ROBOT_INSTANCE} = ? "
                 f"ORDER BY {COLUMN_RECORDING_INDEX}",
-                (robot_id, robot_instance),
+                (robot_index, robot_instance),
             ).fetchall()
         return [dict(row) for row in rows]
 
@@ -278,11 +295,11 @@ def fetch_recording(recording_key: int | str) -> dict[str, Any] | None:
 
 
 def fetch_recordings_for_source(
-    robot_id: str,
+    robot_index: int,
     robot_instance: int,
 ) -> list[dict[str, Any]]:
     """Return recording rows for one source ordered by ``recording_index``."""
-    return _TEST_STORE.fetch_recordings_for_source(robot_id, robot_instance)
+    return _TEST_STORE.fetch_recordings_for_source(robot_index, robot_instance)
 
 
 def fetch_all_traces(
@@ -295,7 +312,7 @@ def fetch_all_traces(
 
 
 def wait_for_recording_index_for_source(
-    robot_id: str,
+    robot_index: int,
     robot_instance: int,
     *,
     after_index: int = 0,
@@ -304,7 +321,7 @@ def wait_for_recording_index_for_source(
 ) -> int:
     """Block until the daemon assigns a recording with index > ``after_index``.
 
-    Returns the highest ``recording_index`` for ``(robot_id, robot_instance)``
+    Returns the highest ``recording_index`` for ``(robot_index, robot_instance)``
     once it exceeds ``after_index`` — i.e. the recording just started. The daemon
     assigns ``recording_index`` the moment it sees ``StartRecording``, so a short
     poll covers the window between the producer's ``start_recording`` call and the
@@ -325,7 +342,7 @@ def wait_for_recording_index_for_source(
     newest: int | None = None
     while True:
         try:
-            rows = fetch_recordings_for_source(robot_id, robot_instance)
+            rows = fetch_recordings_for_source(robot_index, robot_instance)
         except sqlite3.OperationalError:
             # Daemon has created the DB file but not yet the schema; retry.
             rows = []
@@ -336,7 +353,7 @@ def wait_for_recording_index_for_source(
         if time.monotonic() >= deadline:
             raise TimeoutError(
                 "Daemon did not assign a new recording_index for source "
-                f"({robot_id}, {robot_instance}); expected an index greater than "
+                f"({robot_index}, {robot_instance}); expected an index greater than "
                 f"{after_index}, newest seen {newest} after {timeout_s}s."
             )
         time.sleep(poll_interval_s)
@@ -1497,3 +1514,52 @@ def _is_online_upload_complete(stats: dict[str, int | str | None]) -> bool:
         and isinstance(uploaded_traces, int)
         and uploaded_traces == total_traces
     )
+
+
+def fetch_robot_row(robot_index: int) -> dict[str, Any] | None:
+    """Return the daemon's ``robots`` row for ``robot_index``, if any."""
+    return _TEST_STORE.fetch_row_by_index(ROBOTS_TABLE, COLUMN_ROBOT_INDEX, robot_index)
+
+
+def fetch_dataset_row(dataset_index: int) -> dict[str, Any] | None:
+    """Return the daemon's ``datasets`` row for ``dataset_index``, if any."""
+    return _TEST_STORE.fetch_row_by_index(
+        DATASETS_TABLE, COLUMN_DATASET_INDEX, dataset_index
+    )
+
+
+def assert_recordings_wait_on_unconfirmed_rows(results: list[ContextResult]) -> None:
+    """Assert offline recordings point at robot and dataset rows not yet confirmed.
+
+    Each process labels its data with its robot row, so a recording's source
+    key is the row's index; the rows hold the names the daemon registers them
+    by once online, with no server ids yet.
+
+    Raises:
+        AssertionError: If a row is missing, already confirmed, or misnamed.
+    """
+    for result in results:
+        rows_by_index = {
+            row[COLUMN_RECORDING_INDEX]: row
+            for row in fetch_recordings_for_source(result.source[0], result.source[1])
+        }
+        for recording_index in result.recording_indexes:
+            row = rows_by_index.get(recording_index)
+            assert row is not None, (
+                f"Offline recording_index {recording_index} for source "
+                f"{result.source} has no recordings row"
+            )
+            assert row[COLUMN_ROBOT_INDEX] == result.source[0], row
+            robot = fetch_robot_row(row[COLUMN_ROBOT_INDEX])
+            dataset = fetch_dataset_row(row[COLUMN_DATASET_INDEX])
+            assert robot is not None and dataset is not None, row
+            assert (robot["name"], robot["status"], robot["cloud_robot_id"]) == (
+                result.robot_name,
+                ROW_PENDING,
+                None,
+            ), robot
+            assert (
+                dataset["name"],
+                dataset["status"],
+                dataset["cloud_dataset_id"],
+            ) == (result.dataset_name, ROW_PENDING, None), dataset

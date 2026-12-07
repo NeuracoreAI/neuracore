@@ -13,10 +13,11 @@ use anyhow::{Context, Result};
 use crate::api::auth::FileAuthProvider;
 use crate::api::client::{ApiClient, ApiClientOptions};
 use crate::cloud::{
-    spawn_org_watcher, spawn_progress_reporter, spawn_recording_cancel_notifier,
-    spawn_recording_notifications, spawn_recording_start_notifier, spawn_recording_stop_notifier,
-    spawn_registration, spawn_status_updater, spawn_uploader, ConfigRx, OrgWatcherHandle,
-    RecordingNotificationsHandle, StatusUpdate,
+    spawn_dataset_resolver, spawn_org_watcher, spawn_progress_reporter,
+    spawn_recording_cancel_notifier, spawn_recording_notifications, spawn_recording_start_notifier,
+    spawn_recording_stop_notifier, spawn_registration, spawn_robot_resolver, spawn_status_updater,
+    spawn_uploader, ConfigRx, OrgWatcherHandle, RecordingNotificationsHandle, ResolverHandle,
+    StatusUpdate,
 };
 use crate::connection::spawn_connection_monitor;
 use crate::pipeline::dispatcher::RecordingCommand;
@@ -34,6 +35,8 @@ pub(crate) struct CloudHandles {
     recording_stop: crate::cloud::NotifierHandle,
     recording_cancel: crate::cloud::NotifierHandle,
     recording_notifications: RecordingNotificationsHandle,
+    dataset_resolver: ResolverHandle,
+    robot_resolver: ResolverHandle,
 }
 
 impl CloudHandles {
@@ -52,6 +55,8 @@ impl CloudHandles {
         self.recording_stop.join().await;
         self.recording_cancel.join().await;
         self.recording_notifications.join().await;
+        self.dataset_resolver.join().await;
+        self.robot_resolver.join().await;
     }
 }
 
@@ -76,6 +81,7 @@ pub(crate) fn spawn_cloud_coordinators(
     fallback_org_id: Option<String>,
     shutdown_tx: crate::lifecycle::shutdown::ShutdownBroadcaster,
     config_rx: ConfigRx,
+    reachable: tokio::sync::watch::Sender<data_daemon_shared::Connection>,
 ) -> (CloudHandles, tokio::sync::mpsc::Receiver<RecordingCommand>) {
     let (status_tx, status_rx) = tokio::sync::mpsc::unbounded_channel::<StatusUpdate>();
     // Watch the SDK config for the current org; every coordinator reads the
@@ -86,6 +92,7 @@ pub(crate) fn spawn_cloud_coordinators(
     let connection = spawn_connection_monitor(
         Arc::clone(&client),
         event_bus.clone(),
+        reachable,
         shutdown_tx.subscribe(),
     );
     let registration = spawn_registration(
@@ -125,11 +132,15 @@ pub(crate) fn spawn_cloud_coordinators(
         org_rx.clone(),
         shutdown_tx.subscribe(),
     );
+    // The dispatcher's command inbox. Bounded so a busy dispatcher slows its
+    // senders rather than letting commands queue without limit.
+    let (commands_tx, commands_rx) = tokio::sync::mpsc::channel::<RecordingCommand>(64);
     let recording_start = spawn_recording_start_notifier(
         state_store.clone(),
         event_bus.clone(),
         Arc::clone(&client),
         org_rx.clone(),
+        commands_tx.clone(),
         shutdown_tx.subscribe(),
     );
     let recording_stop = spawn_recording_stop_notifier(
@@ -139,15 +150,35 @@ pub(crate) fn spawn_cloud_coordinators(
         org_rx.clone(),
         shutdown_tx.subscribe(),
     );
+    let robot_resolver = spawn_robot_resolver(
+        state_store.clone(),
+        event_bus.clone(),
+        Arc::clone(&client),
+        crate::storage::paths::robot_packages_root(&recordings_root),
+        shutdown_tx.subscribe(),
+    );
+    let dataset_resolver = spawn_dataset_resolver(
+        state_store.clone(),
+        event_bus.clone(),
+        Arc::clone(&client),
+        shutdown_tx.subscribe(),
+    );
+    let notifications_store = state_store.clone();
     let recording_cancel = spawn_recording_cancel_notifier(
         state_store,
-        event_bus,
+        event_bus.clone(),
         Arc::clone(&client),
         org_rx.clone(),
         shutdown_tx.subscribe(),
     );
-    let (notifications_rx, recording_notifications) =
-        spawn_recording_notifications(client, org_rx, shutdown_tx.subscribe());
+    let recording_notifications = spawn_recording_notifications(
+        client,
+        org_rx,
+        notifications_store,
+        event_bus,
+        commands_tx,
+        shutdown_tx.subscribe(),
+    );
 
     (
         CloudHandles {
@@ -161,7 +192,9 @@ pub(crate) fn spawn_cloud_coordinators(
             recording_stop,
             recording_cancel,
             recording_notifications,
+            dataset_resolver,
+            robot_resolver,
         },
-        notifications_rx,
+        commands_rx,
     )
 }

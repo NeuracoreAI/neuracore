@@ -217,6 +217,7 @@ def setup_logging(output_dir: str, rank: int = 0) -> None:
         handlers=handlers,
         force=True,
     )
+    logging.getLogger("neuracore").setLevel(logging.DEBUG)
 
 
 def get_model_and_algorithm_config(

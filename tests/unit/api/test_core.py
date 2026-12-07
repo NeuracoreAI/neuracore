@@ -9,13 +9,14 @@ import requests_mock
 import neuracore as nc
 from neuracore.api import core as api_core
 from neuracore.api.globals import GlobalSingleton
-from neuracore.core import robot as core_robot
 from neuracore.core.auth import Auth, get_auth
+from neuracore.core.config.config_manager import get_config_manager
 from neuracore.core.const import API_URL
 from neuracore.core.exceptions import (
     AuthenticationError,
     RobotArchivedError,
     RobotError,
+    ServerUnreachableError,
     VersionMismatchError,
 )
 from neuracore.core.robot import Robot
@@ -90,7 +91,6 @@ def test_logout_resets_global_state_when_listener_raises(temp_config_dir):
     """A failing teardown listener must not leave stale public API state."""
     global_state = api_core.GlobalSingleton()
     global_state._active_robot = Mock()
-    global_state._active_dataset_id = "dataset-id"
     global_state._active_dataset = Mock()
     global_state._has_validated_version = True
 
@@ -105,7 +105,6 @@ def test_logout_resets_global_state_when_listener_raises(temp_config_dir):
         auth.remove_listener(Auth.LOGOUT_EVENT, failing_listener)
 
     assert global_state._active_robot is None
-    assert global_state._active_dataset_id is None
     assert global_state._active_dataset is None
     assert global_state._has_validated_version is False
 
@@ -196,23 +195,159 @@ def test_login_version_check_service_unavailable_is_not_version_mismatch(
     assert "pip install --upgrade neuracore" not in str(exc_info.value)
 
 
-def test_login_version_check_connection_error_surfaces_cleanly(
-    monkeypatch, reset_neuracore
+def test_login_offline_saves_the_key_unverified_when_none_is_saved(
+    temp_config_dir, monkeypatch, reset_neuracore
 ):
-    def raise_connection_error(*args, **kwargs):
-        raise requests.exceptions.ConnectionError(
-            "Connection reset by peer during verify-version"
+    monkeypatch.delenv("NEURACORE_API_KEY", raising=False)
+    with requests_mock.Mocker() as m:
+        m.get(
+            f"{API_URL}/auth/verify-version",
+            exc=requests.exceptions.ConnectionError("network is unreachable"),
+        )
+        verify_key = m.post(f"{API_URL}/auth/verify-api-key")
+
+        with pytest.warns(UserWarning, match="API key was not verified") as warned:
+            nc.login("test_api_key")
+
+    assert warned[0].filename == __file__
+    auth = get_auth()
+    assert auth.is_offline
+    assert not auth.is_authenticated
+    assert not verify_key.called
+    with open(temp_config_dir / "config.json") as f:
+        assert json.load(f)["api_key"] == "test_api_key"
+    with pytest.raises(ServerUnreachableError):
+        auth.get_headers()
+    nc.logout()
+
+
+def test_login_offline_keeps_a_saved_key(temp_config_dir, monkeypatch, reset_neuracore):
+    # The saved key was verified; the one given now may be mistyped, and the
+    # data daemon uploads with whatever is saved.
+    monkeypatch.delenv("NEURACORE_API_KEY", raising=False)
+    config_manager = get_config_manager()
+    config_manager.config.api_key = "saved_api_key"
+    config_manager.save_config()
+    with requests_mock.Mocker() as m:
+        m.get(
+            f"{API_URL}/auth/verify-version",
+            exc=requests.exceptions.ConnectionError("network is unreachable"),
         )
 
-    monkeypatch.setattr(
-        "neuracore.core.auth.thread_local_session",
-        lambda **_kwargs: type("_Session", (), {"get": raise_connection_error})(),
-    )
+        with pytest.warns(UserWarning, match="the saved one is kept"):
+            nc.login("other_api_key")
 
-    with pytest.raises(AuthenticationError) as exc_info:
-        nc.login("test_api_key")
+    assert get_auth().is_offline
+    with open(temp_config_dir / "config.json") as f:
+        assert json.load(f)["api_key"] == "saved_api_key"
+    nc.logout()
 
-    assert "Connection reset by peer during verify-version" in str(exc_info.value)
+
+def test_login_offline_without_a_key_does_not_prompt(
+    temp_config_dir, monkeypatch, reset_neuracore
+):
+    monkeypatch.delenv("NEURACORE_API_KEY", raising=False)
+
+    def prompt(*args, **kwargs):
+        raise AssertionError("must not prompt for credentials while offline")
+
+    monkeypatch.setattr("neuracore.core.auth.get_api_key", prompt)
+    with requests_mock.Mocker() as m:
+        m.get(
+            f"{API_URL}/auth/verify-version",
+            exc=requests.exceptions.ConnectionError("network is unreachable"),
+        )
+
+        with pytest.warns(UserWarning, match="neuracore login"):
+            nc.login()
+
+    assert get_auth().is_offline
+    assert not (temp_config_dir / "config.json").exists()
+    nc.logout()
+
+
+def test_login_offline_with_no_org_selected_says_to_select_one(
+    temp_config_dir, monkeypatch, reset_neuracore
+):
+    monkeypatch.delenv("NEURACORE_API_KEY", raising=False)
+    monkeypatch.delenv("NEURACORE_ORG_ID")
+    with requests_mock.Mocker() as m:
+        m.get(
+            f"{API_URL}/auth/verify-version",
+            exc=requests.exceptions.ConnectionError("network is unreachable"),
+        )
+
+        with pytest.warns(UserWarning) as warned:
+            nc.login("test_api_key")
+
+    messages = [str(w.message) for w in warned]
+    assert any("API key was not verified" in message for message in messages)
+    assert any("neuracore select-org" in message for message in messages)
+    assert {w.filename for w in warned} == {__file__}
+    nc.logout()
+
+
+def test_login_offline_with_an_empty_org_id_says_to_select_one(
+    temp_config_dir, monkeypatch, reset_neuracore
+):
+    monkeypatch.delenv("NEURACORE_API_KEY", raising=False)
+    monkeypatch.setenv("NEURACORE_ORG_ID", "")
+    with requests_mock.Mocker() as m:
+        m.get(
+            f"{API_URL}/auth/verify-version",
+            exc=requests.exceptions.ConnectionError("network is unreachable"),
+        )
+
+        with pytest.warns(UserWarning) as warned:
+            nc.login("test_api_key")
+
+    assert any("neuracore select-org" in str(w.message) for w in warned)
+    nc.logout()
+
+
+def test_login_offline_when_the_key_check_cannot_connect(
+    temp_config_dir, monkeypatch, reset_neuracore
+):
+    monkeypatch.delenv("NEURACORE_API_KEY", raising=False)
+    with requests_mock.Mocker() as m:
+        m.get(f"{API_URL}/auth/verify-version", status_code=200)
+        m.post(
+            f"{API_URL}/auth/verify-api-key",
+            exc=requests.exceptions.ConnectionError("connection reset"),
+        )
+
+        with pytest.warns(UserWarning, match="API key was not verified"):
+            nc.login("test_api_key")
+
+    assert get_auth().is_offline
+    nc.logout()
+
+
+def test_login_that_reaches_the_server_is_no_longer_offline(
+    temp_config_dir, monkeypatch, reset_neuracore
+):
+    monkeypatch.delenv("NEURACORE_API_KEY", raising=False)
+    with requests_mock.Mocker() as m:
+        m.get(
+            f"{API_URL}/auth/verify-version",
+            exc=requests.exceptions.ConnectionError("network is unreachable"),
+        )
+        with pytest.warns(UserWarning):
+            nc.login("test_api_key")
+
+    with requests_mock.Mocker() as m:
+        m.get(f"{API_URL}/auth/verify-version", status_code=200)
+        m.post(
+            f"{API_URL}/auth/verify-api-key",
+            json={"access_token": "test_token"},
+            status_code=200,
+        )
+        m.get(f"{API_URL}/org-management/my-orgs", json=[])
+        nc.login()
+
+    auth = get_auth()
+    assert not auth.is_offline
+    assert auth.is_authenticated
 
 
 def test_login_version_check_retries_read_timeouts(monkeypatch, reset_neuracore):
@@ -255,28 +390,22 @@ def test_connect_robot(
     reset_neuracore,
     mock_urdf,
     mocked_org_id,
-    monkeypatch,
+    fake_registry,
 ):
-    """Test robot connection."""
-    session_factory = Mock(wraps=core_robot.thread_local_session)
-    monkeypatch.setattr(core_robot, "thread_local_session", session_factory)
-    # Ensure login first
+    """connect_robot connects the robot through the daemon, with its package."""
     nc.login("test_api_key")
 
-    # Mock robot creation endpoint with a full response
-    mock_auth_requests.post(
-        f"{API_URL}/org/{mocked_org_id}/robots",
-        json={"robot_id": "mock_robot_id", "has_urdf": True},
-        status_code=200,
-    )
-
-    # Connect robot
     robot = nc.connect_robot("test_robot", urdf_path=mock_urdf)
 
-    # Verify robot connection
-    assert robot is not None
     assert robot.name == "test_robot"
-    session_factory.assert_called_once_with(retry_transient=True)
+    [spec] = fake_registry.robot_specs
+    assert (spec["org_id"], spec["name"], spec["instance"]) == (
+        mocked_org_id,
+        "test_robot",
+        0,
+    )
+    assert spec["package_path"] is not None
+    assert robot.id == "cloud-robot-test_robot"
 
 
 def test_connect_robot_starts_the_data_daemon(
@@ -332,49 +461,78 @@ def test_connect_robot_refuses_an_archived_robot(
     mock_auth_requests,
     reset_neuracore,
     mocked_org_id,
-    monkeypatch,
+    fake_registry,
 ):
-    """An archived robot gets an actionable error and no session."""
-    ensure_daemon_running = Mock(return_value=1)
-    orchestrator = Mock()
-    monkeypatch.setattr(api_core, "ensure_daemon_running", ensure_daemon_running)
-    monkeypatch.setattr(api_core, "StreamManagerOrchestrator", orchestrator)
+    """Waiting for an archived robot gives the actionable error."""
     nc.login("test_api_key")
-    mock_auth_requests.post(
-        f"{API_URL}/org/{mocked_org_id}/robots",
-        json={
-            "detail": {
-                "error": "Server text that the SDK does not show",
-                "status": 409,
-                "error_type": "ROBOT_ARCHIVED",
-            }
-        },
-        status_code=409,
-    )
+    fake_registry.set_robot_state("test_robot", "pending", "robot_archived")
 
     with pytest.raises(RobotArchivedError) as raised:
-        nc.connect_robot("test_robot")
+        nc.connect_robot("test_robot", wait=True)
 
     assert str(raised.value) == ARCHIVED_ROBOT_ERROR
-    ensure_daemon_running.assert_not_called()
-    orchestrator.assert_not_called()
-    assert api_core.GlobalSingleton()._active_robot is None
-    assert core_robot._robots == {}
 
 
-def test_connect_robot_conflict_without_archived_code_is_a_generic_error(
-    temp_config_dir, mock_auth_requests, reset_neuracore, mocked_org_id
+def test_a_refused_robot_raises_when_waited_for(
+    temp_config_dir, mock_auth_requests, reset_neuracore, fake_registry
 ):
-    """A 409 without the archived error type gives the generic connect error."""
+    """A robot the server rejected raises its reason when waited for."""
     nc.login("test_api_key")
-    mock_auth_requests.post(
-        f"{API_URL}/org/{mocked_org_id}/robots",
-        json={"detail": {"error": "Robot already exists", "status": 409}},
-        status_code=409,
-    )
+    fake_registry.set_robot_state("test_robot", "failed", "rejected")
 
-    with pytest.raises(RobotError, match="Failed to initialize robot"):
+    with pytest.raises(RobotError, match="the server rejected it"):
+        nc.connect_robot("test_robot", wait=True)
+
+
+def test_online_connect_robot_raises_the_servers_refusal_by_default(
+    temp_config_dir, mock_auth_requests, reset_neuracore, fake_registry
+):
+    """Online, connect_robot waits for the server, so a refusal raises from it."""
+    nc.login("test_api_key")
+    fake_registry.set_robot_state("test_robot", "failed", "rejected")
+
+    with pytest.raises(RobotError, match="the server rejected it"):
         nc.connect_robot("test_robot")
+
+
+def test_offline_connect_robot_returns_before_the_server_registers_it(
+    temp_config_dir, mock_auth_requests, reset_neuracore, fake_registry, monkeypatch
+):
+    """Offline, connect_robot does not wait for the server by default."""
+    nc.login("test_api_key")
+    monkeypatch.setattr(type(get_auth()), "is_offline", property(lambda self: True))
+    fake_registry.set_robot_state("test_robot", "pending")
+
+    robot = nc.connect_robot("test_robot")
+
+    assert not robot.is_registered
+
+
+def test_connect_robot_returns_at_once_when_the_daemon_runs_offline(
+    temp_config_dir, mock_auth_requests, reset_neuracore, fake_registry
+):
+    """A daemon running offline never asks the server, so nothing is waited for."""
+    nc.login("test_api_key")
+    fake_registry.set_robot_state("test_robot", "pending", "daemon_offline")
+
+    robot = nc.connect_robot("test_robot")
+
+    assert not robot.is_registered
+    with pytest.raises(RobotError, match="data daemon is running offline"):
+        nc.connect_robot("test_robot", wait=True)
+
+
+def test_connect_robot_returns_before_the_server_registers_it(
+    temp_config_dir, mock_auth_requests, reset_neuracore, fake_registry
+):
+    """Without wait, a robot still pending is connected and records by its row."""
+    nc.login("test_api_key")
+    fake_registry.set_robot_state("test_robot", "pending")
+
+    robot = nc.connect_robot("test_robot", wait=False)
+
+    assert not robot.is_registered
+    assert robot.robot_index == robot._robot_index
 
 
 def test_update_robot_name_calls_underlying_and_returns_robot_id(monkeypatch):
@@ -506,6 +664,8 @@ def test_stop_recording_forwards_wait_flag_to_robot(monkeypatch) -> None:
     completion_checks: list[str] = []
 
     class _FakeRobot:
+        id = "robot-1"
+
         def is_recording(self) -> bool:
             return True
 
@@ -540,12 +700,60 @@ def test_stop_recording_forwards_wait_flag_to_robot(monkeypatch) -> None:
     assert completion_checks == ["rec-123"]
 
 
+def test_stop_recording_wait_waits_for_the_robot_and_dataset_first(
+    monkeypatch,
+) -> None:
+    calls: list[str] = []
+
+    class _FakeRobot:
+        @property
+        def id(self) -> str:
+            calls.append("robot id")
+            return "robot-1"
+
+        def is_recording(self) -> bool:
+            return True
+
+        def get_cloud_recording_id(self) -> str:
+            calls.append("recording id")
+            return "rec-123"
+
+        def stop_recording(
+            self, timestamp: float | None = None, tags: list[str] | None = None
+        ) -> None:
+            calls.append(f"stop at {timestamp}")
+
+    class _FakeDataset:
+        dataset_index = 4
+
+        @property
+        def id(self) -> str:
+            calls.append("dataset id")
+            return "dataset-1"
+
+    clock = iter((100.0, 200.0))
+    monkeypatch.setattr(
+        api_core, "_get_robot", lambda robot_name, instance: _FakeRobot()
+    )
+    monkeypatch.setattr(GlobalSingleton(), "_active_dataset", _FakeDataset())
+    monkeypatch.setattr(api_core.time, "time", lambda: next(clock))
+    monkeypatch.setattr(
+        api_core.backend_utils, "is_recording_upload_complete", lambda _id: True
+    )
+
+    nc.stop_recording(wait=True)
+
+    assert calls == ["robot id", "dataset id", "recording id", "stop at 100.0"]
+
+
 def test_stop_recording_wait_times_out_when_upload_never_completes(
     monkeypatch,
 ) -> None:
     poll_count = 0
 
     class _FakeRobot:
+        id = "robot-1"
+
         def is_recording(self) -> bool:
             return True
 
@@ -600,6 +808,37 @@ def test_stop_recording_wait_times_out_when_upload_never_completes(
     assert poll_count == 1
 
 
+def test_stop_recording_wait_offline_stops_then_says_it_cannot_wait(
+    monkeypatch,
+) -> None:
+    stops: list[list[str] | None] = []
+
+    class _FakeRobot:
+        def is_recording(self) -> bool:
+            return True
+
+        def get_cloud_recording_id(self) -> str:
+            raise AssertionError("offline there is no cloud id to wait for")
+
+        def stop_recording(
+            self, timestamp: float | None = None, tags: list[str] | None = None
+        ) -> None:
+            stops.append(tags)
+
+    monkeypatch.setattr(
+        api_core,
+        "_get_robot",
+        lambda robot_name, instance: _FakeRobot(),
+    )
+    monkeypatch.setattr(api_core, "get_auth", lambda: SimpleNamespace(is_offline=True))
+
+    with pytest.raises(ServerUnreachableError, match="stored on this machine"):
+        nc.stop_recording(wait=True, tags=["good"])
+
+    # The tags reach a recording stopped offline too.
+    assert stops == [["good"]]
+
+
 def test_version_check_sends_sdk_and_types_versions():
     """Send both package versions using the backend query parameter names."""
     from neuracore_types import __version__ as types_version
@@ -621,17 +860,23 @@ PATCHED_NOW_US = 42_000_000
 def recording_robot(monkeypatch):
     """A recording robot whose daemon bridge is a mock."""
     robot = Robot("test_robot", instance=0, org_id="org-1")
-    robot.id = "robot-1"
+    robot._robot_index = 1
     native = MagicMock()
     monkeypatch.setattr(recording_context, "_load_native", lambda: native)
     monkeypatch.setattr(recording_context, "ensure_daemon_running", lambda: None)
     monkeypatch.setattr(api_core, "_get_robot", lambda *_args: robot)
+    # Its rows are made up, not kept by the (fake) daemon.
+    monkeypatch.setattr(api_core, "_require_daemon_rows", lambda *_args: None)
     monkeypatch.setattr(robot, "is_recording", lambda: True)
-    monkeypatch.setattr(GlobalSingleton(), "_active_dataset_id", "dataset-1")
     monkeypatch.setattr(
         GlobalSingleton(),
         "_active_dataset",
-        SimpleNamespace(id="dataset-1", name="dataset", is_shared=False),
+        SimpleNamespace(
+            name="dataset",
+            is_shared=False,
+            org_id="org-1",
+            dataset_index=4,
+        ),
     )
     monkeypatch.setattr(
         "neuracore.core.utils.timestamp_utils.now_us", lambda: PATCHED_NOW_US
@@ -651,21 +896,21 @@ def test_recording_lifecycle_passes_microseconds_to_the_daemon(
     nc.stop_recording(timestamp=timestamp)
     nc.cancel_recording(timestamp=timestamp)
 
-    assert recording_robot.start_recording.call_args.args[5] == expected_us
-    assert recording_robot.stop_recording.call_args.args[2] == expected_us
-    assert recording_robot.cancel_recording.call_args.args[2] == expected_us
+    assert recording_robot.start_recording.call_args.args[4] == expected_us
+    assert recording_robot.stop_recording.call_args.args[1] == expected_us
+    assert recording_robot.cancel_recording.call_args.args[1] == expected_us
 
 
 def test_stop_recording_sends_normalized_tags_to_the_daemon(recording_robot) -> None:
     nc.stop_recording(tags=[" Good Run", "good run", "Edge"])
 
-    assert recording_robot.stop_recording.call_args.args[3] == ["good-run", "edge"]
+    assert recording_robot.stop_recording.call_args.args[2] == ["good-run", "edge"]
 
 
 def test_stop_recording_without_tags_sends_an_empty_list(recording_robot) -> None:
     nc.stop_recording()
 
-    assert recording_robot.stop_recording.call_args.args[3] == []
+    assert recording_robot.stop_recording.call_args.args[2] == []
 
 
 @pytest.mark.parametrize("tags", [["ok", "a,b"], ["  "], "good-run", [None], ["ok", 1]])
@@ -683,5 +928,72 @@ def test_start_recording_rejects_a_timestamp_outside_the_microsecond_range(
 ) -> None:
     with pytest.raises(ValueError):
         nc.start_recording(timestamp=-1.0)
+
+    recording_robot.start_recording.assert_not_called()
+
+
+def test_start_recording_records_into_the_selected_dataset_row(
+    recording_robot,
+) -> None:
+    nc.start_recording()
+
+    assert recording_robot.start_recording.call_args.args[2] == 4
+
+
+def test_start_recording_passes_the_import_session_item_to_the_daemon(
+    recording_robot,
+) -> None:
+    nc.start_recording(import_session_id="session-1", item_key="episode-7")
+
+    recording_robot.RecordingSource.import_item.assert_called_once()
+    assert recording_robot.RecordingSource.import_item.call_args.args[:2] == (
+        "session-1",
+        "episode-7",
+    )
+    assert (
+        recording_robot.start_recording.call_args.args[0]
+        == recording_robot.RecordingSource.import_item.return_value
+    )
+    assert recording_robot.start_recording.call_args.args[5] == "org-1"
+
+
+def test_start_recording_gives_a_dataset_read_from_the_server_a_row(
+    recording_robot, fake_registry, monkeypatch
+) -> None:
+    """A dataset read from the server records into the row for its server id."""
+    dataset = SimpleNamespace(
+        id="cloud-dataset-1",
+        name="dataset",
+        is_shared=False,
+        org_id="org-1",
+        dataset_index=None,
+    )
+    monkeypatch.setattr(GlobalSingleton(), "_active_dataset", dataset)
+
+    nc.start_recording()
+
+    assert dataset.dataset_index is not None
+    assert fake_registry.dataset_row_state(dataset.dataset_index).cloud_id == (
+        "cloud-dataset-1"
+    )
+    assert recording_robot.start_recording.call_args.args[2] == dataset.dataset_index
+
+
+def test_start_recording_refuses_a_dataset_in_another_organization(
+    recording_robot, monkeypatch
+) -> None:
+    monkeypatch.setattr(GlobalSingleton()._active_dataset, "org_id", "org-2")
+
+    with pytest.raises(RobotError, match="different organizations"):
+        nc.start_recording()
+
+    recording_robot.start_recording.assert_not_called()
+
+
+def test_start_recording_without_a_dataset_raises(recording_robot, monkeypatch) -> None:
+    monkeypatch.setattr(GlobalSingleton(), "_active_dataset", None)
+
+    with pytest.raises(RobotError, match="No active dataset"):
+        nc.start_recording()
 
     recording_robot.start_recording.assert_not_called()

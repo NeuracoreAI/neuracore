@@ -17,6 +17,7 @@ from neuracore.core.data.dataset import Dataset
 from neuracore.core.data.frame_cache import get_camera_data_filenames
 from neuracore.core.data.recording import Recording
 from neuracore.core.data.sensor_paths import sensor_directory
+from neuracore.core.data.synced_recording import _describe_download_failure
 from neuracore.exporter.export import DatasetExporter, ExportFile, export_recordings
 
 VIDEO_TIMESTAMP_TOLERANCE_US = 2
@@ -84,14 +85,32 @@ class McapExporter(DatasetExporter):
         return {"$schema": "https://json-schema.org/draft/2020-12/schema", **schema}
 
     @staticmethod
-    def _download_if_present(recording: Recording, path: str) -> bytes | None:
+    def _download_failure(
+        recording: Recording, path: str, error: requests.RequestException
+    ) -> RuntimeError:
+        """Describe a failed download without the signed URL requests puts in it."""
+        return RuntimeError(
+            f"Failed to download {path} for recording {recording.name}"
+            f" ({_describe_download_failure(error)})"
+        )
+
+    @classmethod
+    def _download(cls, recording: Recording, path: str) -> bytes:
+        """Download a recording file, keeping the signed URL out of any error."""
+        try:
+            return recording.download(path)
+        except requests.RequestException as exc:
+            raise cls._download_failure(recording, path, exc) from None
+
+    @classmethod
+    def _download_if_present(cls, recording: Recording, path: str) -> bytes | None:
         """Download a recording file, returning None when storage has no such file."""
         try:
             return recording.download(path)
-        except requests.HTTPError as exc:
-            if exc.response is None or exc.response.status_code != 404:
-                raise
-            return None
+        except requests.RequestException as exc:
+            if exc.response is not None and exc.response.status_code == 404:
+                return None
+            raise cls._download_failure(recording, path, exc) from None
 
     @classmethod
     def _media(
@@ -266,7 +285,9 @@ class McapExporter(DatasetExporter):
                     )
                     for name in sorted(names):
                         prefix = sensor_directory(data_type, name)
-                        trace = json.loads(recording.download(f"{prefix}/trace.json"))
+                        trace = json.loads(
+                            self._download(recording, f"{prefix}/trace.json")
+                        )
                         if not isinstance(trace, list) or not trace:
                             raise ValueError(f"Empty or invalid trace: {prefix}.")
                         media = self._media(recording, data_type, prefix)

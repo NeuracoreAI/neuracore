@@ -3,7 +3,9 @@
 //! The thin producer owns no recording identity and no daemon state, so
 //! everything it needs to know it asks for: whether a daemon is up
 //! ([`wait_until_ready`]), which version it was built from ([`daemon_version`]),
-//! and which recording a source has open ([`query_recording_state`]).
+//! what its recordings are waiting on ([`daemon_status`]), which recording a
+//! source has open ([`query_recording_state`]), and the robots and datasets it
+//! connects and selects through the daemon ([`registry`]).
 //!
 //! Two concerns, kept apart. [`request_reply_once`] and [`poll_until`] know how
 //! to talk to an iceoryx2 request-response port — loan, send, poll for a reply,
@@ -14,7 +16,8 @@
 use std::time::{Duration, Instant};
 
 use data_daemon_shared::{
-    HealthReply, HealthRequest, LiveRecording, RecordingStateReply, VersionReply, VersionRequest,
+    HealthReply, HealthRequest, LiveRecording, RecordingStateReply, RegistryReply, RegistryRequest,
+    StatusReply, StatusRequest, VersionReply, VersionRequest,
 };
 use iceoryx2::port::client::Client;
 use iceoryx2::prelude::ipc;
@@ -30,10 +33,24 @@ const RECEIVE_POLL: Duration = Duration::from_millis(2);
 const HEALTH_POLL_INTERVAL: Duration = Duration::from_millis(25);
 /// How long a single health request waits for the daemon's reply before re-asking.
 const HEALTH_RESPONSE_WAIT: Duration = Duration::from_millis(20);
+/// Interval between successive registry requests while the daemon is silent.
+const REGISTRY_POLL_INTERVAL: Duration = Duration::from_millis(25);
+/// How long a single registry request waits for the daemon's reply before
+/// re-asking. Answering only reads or writes the daemon's state store.
+const REGISTRY_RESPONSE_WAIT: Duration = Duration::from_millis(250);
 /// Interval between successive version requests to the daemon.
 const VERSION_POLL_INTERVAL: Duration = Duration::from_millis(25);
 /// How long a single version request waits for the daemon's reply before re-asking.
 const VERSION_RESPONSE_WAIT: Duration = Duration::from_millis(20);
+
+/// Interval between successive status requests to the daemon.
+const STATUS_POLL_INTERVAL: Duration = Duration::from_millis(25);
+
+/// How long a single status request waits for the daemon's reply before
+/// re-asking. Longer than the version wait: the daemon reads its state store
+/// to answer.
+const STATUS_RESPONSE_WAIT: Duration =
+    Duration::from_millis(data_daemon_shared::service_name::STATUS_RESPONSE_WAIT_MS);
 
 pub(crate) fn bounded_timeout(timeout_s: f64) -> Duration {
     // Clamp before converting: `Duration::from_secs_f64` panics on a non-finite
@@ -164,6 +181,34 @@ pub(crate) fn daemon_version(timeout_s: f64) -> Result<Option<String>, ProducerE
     )
 }
 
+/// Block (with the GIL released by the caller) until the daemon reports what
+/// its recordings are waiting on, or `timeout_s` elapses.
+///
+/// `Ok(None)` means nothing answered within `timeout_s`: no daemon, one older
+/// than the status service, or one whose store could not be read.
+pub(crate) fn daemon_status(timeout_s: f64) -> Result<Option<StatusReply>, ProducerError> {
+    let nonce = now_ns() as u64;
+    let request_bytes = StatusRequest { nonce }.encode()?;
+    poll_until(
+        Instant::now() + bounded_timeout(timeout_s),
+        STATUS_POLL_INTERVAL,
+        || {
+            with_producer(|state| {
+                request_reply_once(
+                    &state.status_client,
+                    &request_bytes,
+                    STATUS_RESPONSE_WAIT,
+                    "status",
+                    |payload| {
+                        let reply = StatusReply::decode(payload)?;
+                        Ok((reply.nonce == nonce).then_some(reply))
+                    },
+                )
+            })
+        },
+    )
+}
+
 /// Ask the daemon which recording, if any, `request_bytes` names a source for.
 ///
 /// Single-shot: one request, one bounded wait, because the caller is a poll
@@ -187,4 +232,52 @@ pub(crate) fn query_recording_state(
             |payload| Ok(Some(RecordingStateReply::decode(payload)?.recording)),
         )
     })
+}
+
+/// Send `request` to the daemon's registry service once and wait up to
+/// `timeout_s` for its reply.
+///
+/// For a request whose answer waits on the network: re-asking would start
+/// the work again. `Ok(None)` means nothing answered in time.
+pub(crate) fn registry_once(
+    request: &RegistryRequest,
+    timeout_s: f64,
+) -> Result<Option<RegistryReply>, ProducerError> {
+    let request_bytes = request.encode()?;
+    with_producer(|state| {
+        request_reply_once(
+            &state.registry_client,
+            &request_bytes,
+            bounded_timeout(timeout_s),
+            "registry",
+            |payload| Ok(Some(RegistryReply::decode(payload)?)),
+        )
+    })
+}
+
+/// Send `request` to the daemon's registry service, re-asking until it
+/// answers or `timeout_s` elapses.
+///
+/// `Ok(None)` means nothing answered in time. Re-asking is safe: connecting a
+/// robot or selecting a dataset finds the row an earlier attempt made.
+pub(crate) fn registry(
+    request: &RegistryRequest,
+    timeout_s: f64,
+) -> Result<Option<RegistryReply>, ProducerError> {
+    let request_bytes = request.encode()?;
+    poll_until(
+        Instant::now() + bounded_timeout(timeout_s),
+        REGISTRY_POLL_INTERVAL,
+        || {
+            with_producer(|state| {
+                request_reply_once(
+                    &state.registry_client,
+                    &request_bytes,
+                    REGISTRY_RESPONSE_WAIT,
+                    "registry",
+                    |payload| Ok(Some(RegistryReply::decode(payload)?)),
+                )
+            })
+        },
+    )
 }

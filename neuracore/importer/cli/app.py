@@ -96,8 +96,20 @@ def import_dataset(
     random_sample: int | None = typer.Option(
         None,
         "--random-sample",
-        help="If set, import only this many episodes chosen at random for sampling.",
+        help=(
+            "If set, import only this many episodes chosen at random for "
+            "sampling. A rerun samples the same episodes."
+        ),
         min=1,
+    ),
+    new_session: str | None = typer.Option(
+        None,
+        "--new-session",
+        metavar="LABEL",
+        help=(
+            "Import into a new import session with this label instead of "
+            "resuming an earlier import of the same episodes."
+        ),
     ),
     storage_limit: str = typer.Option(
         "5gb",
@@ -136,6 +148,7 @@ def import_dataset(
             random_sample=random_sample,
             storage_limit=storage_limit_bytes,
             debug_target_ee_frame=debug_target_ee_frame,
+            new_session=new_session,
         )
     except (
         CLIError,

@@ -1,4 +1,5 @@
 transformers==4.53.2
+kernels<0.13
 scipy>=1.14.0
 scikit-learn>=1.5.0
 pandas>=2.2.0

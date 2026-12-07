@@ -45,10 +45,11 @@ use data_daemon_shared::service_name::{
     COMMANDS, COMMANDS_MAX_PAYLOAD_BYTES, HEALTH, HEALTH_MAX_PAYLOAD_BYTES,
     LIFECYCLE_SUBSCRIBER_BUFFER_SIZE, MAX_NODES_PER_SERVICE, MAX_PUBLISHERS_PER_SERVICE,
     MAX_REQUEST_RESPONSE_CLIENTS_PER_SERVICE, MAX_REQUEST_RESPONSE_SERVERS_PER_SERVICE,
-    MAX_SUBSCRIBERS_PER_SERVICE, RECORDING_STATE, RECORDING_STATE_MAX_PAYLOAD_BYTES, VERSION,
+    MAX_SUBSCRIBERS_PER_SERVICE, RECORDING_STATE, RECORDING_STATE_MAX_PAYLOAD_BYTES, REGISTRY,
+    REGISTRY_MAX_PAYLOAD_BYTES, STATUS, STATUS_MAX_PAYLOAD_BYTES, VERSION,
     VERSION_MAX_PAYLOAD_BYTES,
 };
-use data_daemon_shared::{microseconds_to_seconds, BatchedDataItem, Envelope};
+use data_daemon_shared::{microseconds_to_seconds, BatchedDataItem, Envelope, Source};
 use iceoryx2::node::{Node, NodeBuilder};
 use iceoryx2::port::client::Client;
 use iceoryx2::port::publisher::Publisher;
@@ -107,6 +108,11 @@ pub(crate) struct ProducerState {
     /// Request-response client used to ask the daemon which recording, if any,
     /// a source currently has open.
     pub(crate) recording_state_client: Client<ipc::Service, [u8], (), [u8], ()>,
+    /// Service handle held alongside the registry client.
+    _registry_service: QueryPortFactory<ipc::Service, [u8], (), [u8], ()>,
+    /// Request-response client used to connect robots and select datasets
+    /// through the daemon, and to read their state.
+    pub(crate) registry_client: Client<ipc::Service, [u8], (), [u8], ()>,
     /// Service handle held alongside the health client so port discovery doesn't
     /// race the handle going out of scope.
     _health_service: QueryPortFactory<ipc::Service, [u8], (), [u8], ()>,
@@ -117,6 +123,11 @@ pub(crate) struct ProducerState {
     _version_service: QueryPortFactory<ipc::Service, [u8], (), [u8], ()>,
     /// Request-response client used to read the running daemon's build version.
     pub(crate) version_client: Client<ipc::Service, [u8], (), [u8], ()>,
+    /// Service handle held alongside the status client so port discovery
+    /// doesn't race the handle going out of scope.
+    _status_service: QueryPortFactory<ipc::Service, [u8], (), [u8], ()>,
+    /// Request-response client used to ask what the daemon is waiting on.
+    pub(crate) status_client: Client<ipc::Service, [u8], (), [u8], ()>,
 }
 
 /// Work item for the publisher thread.
@@ -125,8 +136,7 @@ pub(crate) enum PublishMsg {
     /// `BatchedData`. Serialisation happens on the publisher thread, off the
     /// caller.
     Joint {
-        robot_id: String,
-        robot_instance: i64,
+        source: Source,
         data_type: String,
         /// Joint names joined by `\0` (split + zipped with `values` here, off
         /// the caller's GIL-held path).
@@ -137,8 +147,7 @@ pub(crate) enum PublishMsg {
     },
     /// One JSON sample to publish as a `Data` envelope.
     Json {
-        robot_id: String,
-        robot_instance: i64,
+        source: Source,
         data_type: String,
         sensor_name: String,
         payload: Vec<u8>,
@@ -257,8 +266,7 @@ fn publish_loop(rx: Receiver<PublishMsg>) {
     while let Ok(msg) = rx.recv() {
         let result = match msg {
             PublishMsg::Joint {
-                robot_id,
-                robot_instance,
+                source,
                 data_type,
                 joined_names,
                 values,
@@ -282,8 +290,7 @@ fn publish_loop(rx: Receiver<PublishMsg>) {
                     }
                 }
                 publish(&Envelope::BatchedData {
-                    robot_id,
-                    robot_instance,
+                    source,
                     data_type,
                     publish_timestamp_ns,
                     timestamp_us,
@@ -291,16 +298,14 @@ fn publish_loop(rx: Receiver<PublishMsg>) {
                 })
             }
             PublishMsg::Json {
-                robot_id,
-                robot_instance,
+                source,
                 data_type,
                 sensor_name,
                 payload,
                 timestamp_us,
                 publish_timestamp_ns,
             } => publish(&Envelope::Data {
-                robot_id,
-                robot_instance,
+                source,
                 data_type,
                 sensor_name: Some(sensor_name),
                 publish_timestamp_ns,
@@ -363,10 +368,14 @@ fn build_producer_state() -> Result<ProducerState, ProducerError> {
 
     let (recording_state_service, recording_state_client) =
         open_query_client(&node, RECORDING_STATE, RECORDING_STATE_MAX_PAYLOAD_BYTES)?;
+    let (registry_service, registry_client) =
+        open_query_client(&node, REGISTRY, REGISTRY_MAX_PAYLOAD_BYTES)?;
     let (health_service, health_client) =
         open_query_client(&node, HEALTH, HEALTH_MAX_PAYLOAD_BYTES)?;
     let (version_service, version_client) =
         open_query_client(&node, VERSION, VERSION_MAX_PAYLOAD_BYTES)?;
+    let (status_service, status_client) =
+        open_query_client(&node, STATUS, STATUS_MAX_PAYLOAD_BYTES)?;
 
     Ok(ProducerState {
         _node: node,
@@ -374,10 +383,14 @@ fn build_producer_state() -> Result<ProducerState, ProducerError> {
         commands_publisher,
         _recording_state_service: recording_state_service,
         recording_state_client,
+        _registry_service: registry_service,
+        registry_client,
         _health_service: health_service,
         health_client,
         _version_service: version_service,
         version_client,
+        _status_service: status_service,
+        status_client,
     })
 }
 

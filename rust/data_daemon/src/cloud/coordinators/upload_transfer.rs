@@ -20,7 +20,6 @@ use tokio::time::{sleep, timeout};
 
 use super::status::StatusUpdate;
 use crate::api::ApiClient;
-use crate::cloud::OrgIdRx;
 use crate::state::{DaemonEvent, EventBus, TraceRecord, TraceWriteHandle};
 
 /// Chunk size used for resumable uploads.
@@ -42,18 +41,20 @@ pub const CHUNK_SIZE: usize = 16 * 1024 * 1024;
 /// (`parse_resume_offset`) re-derives the committed offset from the server on
 /// restart, so a stale DB offset only costs re-sending at most this many chunks.
 const PROGRESS_PERSIST_EVERY_CHUNKS: u32 = 4;
-/// Maximum retries for a single chunk.
-const MAX_RETRIES: u32 = 5;
+/// Maximum retries for a single chunk, part or Complete request.
+pub(crate) const MAX_RETRIES: u32 = 5;
 /// Hard deadline for a single chunk PUT. Belt-and-braces over the reqwest
 /// client-level timeout, which can silently fail to fire for direct GCS
 /// resumable session URI uploads. A retry of a full chunk gets all of this time.
 const CHUNK_UPLOAD_TIMEOUT: Duration = Duration::from_secs(200);
 /// Latency time for each attempt of a chunk.
 const CHUNK_LATENCY_FLOOR: Duration = Duration::from_secs(2);
+/// Chunks smaller than this are small files: one request sends the whole file.
+const SMALL_CHUNK_BYTES: usize = 1024 * 1024;
 /// Minimum transfer speed for the first attempt, in bits per second.
-const FIRST_ATTEMPT_MIN_SPEED_BPS: f64 = 1_000_000.0;
+pub(crate) const FIRST_ATTEMPT_MIN_SPEED_BPS: f64 = 1_000_000.0;
 /// Lowest minimum transfer speed for a retry, in bits per second.
-const RETRY_MIN_SPEED_BPS: f64 = 500_000.0;
+pub(crate) const RETRY_MIN_SPEED_BPS: f64 = 500_000.0;
 
 /// Returns the time limit for one chunk PUT attempt.
 ///
@@ -92,12 +93,51 @@ impl From<String> for UploadFileError {
     }
 }
 
+/// Asks the backend for a new resumable session after the current one expired
+/// or stalled. `reason` is only used for the retry perf event.
+#[allow(clippy::too_many_arguments)]
+async fn fetch_fresh_session(
+    client: &Arc<ApiClient>,
+    org_id: &str,
+    recording_id: &str,
+    cloud_filepath: &str,
+    content_type: &str,
+    recording_index: i64,
+    trace_id: &str,
+    reason: &str,
+) -> Result<String, UploadFileError> {
+    crate::perf_events::emit(
+        "retry_backoff",
+        "scheduled",
+        Some(recording_index),
+        Some(trace_id),
+        None,
+        serde_json::json!({
+            "retry_domain": "upload",
+            "reason": reason,
+            "filename": cloud_filepath,
+            "backoff_ms": 0,
+        }),
+    );
+    match client
+        .fetch_resumable_upload_url(org_id, recording_id, cloud_filepath, content_type)
+        .await
+    {
+        Ok(new_uri) => Ok(new_uri),
+        Err(error) if error.is_recording_cancelled() => Err(UploadFileError::RecordingCancelled),
+        Err(error) if error.is_not_found() => Err(UploadFileError::RecordingNotFound),
+        Err(error) => Err(UploadFileError::Retry(format!(
+            "failed to fetch fresh session URI: {error}"
+        ))),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn upload_one_file(
     client: &Arc<ApiClient>,
     trace_writer: &TraceWriteHandle,
     bus: &EventBus,
-    org_rx: &OrgIdRx,
+    org_id: Option<&str>,
     status_tx: &tokio::sync::mpsc::UnboundedSender<StatusUpdate>,
     trace: &TraceRecord,
     recording_id: &str,
@@ -122,7 +162,7 @@ pub(crate) async fn upload_one_file(
     let mut session_uri = session_uri;
     let recording_index = trace.recording_index;
     let trace_id = trace.trace_id.clone();
-    let Some(org_id) = org_rx.borrow().clone() else {
+    let Some(org_id) = org_id.map(str::to_string) else {
         return Err(UploadFileError::Retry(
             "no current org_id configured; cannot refresh session URI".to_string(),
         ));
@@ -141,6 +181,8 @@ pub(crate) async fn upload_one_file(
     // returning repeated zero-advance 308s) so a misbehaving server cannot wedge
     // this upload task — and its concurrency permit — in an infinite loop.
     let mut stalled_iterations: u32 = 0;
+    // A stalled small file gets one new session; a second stall retries on it.
+    let mut swapped_session_on_stall = false;
     while offset < total_bytes {
         let offset_before = offset;
         let chunk_end = (offset + CHUNK_SIZE as u64).min(total_bytes) - 1;
@@ -167,6 +209,10 @@ pub(crate) async fn upload_one_file(
                 recording_index,
                 trace_id: &trace_id,
                 cloud_filepath,
+                swap_session_on_stall: !swapped_session_on_stall
+                    && offset == 0
+                    && is_final
+                    && chunk_len < SMALL_CHUNK_BYTES,
             },
         )
         .await?;
@@ -228,44 +274,46 @@ pub(crate) async fn upload_one_file(
                     path = %local_path.display(),
                     "upload session expired; requesting fresh URI"
                 );
-                crate::perf_events::emit(
-                    "retry_backoff",
-                    "scheduled",
-                    Some(recording_index),
-                    Some(&trace_id),
-                    None,
-                    serde_json::json!({
-                        "retry_domain": "upload",
-                        "reason": "session_expired",
-                        "filename": cloud_filepath,
-                        "backoff_ms": 0,
-                    }),
+                session_uri = fetch_fresh_session(
+                    client,
+                    &org_id,
+                    recording_id,
+                    cloud_filepath,
+                    content_type,
+                    recording_index,
+                    &trace_id,
+                    "session_expired",
+                )
+                .await?;
+                // A new session means the server has zero bytes for this file;
+                // restart from offset 0 and rehash.
+                offset = 0;
+                crc = 0;
+                server_crc = None;
+                continue;
+            }
+            PutChunkOutcome::Stalled => {
+                swapped_session_on_stall = true;
+                tracing::info!(
+                    trace_id,
+                    path = %local_path.display(),
+                    "upload stalled; requesting fresh URI"
                 );
-                match client
-                    .fetch_resumable_upload_url(&org_id, recording_id, cloud_filepath, content_type)
-                    .await
-                {
-                    Ok(new_uri) => {
-                        session_uri = new_uri;
-                        // A new session means the server has zero bytes for
-                        // this file; restart from offset 0 and rehash.
-                        offset = 0;
-                        crc = 0;
-                        server_crc = None;
-                        continue;
-                    }
-                    Err(error) if error.is_recording_cancelled() => {
-                        return Err(UploadFileError::RecordingCancelled);
-                    }
-                    Err(error) if error.is_not_found() => {
-                        return Err(UploadFileError::RecordingNotFound);
-                    }
-                    Err(error) => {
-                        return Err(UploadFileError::Retry(format!(
-                            "failed to fetch fresh session URI: {error}"
-                        )));
-                    }
-                }
+                session_uri = fetch_fresh_session(
+                    client,
+                    &org_id,
+                    recording_id,
+                    cloud_filepath,
+                    content_type,
+                    recording_index,
+                    &trace_id,
+                    "stalled",
+                )
+                .await?;
+                offset = 0;
+                crc = 0;
+                server_crc = None;
+                continue;
             }
             PutChunkOutcome::Failed { status, body } => {
                 return Err(UploadFileError::Retry(format!(
@@ -326,6 +374,7 @@ pub(crate) async fn upload_one_file(
                 recording_index,
                 trace_id: &trace_id,
                 cloud_filepath,
+                swap_session_on_stall: false,
             },
         )
         .await?;
@@ -388,6 +437,10 @@ enum PutChunkOutcome {
     /// 410/404 — the resumable session is gone. The caller must call
     /// `/resumable_upload_url` to obtain a fresh one.
     SessionExpired,
+    /// The first attempt to send a whole small file timed out. The caller
+    /// should start a new session and send the file again, instead of sending
+    /// it again to the session that did not answer.
+    Stalled,
     /// Any other non-retryable status; the caller surfaces it as a hard
     /// error and lets the upload coordinator roll the trace to `retrying`.
     Failed { status: StatusCode, body: String },
@@ -404,6 +457,7 @@ struct PutChunkRequest<'a> {
     recording_index: i64,
     trace_id: &'a str,
     cloud_filepath: &'a str,
+    swap_session_on_stall: bool,
 }
 
 async fn put_chunk(
@@ -420,6 +474,7 @@ async fn put_chunk(
         recording_index,
         trace_id,
         cloud_filepath,
+        swap_session_on_stall,
     } = request;
     let mut headers = HeaderMap::new();
     let content_range = if chunk.is_empty() {
@@ -498,6 +553,17 @@ async fn put_chunk(
                         bytes = chunk.len(),
                         "upload chunk PUT timed out; retrying"
                     );
+                    if swap_session_on_stall && attempt == 0 {
+                        emit_upload_retry(
+                            recording_index,
+                            trace_id,
+                            cloud_filepath,
+                            1,
+                            "stalled_new_session",
+                            Duration::ZERO,
+                        );
+                        return Ok(PutChunkOutcome::Stalled);
+                    }
                     if attempt + 1 >= MAX_RETRIES {
                         return Err(format!(
                             "chunk PUT timed out after {}ms ({MAX_RETRIES} attempts exhausted)",
@@ -604,7 +670,7 @@ fn emit_upload_retry(
 /// client's configured `max_backoff`. At [`MAX_RETRIES`] the cap never binds in
 /// production (the largest delay reached is 8s), but exposing it lets tests
 /// drive the retry path without real-time sleeps.
-fn backoff(attempt: u32, max: Duration) -> Duration {
+pub(crate) fn backoff(attempt: u32, max: Duration) -> Duration {
     let secs = 2u64.saturating_pow(attempt.saturating_sub(1));
     Duration::from_secs(secs).min(max)
 }
@@ -744,6 +810,7 @@ mod tests {
                 recording_index: 1,
                 trace_id: "trace",
                 cloud_filepath: "JOINT_POSITIONS/trace.json",
+                swap_session_on_stall: false,
             },
         )
         .await
@@ -753,6 +820,49 @@ mod tests {
         // The first deadline is about 2.2s. A 1s backoff makes this more than 3s.
         assert!(started.elapsed() < Duration::from_secs(3));
         assert_eq!(server.received_requests().await.expect("requests").len(), 2);
+    }
+
+    #[tokio::test]
+    async fn put_chunk_returns_stalled_when_asked_to_swap_the_session() {
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .and(path("/upload"))
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(30)))
+            .mount(&server)
+            .await;
+        let client = Arc::new(
+            ApiClient::new(
+                ApiClientOptions::new(server.uri()),
+                Arc::new(StaticAuthProvider::new("test-token")),
+            )
+            .expect("client"),
+        );
+        let session_uri = format!("{}/upload", server.uri());
+        let chunk = Bytes::from(vec![0u8; 19_291]);
+
+        let started = Instant::now();
+        let outcome = put_chunk(
+            &client,
+            PutChunkRequest {
+                session_uri: &session_uri,
+                chunk_end: chunk.len() as u64 - 1,
+                total_bytes: chunk.len() as u64,
+                chunk,
+                chunk_start: 0,
+                is_final: true,
+                recording_index: 1,
+                trace_id: "trace",
+                cloud_filepath: "JOINT_POSITIONS/trace.json",
+                swap_session_on_stall: true,
+            },
+        )
+        .await
+        .expect("put_chunk");
+
+        assert!(matches!(outcome, PutChunkOutcome::Stalled));
+        // It gives up at the first deadline, about 2.2s, without a second request.
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert_eq!(server.received_requests().await.expect("requests").len(), 1);
     }
 
     #[test]
