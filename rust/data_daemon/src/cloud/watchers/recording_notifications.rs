@@ -47,6 +47,7 @@ const RECONNECT_MAX: Duration = Duration::from_secs(30);
 /// How often a held start is matched again when no robot is registered, in
 /// case a registration was missed.
 const HOLD_RECHECK: Duration = Duration::from_secs(30);
+const SUBSCRIBE_RESPONSE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Cap on a single SSE frame; anything larger is a malformed stream.
 const MAX_FRAME_BYTES: usize = 256 * 1024;
 
@@ -188,12 +189,19 @@ async fn consume(
     let url = client.url(&format!("/stream/org/{org_id}/recording/notifications"));
 
     let requested = Instant::now();
-    let response = stream_client
+    let subscribe_request = stream_client
         .get(&url)
         .header(reqwest::header::ACCEPT, "text/event-stream")
         .bearer_auth(&token)
-        .send()
+        .send();
+    let response = tokio::time::timeout(SUBSCRIBE_RESPONSE_TIMEOUT, subscribe_request)
         .await
+        .map_err(|_| {
+            StreamEnded::Failed(format!(
+                "no response within {} s",
+                SUBSCRIBE_RESPONSE_TIMEOUT.as_secs()
+            ))
+        })?
         .map_err(|error| {
             let request_ms = requested.elapsed().as_millis();
             StreamEnded::Failed(format!("{error:?} (after {request_ms} ms)"))
@@ -1045,5 +1053,33 @@ mod tests {
     fn ignores_unparsable_and_unhandled_frames() {
         assert!(parse_notification("not json").is_empty());
         assert!(parse_notification(r#"{"type":"SAVED","payload":{}}"#).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_subscribe_the_backend_leaves_unanswered_fails_so_it_is_retried() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::path(
+            "/stream/org/org-1/recording/notifications",
+        ))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_delay(Duration::from_secs(60)))
+        .mount(&server)
+        .await;
+        let options = crate::api::ApiClientOptions {
+            base_url: server.uri(),
+            timeout: Duration::from_secs(5),
+            max_retries: 1,
+            max_backoff: Duration::from_secs(1),
+        };
+        let auth = Arc::new(crate::api::auth::StaticAuthProvider::new("token-1"));
+        let client = ApiClient::new(options, auth).unwrap();
+        let (store, _dir) = open_store().await;
+        let (matcher, _rx) = matcher(&store);
+
+        let outcome = consume(&reqwest::Client::new(), &client, matcher).await;
+
+        assert!(
+            matches!(outcome, Err(StreamEnded::Failed(ref reason)) if reason.starts_with("no response")),
+            "{outcome:?}"
+        );
     }
 }
