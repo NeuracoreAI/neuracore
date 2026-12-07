@@ -48,6 +48,7 @@ from tests.integration.ml.shared.dataset import (
     collect_demo_data,
     wait_for_dataset_recording_count,
 )
+from tests.integration.ml.shared.endpoint import wait_for_endpoint
 from tests.integration.ml.shared.training import (
     ACTIVE_VM_STATUSES,
     RESUME_ACCEPTED_STATUSES,
@@ -147,27 +148,9 @@ MUTATION_CNNMLP_CONFIG = {
 # Inference constants and helpers
 # ---------------------------------------------------------------------------
 
-ENDPOINT_POLL_SECONDS = 20
-ENDPOINT_TIMEOUT_MINUTES = 30
 ENDPOINT_TTL_SECONDS = 60 * 30
 LOCAL_SERVER_PORT = 8181
 MUJOCO_ROBOT_NAME = "Mujoco VX300s"
-
-
-def wait_for_endpoint(
-    endpoint_id: str, timeout_minutes: int = ENDPOINT_TIMEOUT_MINUTES
-) -> str:
-    deadline = time.time() + timeout_minutes * 60
-    while True:
-        status = nc.get_endpoint_status(endpoint_id=endpoint_id)
-        logger.info(f"Endpoint {endpoint_id}: {status}")
-        if status != "creating":
-            return status
-        assert time.time() < deadline, (
-            f"Endpoint {endpoint_id} did not become "
-            f"active within {timeout_minutes} minutes"
-        )
-        time.sleep(ENDPOINT_POLL_SECONDS)
 
 
 def make_sync_point(
