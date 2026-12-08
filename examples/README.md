@@ -41,6 +41,13 @@ The data collection example demonstrates how to:
 python example_data_collection_vx300s.py --record --num_episodes=1
 ```
 
+Run the rolling ball variant of the same scene, where the left arm rolls a red ball
+across the table and the right arm catches it while it is still moving (each episode
+uses a different direction and speed):
+```bash
+python example_data_collection_vx300s_rolling_ball.py --record --num_episodes=1
+```
+
 run the bigym example and record the demos:
 
 ```bash 
