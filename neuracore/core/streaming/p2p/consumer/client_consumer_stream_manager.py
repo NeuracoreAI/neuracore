@@ -82,6 +82,9 @@ class ClientConsumerStreamManager(BaseP2PStreamManager):
         )
         self.streaming.add_listener(EnabledManager.DISABLED, self._on_close)
         self.connections: dict[str, PeerToPeerConsumerConnection] = {}
+        # Last samples per remote node. A replacement connection starts empty,
+        # so this keeps data already received when a link is renegotiated.
+        self._retained_data: dict[str, SynchronizedPoint] = {}
         # Each signalling stream has its own TURN credentials.
         self.ice_configs: dict[str, IceConfig] = {}
 
@@ -144,17 +147,48 @@ class ClientConsumerStreamManager(BaseP2PStreamManager):
         self.ice_configs[target.stream_id] = ice_config
         return ice_config
 
-    def get_latest_data(self) -> SynchronizedPoint:
-        """Gets a sync point consisting of the latest data from all connections.
+    def _remember(self, remote_stream_id: str, data: SynchronizedPoint) -> None:
+        """Keep the latest samples from one remote node.
 
-        Returns:
-            The latest data from all connections.
+        Args:
+            remote_stream_id: Remote node these samples came from.
+            data: Samples to merge into the retained sync point. Keys absent
+                from ``data`` are left as they were. An empty sync point is
+                ignored, so a replacement that has not received anything yet
+                cannot make the saved samples look stale.
         """
-        sync_points = (
-            connection.get_latest_data() for connection in self.connections.values()
+        if not data.data:
+            return
+        previous = self._retained_data.get(remote_stream_id)
+        self._retained_data[remote_stream_id] = (
+            merge_sync_points(data)
+            if previous is None
+            else merge_sync_points(previous, data)
         )
 
-        return merge_sync_points(*sync_points)
+    def _detach(self, connection_id: str) -> None:
+        """Drop a connection from the live map, keeping samples it received.
+
+        Args:
+            connection_id: Connection to drop.
+        """
+        connection = self.connections.pop(connection_id, None)
+        if connection is None:
+            return
+        self._remember(connection.remote_stream_id, connection.get_latest_data())
+
+    def get_latest_data(self) -> SynchronizedPoint:
+        """Gets a sync point of the latest data from every remote node.
+
+        Includes samples from connections that were replaced, until that
+        node itself disconnects or sends a newer value for the same key.
+
+        Returns:
+            The latest data from all remote nodes.
+        """
+        for connection in self.connections.values():
+            self._remember(connection.remote_stream_id, connection.get_latest_data())
+        return merge_sync_points(*self._retained_data.values())
 
     def all_remote_nodes_connected(self) -> bool:
         """Get wether all the remote nodes are connected.
@@ -237,23 +271,35 @@ class ClientConsumerStreamManager(BaseP2PStreamManager):
 
         @connection.enabled_manager.on(EnabledManager.DISABLED)
         def on_close() -> None:
-            self.connections.pop(connection_id, None)
+            self._detach(connection_id)
 
         self.connections[connection_id] = connection
 
         return connection.enabled_manager
 
     async def remove_connection(self, connection_id: str) -> None:
-        """Remove a peer-to-peer connection.
+        """Remove a peer-to-peer connection, keeping samples it already received.
 
         Args:
              connection_id: ID of the connection to end.
         """
-        connection = self.connections.pop(connection_id, None)
-        if connection is None:
-            return
+        connection = self.connections.get(connection_id)
+        self._detach(connection_id)
+        if connection is not None:
+            connection.close()
 
-        connection.close()
+    async def forget_remote(self, remote_stream_id: str) -> None:
+        """Drop a remote node and the samples retained for it.
+
+        Args:
+            remote_stream_id: Remote node that is no longer available.
+        """
+        self._retained_data.pop(remote_stream_id, None)
+        for connection_id, connection in list(self.connections.items()):
+            if connection.remote_stream_id != remote_stream_id:
+                continue
+            self.connections.pop(connection_id, None)
+            connection.close()
 
     async def on_message(self, message: HandshakeMessage) -> None:
         """Handle a signalling message for one of the manager's connections.
@@ -274,7 +320,8 @@ class ClientConsumerStreamManager(BaseP2PStreamManager):
 
     def _on_close(self) -> None:
         """Internal cleanup method called when streaming is disabled."""
-        for connection in self.connections.values():
+        for connection in list(self.connections.values()):
             connection.close()
 
         self.connections.clear()
+        self._retained_data.clear()
