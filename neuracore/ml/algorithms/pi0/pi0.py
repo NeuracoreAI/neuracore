@@ -463,7 +463,9 @@ class Pi0(NeuracoreModel):
                 dtype=torch.float32,
                 device=self.device,
             )
-            num_cameras = len(self.rgb_input_statistics)
+            num_cameras = (
+                len(self.rgb_input_statistics) * self.input_observation_horizon
+            )
             return [black] * num_cameras, [
                 torch.zeros(batch_size, device=self.device)
             ] * num_cameras
@@ -474,11 +476,12 @@ class Pi0(NeuracoreModel):
         images = []
         image_masks = []
         for cam_id, input_rgb in enumerate(batched_rgb_data):
-            last_frame = input_rgb.frame[:, -1, :, :, :]  # (B, 3, H, W)
-            # Normalize from range [0,1] to [-1,1] as expected by siglip
-            image = last_frame * 2.0 - 1.0
-            images.append(image)
-            image_masks.append(camera_mask[:, cam_id])
+            frames = input_rgb.frame  # (B, T, 3, H, W)
+            for step in range(frames.shape[1]):
+                # Normalize from range [0,1] to [-1,1] as expected by siglip
+                image = frames[:, step] * 2.0 - 1.0
+                images.append(image)
+                image_masks.append(camera_mask[:, cam_id])
 
         return images, image_masks
 
