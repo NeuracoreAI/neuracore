@@ -5,10 +5,8 @@ from "Learning fine-grained bimanual manipulation with low-cost hardware"
 (Zhao et al., 2023). ACT uses a transformer architecture with latent variable
 modeling to predict action sequences for robot manipulation tasks.
 
-When ``DataType.DONE`` is an output, a separate classification head also
-predicts whether the task is done at the current step, from attention-pooled
-image features and optionally the joint and gripper state. Without DONE the
-model is plain ACT.
+With ``DataType.DONE`` as an output, ACT also predicts whether the task is
+done; see docs/done_prediction.md.
 
 Reference: Zhao, Tony Z., et al. "Learning fine-grained bimanual manipulation
 with low-cost hardware." arXiv preprint arXiv:2304.13705 (2023).
