@@ -4,7 +4,6 @@ algorithm:
 
   # Architecture
   image_backbone: "resnet18"   # Backbone architecture for image encoders
-  use_resnet_stats: true       # Use ImageNet normalization statistics for ResNet
   hidden_dim: 512              # Hidden dimension for MLP layers
   cnn_output_dim: 512          # Output dimension for CNN encoders
   num_layers: 3                # Number of MLP layers

@@ -114,7 +114,6 @@ class DiffusionPolicy(NeuracoreModel):
         spatial_softmax_num_keypoints: int = 32,
         unet_use_film_scale_modulation: bool = True,
         use_pretrained_weights: bool = True,
-        use_resnet_stats: bool = True,
         process_type: ProcessType = ProcessType.DIFFUSION,
         # diffusion only
         noise_scheduler_type: NoiseSchedulerType = NoiseSchedulerType.DDPM,
@@ -153,7 +152,6 @@ class DiffusionPolicy(NeuracoreModel):
             spatial_softmax_num_keypoints: Number of keypoints for spatial softmax.
             unet_use_film_scale_modulation: Whether to use FiLM scale modulation.
             use_pretrained_weights: Whether to load pretrained ResNet weights.
-            use_resnet_stats: Whether to use ResNet normalization statistics.
             process_type: Generative process to use, "diffusion" (default) or
                 "flow_matching". See the note below for which parameters apply.
             noise_scheduler_type: Type of noise scheduler ("DDPM" or "DDIM").
@@ -196,7 +194,6 @@ class DiffusionPolicy(NeuracoreModel):
                 done loss is noisy or the head predicts done too early.
         """
         super().__init__(model_init_description)
-        self.use_resnet_stats = use_resnet_stats
         self.lr = lr
         self.freeze_backbone = freeze_backbone
         self.lr_backbone = lr_backbone
@@ -340,14 +337,10 @@ class DiffusionPolicy(NeuracoreModel):
             max_cameras = len(stats)
             self.image_normalizers = nn.ModuleList()
             self.image_encoders = nn.ModuleList()
-            for i in range(max_cameras):
-                if use_resnet_stats:
-                    mean, std = RESNET_MEAN, RESNET_STD
-                else:
-                    mean_c_h_w, std_c_h_w = stats[i].frame.mean, stats[i].frame.std
-                    mean = mean_c_h_w.mean(axis=(1, 2)).tolist()
-                    std = std_c_h_w.mean(axis=(1, 2)).tolist()
-                self.image_normalizers.append(T.Normalize(mean=mean, std=std))
+            for _ in range(max_cameras):
+                self.image_normalizers.append(
+                    T.Normalize(mean=RESNET_MEAN, std=RESNET_STD)
+                )
                 self.image_encoders.append(
                     DiffusionPolicyImageEncoder(
                         feature_dim=hidden_dim,

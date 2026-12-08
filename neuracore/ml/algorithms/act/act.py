@@ -79,7 +79,6 @@ class ACT(NeuracoreModel):
         nheads: int = 8,
         dim_feedforward: int = 3200,
         dropout: float = 0.1,
-        use_resnet_stats: bool = True,
         lr: float = 1e-4,
         freeze_backbone: bool = False,
         lr_backbone: float = 1e-5,
@@ -103,7 +102,6 @@ class ACT(NeuracoreModel):
             nheads: Number of attention heads
             dim_feedforward: Feedforward network dimension
             dropout: Dropout probability
-            use_resnet_stats: Whether to use ResNet normalization statistics
             lr: Learning rate for main parameters
             freeze_backbone: Whether to freeze image encoder backbone
             lr_backbone: Learning rate for image encoder backbone
@@ -129,7 +127,6 @@ class ACT(NeuracoreModel):
         """
         super().__init__(model_init_description)
         self.hidden_dim = hidden_dim
-        self.use_resnet_stats = use_resnet_stats
         self.freeze_backbone = freeze_backbone
         self.lr = lr
         self.lr_backbone = lr_backbone
@@ -271,14 +268,10 @@ class ACT(NeuracoreModel):
             max_cameras = len(stats)
             self.image_normalizers = nn.ModuleList()
             self.image_encoders = nn.ModuleList()
-            for i in range(max_cameras):
-                if use_resnet_stats:
-                    mean, std = RESNET_MEAN, RESNET_STD
-                else:
-                    mean_c_h_w, std_c_h_w = stats[i].frame.mean, stats[i].frame.std
-                    mean = mean_c_h_w.mean(axis=(1, 2)).tolist()
-                    std = std_c_h_w.mean(axis=(1, 2)).tolist()
-                self.image_normalizers.append(T.Normalize(mean=mean, std=std))
+            for _ in range(max_cameras):
+                self.image_normalizers.append(
+                    T.Normalize(mean=RESNET_MEAN, std=RESNET_STD)
+                )
                 self.image_encoders.append(ACTImageEncoder(output_dim=hidden_dim))
             self.vision_cond_dim = hidden_dim * max_cameras
 

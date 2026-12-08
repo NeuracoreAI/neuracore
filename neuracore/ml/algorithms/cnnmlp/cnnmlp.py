@@ -167,7 +167,6 @@ class CNNMLP(NeuracoreModel):
         self,
         model_init_description: ModelInitDescription,
         image_backbone: ImageBackbone = ImageBackbone.RESNET18,
-        use_resnet_stats: bool = True,
         hidden_dim: int = 512,
         cnn_output_dim: int = 512,
         num_layers: int = 3,
@@ -187,7 +186,6 @@ class CNNMLP(NeuracoreModel):
         Args:
             model_init_description: Model initialization parameters
             image_backbone: Backbone architecture for image encoders
-            use_resnet_stats: Whether to use ResNet normalization statistics
             hidden_dim: Hidden dimension for MLP layers
             cnn_output_dim: Output dimension for CNN encoders
             num_layers: Number of MLP layers
@@ -214,7 +212,6 @@ class CNNMLP(NeuracoreModel):
         """
         super().__init__(model_init_description)
         self.image_backbone = image_backbone
-        self.use_resnet_stats = use_resnet_stats
         self.hidden_dim = hidden_dim
         self.cnn_output_dim = cnn_output_dim
         self.num_layers = num_layers
@@ -256,15 +253,10 @@ class CNNMLP(NeuracoreModel):
             self.rgb_normalizers = nn.ModuleList()
             self.encoder_output_dims[DataType.RGB_IMAGES] = max_cameras * cnn_output_dim
             self.encoders[DataType.RGB_IMAGES] = nn.ModuleList()
-            for i in range(max_cameras):
-                if use_resnet_stats:
-                    mean, std = RESNET_MEAN, RESNET_STD
-                else:
-                    # Will be (3, H, W)
-                    mean_c_h_w, std_c_h_w = stats[i].frame.mean, stats[i].frame.std
-                    mean = mean_c_h_w.mean(axis=(1, 2)).tolist()
-                    std = std_c_h_w.mean(axis=(1, 2)).tolist()
-                self.rgb_normalizers.append(T.Normalize(mean=mean, std=std))
+            for _ in range(max_cameras):
+                self.rgb_normalizers.append(
+                    T.Normalize(mean=RESNET_MEAN, std=RESNET_STD)
+                )
                 self.encoders[DataType.RGB_IMAGES].append(
                     ImageEncoder(output_dim=cnn_output_dim, backbone=image_backbone)
                 )
