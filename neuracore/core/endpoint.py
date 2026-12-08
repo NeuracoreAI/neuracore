@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections.abc import Sequence
 from pathlib import Path
 from subprocess import Popen
 from typing import TYPE_CHECKING
@@ -29,6 +30,8 @@ from neuracore.core.utils.http_session import thread_local_session
 if TYPE_CHECKING:
     from neuracore_types import BatchedNCData
 
+    from neuracore.ml.utils.observation_history import ObservationHistory
+
 from neuracore.core.config.get_current_org import get_current_org
 from neuracore.core.exceptions import InsufficientSynchronizedPointError, RobotError
 from neuracore.core.get_latest_sync_point import get_latest_sync_point
@@ -38,7 +41,13 @@ from neuracore.ml.preprocessing.base import PreprocessingConfiguration
 from neuracore.ml.utils.endpoint_storage_handler import EndpointStorageHandler
 
 from .auth import get_auth
-from .const import API_URL, PING_ENDPOINT, PREDICT_ENDPOINT, SET_CHECKPOINT_ENDPOINT
+from .const import (
+    API_URL,
+    MODEL_INFO_ENDPOINT,
+    PING_ENDPOINT,
+    PREDICT_ENDPOINT,
+    SET_CHECKPOINT_ENDPOINT,
+)
 from .exceptions import EndpointError
 
 logger = logging.getLogger(__name__)
@@ -54,21 +63,63 @@ def _parse_embodiment_description(raw_description: dict) -> EmbodimentDescriptio
     }
 
 
+def _is_sync_point_sequence(value: object) -> bool:
+    """Return True when ``value`` is a list of observations, not one point."""
+    if isinstance(value, SynchronizedPoint):
+        return False
+    return isinstance(value, Sequence) and not isinstance(value, (str, bytes))
+
+
 class Policy:
     """Base class for all policies."""
 
-    def __init__(self, include_remote: bool = True):
+    def __init__(
+        self,
+        include_remote: bool = True,
+        cache_observation_history: bool = False,
+    ):
         """Initialize the policy.
 
         Args:
             include_remote: Whether to merge data from remote nodes into the
                 sync points gathered by predict().
+            cache_observation_history: If True, store recent observations on
+                this policy instance and assemble a window of length ``H_obs``
+                on each single-point ``predict``. Required when ``H_obs > 1``
+                unless the caller passes an explicit ``sync_points`` list.
+                Server policies keep this history on the client; the HTTP
+                server does not store it.
         """
         self._include_remote = include_remote
+        self._cache_observation_history = cache_observation_history
         self._input_embodiment_description: EmbodimentDescription | None = None
+        # Real H_obs and stride are recorded by _configure_observation_horizon.
+        self._input_observation_horizon = 1
+        self._input_observation_stride = 1
+        self._observation_history: ObservationHistory | None = None
         # Start the p2p robot consumer so remote nodes connect while the model loads.
         if include_remote and GlobalSingleton()._active_robot is not None:
             get_latest_sync_point(include_remote=True)
+
+    def _configure_observation_horizon(self, horizon: int, stride: int = 1) -> None:
+        """Record ``H_obs`` and stride, and build this client's history."""
+        from neuracore.ml.utils.observation_history import ObservationHistory
+
+        horizon = max(int(horizon), 1)
+        stride = max(int(stride), 1)
+        self._input_observation_horizon = horizon
+        self._input_observation_stride = stride
+        if not self._cache_observation_history:
+            self._observation_history = None
+            return
+        history = self._observation_history
+        if (
+            history is not None
+            and history.horizon == horizon
+            and history.stride == stride
+        ):
+            return
+        self._observation_history = ObservationHistory(horizon, stride)
 
     def set_checkpoint(
         self, epoch: int | None = None, checkpoint_file: str | None = None
@@ -85,10 +136,17 @@ class Policy:
         if epoch is None and checkpoint_file is None:
             raise ValueError("Must specify either epoch or checkpoint_file.")
 
+    def reset(self) -> None:
+        """Clear the observation history buffer, if one is in use."""
+        if self._observation_history is not None:
+            self._observation_history.reset()
+
     def predict(
         self,
-        sync_point: SynchronizedPoint | None = None,
+        sync_point: SynchronizedPoint | Sequence[SynchronizedPoint] | None = None,
         timeout: float = 5,
+        *,
+        sync_points: Sequence[SynchronizedPoint] | None = None,
     ) -> dict[DataType, dict[str, "BatchedNCData"]]:
         """Get action predictions from the model.
 
@@ -96,12 +154,18 @@ class Policy:
         If no sync point is provided, polls the robot's latest data until every
         trace in the input embodiment description is present or the timeout is reached.
 
+        A positional list is treated as ``sync_points`` and must be exactly
+        ``H_obs`` long. An explicit list does not update the history buffer.
+
         Args:
-            sync_point: Synchronized sensor data to send to the model. If None,
-                creates a new sync point from the robot's current sensor data.
+            sync_point: One fused observation, or a sequence of them (exact
+                length ``H_obs``). If None, creates a new sync point from the
+                robot's current sensor data.
             timeout: Maximum time to wait (in seconds) to accumulate asynchronous
                 sensor data. Raises error if timeout is reached without sufficient
                 data. Zero fails immediately if any data is missing.
+            sync_points: Explicit observation window of length ``H_obs``.
+                Mutually exclusive with ``sync_point``.
 
         Returns:
             Model predictions as dict[DataType, dict[str, "BatchedNCData"]].
@@ -111,19 +175,57 @@ class Policy:
                 If the sync point doesn't contain required data.
             RobotError: If no sync point is given and no robot is connected.
             EndpointError: If prediction request fails or response is invalid.
+            ValueError: If ``H_obs > 1`` and a single point is passed without
+                ``cache_observation_history``, or a list has the wrong length.
         """
+        from neuracore.ml.utils.observation_history import SINGLE_POINT_HORIZON_ERROR
+
         if timeout < 0:
             raise ValueError("Timeout must be a non-negative number.")
-        if sync_point is None and GlobalSingleton()._active_robot is None:
-            raise RobotError(
-                "You are not connected to a robot with nc.connect_robot() and did "
-                "not pass a sync point to predict(). Either connect to a Neuracore "
-                "robot to get live data streamed to it, or construct your own "
-                "SynchronizedPoint and pass it."
+        self._ensure_observation_horizon()
+        horizon = self._input_observation_horizon
+
+        if sync_points is not None:
+            if sync_point is not None:
+                raise ValueError("Pass either sync_point or sync_points, not both.")
+            points = list(sync_points)
+            if len(points) != horizon:
+                raise ValueError(SINGLE_POINT_HORIZON_ERROR.format(horizon=horizon))
+            return self._predict(points)
+
+        if _is_sync_point_sequence(sync_point):
+            points = list(sync_point)  # type: ignore[arg-type]
+            if len(points) != horizon:
+                raise ValueError(SINGLE_POINT_HORIZON_ERROR.format(horizon=horizon))
+            return self._predict(points)
+
+        point = sync_point
+        if point is None:
+            if GlobalSingleton()._active_robot is None:
+                raise RobotError(
+                    "You are not connected to a robot with nc.connect_robot() and did "
+                    "not pass a sync point to predict(). Either connect to a Neuracore "
+                    "robot to get live data streamed to it, or construct your own "
+                    "SynchronizedPoint and pass it."
+                )
+            point = self._wait_for_expected_traces(timeout)
+        if not isinstance(point, SynchronizedPoint):
+            raise TypeError(
+                "sync_point must be a SynchronizedPoint, a sequence of them, or None."
             )
-        if sync_point is None:
-            sync_point = self._wait_for_expected_traces(timeout)
-        return self._predict(sync_point)
+
+        if horizon > 1 and not self._cache_observation_history:
+            raise ValueError(SINGLE_POINT_HORIZON_ERROR.format(horizon=horizon))
+
+        if self._observation_history is not None:
+            self._observation_history.append(point)
+            return self._predict(self._observation_history.window())
+
+        return self._predict([point])
+
+    def _ensure_observation_horizon(self) -> None:
+        """Load ``H_obs`` when this policy does not already know it."""
+        return
 
     def _wait_for_expected_traces(self, timeout: float) -> SynchronizedPoint:
         """Poll the robot's latest data until every expected input trace is present.
@@ -164,14 +266,14 @@ class Policy:
 
     def _predict(
         self,
-        sync_point: SynchronizedPoint,
+        sync_points: Sequence[SynchronizedPoint],
     ) -> dict[DataType, dict[str, "BatchedNCData"]]:
         """Internal get action predictions from the model.
 
         Sends robot sensor data to the model and receives action predictions.
 
         Args:
-            sync_point: Synchronized sensor data to send to the model.
+            sync_points: Observation window of length ``H_obs``, oldest first.
 
         Returns:
             Model predictions as dict[DataType, dict[str, "BatchedNCData"]].
@@ -179,6 +281,38 @@ class Policy:
         raise NotImplementedError(
             "Subclasses must implement the _predict method to run model inference."
         )
+
+    def _filter_sync_points(
+        self,
+        sync_points: SynchronizedPoint | Sequence[SynchronizedPoint],
+        embodiment: EmbodimentDescription | None,
+    ) -> list[SynchronizedPoint]:
+        """Drop data types the model does not consume, in place.
+
+        The replacement mapping reuses each kept per-type dict. ``None``
+        leaves every data type in place.
+
+        Args:
+            sync_points: Observation window, oldest first. A single point is
+                accepted and wrapped.
+            embodiment: Data types the model consumes.
+
+        Returns:
+            The same points, with ``data`` restricted to ``embodiment``.
+        """
+        if isinstance(sync_points, SynchronizedPoint):
+            points = [sync_points]
+        else:
+            points = list(sync_points)
+        if embodiment is None:
+            return points
+        for point in points:
+            point.data = {
+                data_type: point.data[data_type]
+                for data_type in embodiment
+                if data_type in point.data
+            }
+        return points
 
 
 class DirectPolicy(Policy):
@@ -199,9 +333,12 @@ class DirectPolicy(Policy):
         device: str | None = None,
         robot_id: str | None = None,
         include_remote: bool = True,
+        cache_observation_history: bool = False,
     ):
         """Initialize the direct policy with a robot instance."""
-        super().__init__(include_remote)
+        super().__init__(
+            include_remote, cache_observation_history=cache_observation_history
+        )
         # Import here to avoid the need for pytorch unless the user uses this policy
         from neuracore.ml.utils.policy_inference import PolicyInference
 
@@ -216,6 +353,10 @@ class DirectPolicy(Policy):
             robot_id=robot_id,
         )
         self._input_embodiment_description = self._policy.input_embodiment_description
+        self._configure_observation_horizon(
+            self._policy.input_observation_horizon,
+            getattr(self._policy, "input_observation_stride", 1),
+        )
 
     def set_checkpoint(
         self, epoch: int | None = None, checkpoint_file: str | None = None
@@ -232,12 +373,12 @@ class DirectPolicy(Policy):
 
     def _predict(
         self,
-        sync_point: SynchronizedPoint,
+        sync_points: Sequence[SynchronizedPoint],
     ) -> dict[DataType, dict[str, "BatchedNCData"]]:
         """Run direct model inference.
 
         Args:
-            sync_point: Synchronized sensor data to send to the model.
+            sync_points: Observation window of length ``H_obs``, oldest first.
 
         Returns:
             Model predictions as dict[DataType, dict[str, "BatchedNCData"]].
@@ -246,22 +387,20 @@ class DirectPolicy(Policy):
             InsufficientSynchronizedPointError:
                 If the sync point doesn't contain required data.
         """
-        # Filter sync point to only include data types the model expects as input
-        filtered_data = {
-            data_type: sync_point.data[data_type]
-            for data_type in self._policy.input_embodiment_description.keys()
-            if data_type in sync_point.data
-        }
-        sync_point.data = filtered_data
-
-        return self._policy(sync_point)
+        return self._policy(
+            self._filter_sync_points(
+                sync_points, self._policy.input_embodiment_description
+            )
+        )
 
 
 class ServerPolicy(Policy):
     """Base class for server-based policies that communicate via HTTP.
 
     This class provides common functionality for policies that send requests
-    to HTTP endpoints, whether local or remote.
+    to HTTP endpoints, whether local or remote. ``H_obs`` belongs to the
+    server and is shared by every client of that server. Each client keeps
+    its own observation history.
     """
 
     def __init__(
@@ -270,6 +409,7 @@ class ServerPolicy(Policy):
         headers: dict[str, str] | None = None,
         input_embodiment_description: EmbodimentDescription | None = None,
         include_remote: bool = True,
+        cache_observation_history: bool = False,
     ):
         """Initialize the server policy with connection details.
 
@@ -281,12 +421,16 @@ class ServerPolicy(Policy):
                 local sync points before sending them to the server.
             include_remote: Whether to merge data from remote nodes into the
                 sync points gathered by predict().
+            cache_observation_history: If True, store the observation history
+                on this client. The server does not keep it.
         """
-        super().__init__(include_remote)
+        super().__init__(
+            include_remote, cache_observation_history=cache_observation_history
+        )
         self._base_url = base_url
         self._headers = headers or {}
         self._input_embodiment_description = input_embodiment_description
-        self._is_local = "localhost" in base_url or "127.0.0.1" in base_url
+        self._horizon_loaded = False
 
     def set_checkpoint(
         self, epoch: int | None = None, checkpoint_file: str | None = None
@@ -328,17 +472,47 @@ class ServerPolicy(Policy):
         except requests.exceptions.RequestException as e:
             raise EndpointError(f"Failed to set checkpoint: {str(e)}")
 
+    def _ensure_observation_horizon(self) -> None:
+        """Read ``H_obs`` from the server once and record it for this client."""
+        if self._horizon_loaded:
+            return
+        horizon, stride = self._fetch_observation_window()
+        self._configure_observation_horizon(horizon, stride)
+        self._horizon_loaded = True
+
+    def _fetch_observation_window(self) -> tuple[int, int]:
+        """Read ``(H_obs, stride)`` from the server, or ``(1, 1)`` on failure."""
+        try:
+            session = thread_local_session()
+            response = session.get(
+                f"{self._base_url}{MODEL_INFO_ENDPOINT}",
+                headers=self._headers,
+                timeout=10,
+            )
+            response.raise_for_status()
+            info = response.json()
+            horizon = max(int(info.get("input_observation_horizon", 1) or 1), 1)
+            stride = max(int(info.get("input_observation_stride", 1) or 1), 1)
+            return horizon, stride
+        except (requests.exceptions.RequestException, TypeError, ValueError):
+            logger.warning(
+                "Could not load model_info from %s; assuming H_obs=1 and stride 1.",
+                self._base_url,
+            )
+            return 1, 1
+
     def _predict(
         self,
-        sync_point: SynchronizedPoint,
+        sync_points: Sequence[SynchronizedPoint],
     ) -> dict[DataType, dict[str, "BatchedNCData"]]:
         """Get action predictions from the model endpoint.
 
         Sends robot sensor data to the model and receives action predictions.
-        Handles image encoding and payload size validation.
+        The HTTP body is a JSON array of sync points of length ``H_obs``.
+        Observation history stays on this client.
 
         Args:
-            sync_point: Synchronized sensor data to send to the model.
+            sync_points: Observation window of length ``H_obs``, oldest first.
 
         Returns:
             Model predictions including actions and any generated outputs.
@@ -346,33 +520,32 @@ class ServerPolicy(Policy):
         Raises:
             InsufficientSynchronizedPointError:
                 If the sync point doesn't contain required data.
-            ValueError: If payload size exceeds limits for remote endpoints.
+            EndpointError: If the prediction request fails.
         """
         # Lazy import to avoid torch dependency at module load time
         from neuracore_types import DATA_TYPE_TO_BATCHED_NC_DATA_CLASS
 
-        if self._input_embodiment_description is not None:
-            filtered_data = {
-                data_type: sync_point.data[data_type]
-                for data_type in self._input_embodiment_description.keys()
-                if data_type in sync_point.data
-            }
-            sync_point.data = filtered_data
+        filtered = self._filter_sync_points(
+            sync_points, self._input_embodiment_description
+        )
+        payload = [point.model_dump(mode="json") for point in filtered]
         response = None
         try:
             session = thread_local_session()
             response = session.post(
                 f"{self._base_url}{PREDICT_ENDPOINT}",
                 headers=self._headers,
-                json=sync_point.model_dump(mode="json"),
+                json=payload,
                 timeout=int(os.getenv("NEURACORE_ENDPOINT_TIMEOUT", 10)),
             )
             response.raise_for_status()
             result = response.json()
             sync_point_preds = {
                 DataType(data_type): {
-                    key: DATA_TYPE_TO_BATCHED_NC_DATA_CLASS[data_type].model_validate(
-                        value
+                    key: (
+                        DATA_TYPE_TO_BATCHED_NC_DATA_CLASS[data_type].model_validate(
+                            value
+                        )
                     )
                     for key, value in data_type_dict.items()
                 }
@@ -420,6 +593,7 @@ class LocalServerPolicy(ServerPolicy):
         endpoint_id: str | None = None,
         robot_id: str | None = None,
         include_remote: bool = True,
+        cache_observation_history: bool = False,
     ):
         """Initialize the local server policy.
 
@@ -441,11 +615,14 @@ class LocalServerPolicy(ServerPolicy):
                 data.
             include_remote: Whether to merge data from remote nodes into the
                 sync points gathered by predict().
+            cache_observation_history: If True, store the observation history
+                on this client. The server does not keep it.
         """
         super().__init__(
             f"http://{host}:{port}",
             input_embodiment_description=input_embodiment_description,
             include_remote=include_remote,
+            cache_observation_history=cache_observation_history,
         )
         self.input_embodiment_description = input_embodiment_description
         self.output_embodiment_description = output_embodiment_description
@@ -662,6 +839,7 @@ class RemoteServerPolicy(ServerPolicy):
         headers: dict[str, str],
         input_embodiment_description: EmbodimentDescription | None = None,
         include_remote: bool = True,
+        cache_observation_history: bool = False,
     ):
         """Initialize the remote server policy.
 
@@ -672,12 +850,15 @@ class RemoteServerPolicy(ServerPolicy):
                 local sync points before sending them to the server.
             include_remote: Whether to merge data from remote nodes into the
                 sync points gathered by predict().
+            cache_observation_history: If True, store the observation history
+                on this client. The server does not keep it.
         """
         super().__init__(
             base_url,
             headers,
             input_embodiment_description=input_embodiment_description,
             include_remote=include_remote,
+            cache_observation_history=cache_observation_history,
         )
 
 
@@ -690,6 +871,7 @@ def policy(
     device: str | None = None,
     robot_id: str | None = None,
     include_remote: bool = True,
+    cache_observation_history: bool = False,
 ) -> DirectPolicy:
     """Launch a direct policy that runs the model in-process.
 
@@ -706,6 +888,9 @@ def policy(
             when embodiment descriptions are not explicitly provided.
         include_remote: Whether to merge data from remote nodes into the sync
             points gathered by predict().
+        cache_observation_history: If True, store recent observations on this
+            policy instance and assemble a window of length ``H_obs`` on each
+            single-point ``predict``.
 
     Returns:
         DirectPolicy instance for direct model inference.
@@ -730,6 +915,7 @@ def policy(
         device=device,
         robot_id=robot_id,
         include_remote=include_remote,
+        cache_observation_history=cache_observation_history,
     )
 
 
@@ -746,6 +932,7 @@ def policy_local_server(
     endpoint_id: str | None = None,
     robot_id: str | None = None,
     include_remote: bool = True,
+    cache_observation_history: bool = False,
 ) -> LocalServerPolicy:
     """Launch a local server policy with a FastAPI server.
 
@@ -766,6 +953,9 @@ def policy_local_server(
             when embodiment descriptions are not explicitly provided.
         include_remote: Whether to merge data from remote nodes into the sync
             points gathered by predict().
+        cache_observation_history: If True, store the observation history on
+            this client and POST a window of length ``H_obs``. The server does
+            not store it.
 
     Returns:
         LocalServerPolicy instance managing a local FastAPI server.
@@ -800,23 +990,57 @@ def policy_local_server(
         endpoint_id=endpoint_id,
         robot_id=robot_id,
         include_remote=include_remote,
+        cache_observation_history=cache_observation_history,
     )
 
 
 def policy_remote_server(
-    endpoint_name: str,
+    endpoint_name: str | None = None,
     include_remote: bool = True,
+    cache_observation_history: bool = False,
+    *,
+    base_url: str | None = None,
+    headers: dict[str, str] | None = None,
+    input_embodiment_description: EmbodimentDescription | None = None,
 ) -> RemoteServerPolicy:
-    """Launch a remote server policy connected to a deployed endpoint.
+    """Connect to a policy server that is already running.
+
+    Pass ``endpoint_name`` to look up a deployed cloud endpoint. Pass
+    ``base_url`` to connect to a server by address, for example a FastAPI
+    process on another machine. Pass one of them.
 
     Args:
         endpoint_name: Name of the deployed endpoint.
         include_remote: Whether to merge data from remote nodes into the sync
             points gathered by predict().
+        cache_observation_history: If True, store this client's observation
+            history and POST a window of length ``H_obs``. ``H_obs`` comes
+            from ``/model_info``. The server does not store the history.
+        base_url: Server origin, for example ``http://192.168.1.10:8080``.
+            A trailing slash is removed. The local FastAPI server does not
+            check credentials.
+        headers: Optional HTTP headers used with ``base_url``. Cloud lookup
+            uses the current auth headers.
+        input_embodiment_description: Optional input spec used to project
+            local sync points before sending them. Cloud lookup fills this
+            from the endpoint record when it is present.
 
     Returns:
-        RemoteServerPolicy instance for remote inference.
+        RemoteServerPolicy connected to the server.
     """
+    if base_url is not None:
+        if endpoint_name is not None:
+            raise ValueError("Pass either endpoint_name or base_url, not both.")
+        return RemoteServerPolicy(
+            base_url.rstrip("/"),
+            headers or {},
+            input_embodiment_description=input_embodiment_description,
+            include_remote=include_remote,
+            cache_observation_history=cache_observation_history,
+        )
+    if endpoint_name is None:
+        raise ValueError("Pass endpoint_name or base_url.")
+
     auth = get_auth()
     org_id = get_current_org()
 
@@ -852,6 +1076,7 @@ def policy_remote_server(
             headers=auth.get_headers(),
             input_embodiment_description=input_embodiment_description,
             include_remote=include_remote,
+            cache_observation_history=cache_observation_history,
         )
     except requests.exceptions.ConnectionError:
         raise EndpointError(

@@ -2,11 +2,13 @@
 
 import logging
 import tempfile
+from collections.abc import Sequence
 from pathlib import Path
 
 import torch
 from neuracore_types import (
     DATA_TYPE_TO_BATCHED_NC_DATA_CLASS,
+    DATA_TYPE_TO_NC_DATA_CLASS,
     BatchedNCData,
     DataType,
     EmbodimentDescription,
@@ -25,6 +27,10 @@ from neuracore.ml.preprocessing.base import PreprocessingConfiguration
 from neuracore.ml.utils.device_utils import get_default_device
 from neuracore.ml.utils.embodiment_names import assign_names_to_batches
 from neuracore.ml.utils.nc_archive import load_model_from_nc_archive
+from neuracore.ml.utils.observation_history import (
+    SINGLE_POINT_HORIZON_ERROR,
+    observation_horizon_from_description,
+)
 from neuracore.ml.utils.preprocessing import (
     apply_preprocessing_methods,
     validate_preprocessing_configuration,
@@ -111,6 +117,11 @@ class PolicyInference:
         self.prediction_horizon = (
             self.model.model_init_description.output_prediction_horizon
         )
+        (
+            self.input_observation_horizon,
+            self.input_observation_stride,
+            self.observation_frequency,
+        ) = observation_horizon_from_description(self.model.model_init_description)
 
     def _preprocess(self, sync_point: SynchronizedPoint) -> BatchedInferenceInputs:
         """Preprocess incoming sync point into model-compatible format.
@@ -290,21 +301,109 @@ class PolicyInference:
                 f"{', '.join(missing_data_types)}"
             )
 
+    def stack_observations(
+        self, points: Sequence[SynchronizedPoint]
+    ) -> BatchedInferenceInputs:
+        """Stack a list of sync points of length ``H_obs`` into model tensors."""
+        horizon = self.input_observation_horizon
+        if len(points) != horizon:
+            raise ValueError(
+                SINGLE_POINT_HORIZON_ERROR.format(horizon=horizon)
+                if horizon > 1
+                else f"Expected {horizon} observation(s), got {len(points)}."
+            )
+        last_point = points[-1]
+        data_types = set(last_point.data.keys())
+        for point in points:
+            data_types.update(point.data.keys())
+
+        inputs: dict[DataType, list[BatchedNCData]] = {}
+        inputs_mask: dict[DataType, torch.Tensor] = {}
+        for data_type in data_types:
+            if data_type not in self.input_embodiment_description:
+                continue
+            inputs[data_type] = []
+            embodiment_names = self.input_embodiment_description[data_type]
+            trained_statistics = self.input_dataset_statistics.get(data_type)
+            if trained_statistics is None:
+                raise ValueError(
+                    f"Model was not trained with input statistics for {data_type}."
+                )
+            max_items_trained_on = len(trained_statistics)
+            last_received = len(last_point.data.get(data_type, {}))
+            if last_received > max_items_trained_on:
+                raise ValueError(
+                    f"Received {last_received} items for data type "
+                    f"{data_type}, but model was trained on maximum of "
+                    f"{max_items_trained_on} items."
+                )
+
+            mask: list[float] = [0.0] * max_items_trained_on
+            batched_nc_data_class: type[BatchedNCData] = (
+                DATA_TYPE_TO_BATCHED_NC_DATA_CLASS[data_type]
+            )
+            nc_data_class = DATA_TYPE_TO_NC_DATA_CLASS[data_type]
+            preprocessing_methods = self.input_preprocessing_config.get(data_type, [])
+
+            for index in range(max_items_trained_on):
+                name = embodiment_names.get(index)
+                if name is None:
+                    tensor = batched_nc_data_class.sample(
+                        batch_size=1, time_steps=horizon
+                    )
+                else:
+                    nc_data_list = []
+                    for point in points:
+                        slot = point.data.get(data_type, {})
+                        if name in slot:
+                            nc_data_list.append(slot[name])
+                        else:
+                            nc_data_list.append(nc_data_class.sample())
+                    tensor = batched_nc_data_class.from_nc_data_list(nc_data_list)
+                    if name in last_point.data.get(data_type, {}):
+                        mask[index] = 1.0
+
+                tensor = apply_preprocessing_methods(
+                    batched_data=tensor,
+                    methods=preprocessing_methods,
+                )
+                inputs[data_type].append(tensor)
+
+            inputs_mask[data_type] = torch.tensor(mask, dtype=torch.float32).unsqueeze(
+                0
+            )
+        return BatchedInferenceInputs(
+            inputs=inputs,
+            inputs_mask=inputs_mask,
+            batch_size=1,
+        ).to(self.device)
+
+    def _coerce_sync_points(
+        self,
+        sync_point: SynchronizedPoint | Sequence[SynchronizedPoint],
+    ) -> list[SynchronizedPoint]:
+        """Normalize a single point or a list into a window of length ``H_obs``."""
+        if isinstance(sync_point, SynchronizedPoint):
+            points = [sync_point]
+        else:
+            points = list(sync_point)
+        horizon = self.input_observation_horizon
+        if len(points) != horizon:
+            raise ValueError(SINGLE_POINT_HORIZON_ERROR.format(horizon=horizon))
+        return points
+
     def __call__(
         self,
-        sync_point: SynchronizedPoint,
+        sync_point: SynchronizedPoint | Sequence[SynchronizedPoint],
     ) -> dict[DataType, dict[str, BatchedNCData]]:
-        """Process a single sync point and run inference.
+        """Process a window of sync points and run inference.
 
-        Args:
-            sync_point: SynchronizedPoint containing data from a single time step.
-
-        Returns:
-            SynchronizedPoint with model predictions filled in for each robot.
+        A single ``SynchronizedPoint`` is accepted when ``H_obs == 1``.
         """
-        sync_point = sync_point.order(self.input_embodiment_description)
-        self._validate_input_sync_point(sync_point)
-        batch = self._preprocess(sync_point)
+        points = self._coerce_sync_points(sync_point)
+        ordered = [point.order(self.input_embodiment_description) for point in points]
+        self._validate_input_sync_point(ordered[-1])
+        batch = self.stack_observations(ordered)
         with torch.no_grad():
             batch_output: dict[DataType, list[BatchedNCData]] = self.model(batch)
             return assign_names_to_batches(
