@@ -92,40 +92,41 @@ class GrootImageProcessor:
     ) -> torch.Tensor:
         """Preprocess RGB images for the SigLip2 vision encoder.
 
-        Takes the last frame from each camera, resizes to 448x448, and
-        normalizes with SigLip2 model constants. Multiple cameras are
-        concatenated along the batch dimension.
+        Takes every observation-horizon frame from each camera, resizes to
+        448x448, and normalizes with SigLip2 model constants. Cameras and
+        timesteps are concatenated along the batch dimension.
 
         Args:
             rgb_data_list: List of BatchedRGBData, one per camera.
                 Each has .frame of shape (B, T, 3, H, W).
 
         Returns:
-            Preprocessed pixel values (B * num_cameras, 3, 448, 448).
+            Preprocessed pixel values (B * num_cameras * T, 3, 448, 448).
         """
-        all_frames = []
+        views = []
         for rgb_data in rgb_data_list:
             batched_rgb = cast(BatchedRGBData, rgb_data)
-            # Take last frame from the temporal sequence
-            last_frame = batched_rgb.frame[:, -1, :, :, :]  # (B, 3, H, W)
+            frames = batched_rgb.frame  # (B, T, 3, H, W)
+            for step in range(frames.shape[1]):
+                views.append(frames[:, step])
+        if not views:
+            raise ValueError("preprocess_images received no RGB frames.")
+        stacked = torch.stack(views, dim=1)  # (B, num_cameras * T, 3, H, W)
+        batch_size, num_views = stacked.shape[:2]
+        flat = stacked.reshape(batch_size * num_views, *stacked.shape[2:])
 
-            # Resize to SigLip2 resolution using bilinear interpolation
-            resized = F.interpolate(
-                last_frame,
-                size=(SIGLIP2_IMAGE_SIZE, SIGLIP2_IMAGE_SIZE),
-                mode="bilinear",
-                align_corners=False,
-            )
+        # Resize to SigLip2 resolution using bilinear interpolation
+        resized = F.interpolate(
+            flat,
+            size=(SIGLIP2_IMAGE_SIZE, SIGLIP2_IMAGE_SIZE),
+            mode="bilinear",
+            align_corners=False,
+        )
 
-            # Normalize: (pixel - 0.5) / 0.5 -> maps [0,1] to [-1,1]
-            mean = self._image_mean.to(device=resized.device, dtype=resized.dtype)
-            std = self._image_std.to(device=resized.device, dtype=resized.dtype)
-            normalized = (resized - mean) / std
-
-            all_frames.append(normalized)
-
-        # Stack cameras: (B * num_cameras, 3, 448, 448)
-        return torch.cat(all_frames, dim=0)
+        # Normalize: (pixel - 0.5) / 0.5 -> maps [0,1] to [-1,1]
+        mean = self._image_mean.to(device=resized.device, dtype=resized.dtype)
+        std = self._image_std.to(device=resized.device, dtype=resized.dtype)
+        return (resized - mean) / std
 
     def construct_vlm_inputs(
         self,
