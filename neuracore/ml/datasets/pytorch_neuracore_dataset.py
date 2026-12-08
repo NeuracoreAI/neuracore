@@ -52,6 +52,7 @@ class PytorchNeuracoreDataset(Dataset, ABC):
         num_recordings: int,
         input_cross_embodiment_description: CrossEmbodimentDescription,
         output_cross_embodiment_description: CrossEmbodimentDescription,
+        input_observation_horizon: int = 1,
         output_prediction_horizon: int = 5,
     ):
         """Initialize the dataset with data type specifications and preprocessing.
@@ -61,6 +62,8 @@ class PytorchNeuracoreDataset(Dataset, ABC):
                 as model inputs (e.g., RGB images, joint positions).
             output_cross_embodiment_description: List of data types to include
                 as model outputs (e.g., joint target positions, actions).
+            input_observation_horizon: Number of past-and-current observation
+                frames in each input window, including the current timestep.
             output_prediction_horizon: Number of future timesteps to predict
                 for sequential output tasks.
 
@@ -77,6 +80,7 @@ class PytorchNeuracoreDataset(Dataset, ABC):
         self.num_recordings = num_recordings
         self.input_cross_embodiment_description = input_cross_embodiment_description
         self.output_cross_embodiment_description = output_cross_embodiment_description
+        self.input_observation_horizon = max(1, input_observation_horizon)
         self.output_prediction_horizon = output_prediction_horizon
         self.merged_cross_embodiment_description: dict[
             str, dict[DataType, list[str]]
