@@ -263,7 +263,8 @@ class PI0Policy(nn.Module):
         """Embed state, noisy actions, and timestep for the action expert.
 
         Args:
-        state: Proprioceptive state [B, state_dim], or None to omit state input.
+        state: Proprioceptive state [B, state_dim] or [B, T, state_dim], oldest
+            frame first, or None to omit state input.
             noisy_actions: Noisy action sequence [B, chunk_size, action_dim]
             timestep: Diffusion timestep [B]
 
@@ -288,16 +289,22 @@ class PI0Policy(nn.Module):
             return self.state_proj(state)
 
         state_emb = self._apply_checkpoint(state_proj_func, state)
-        embs.append(state_emb[:, None, :])
-        bsize = state_emb.shape[0]
+        # One token per observation frame. A single frame stays one token.
+        if state_emb.dim() == 2:
+            state_emb = state_emb[:, None, :]
+        embs.append(state_emb)
+        bsize, n_state = state_emb.shape[:2]
         device = state_emb.device
 
         if has_state:
-            state_mask = torch.ones(bsize, 1, dtype=torch.bool, device=device)
+            state_mask = torch.ones(bsize, n_state, dtype=torch.bool, device=device)
         else:
-            state_mask = torch.zeros(bsize, 1, dtype=torch.bool, device=device)
+            state_mask = torch.zeros(bsize, n_state, dtype=torch.bool, device=device)
         pad_masks.append(state_mask)
-        att_masks += [1 if has_state else 0]
+        # The first state token opens the suffix block, matching a one-frame
+        # window. Later frames stay in that block so they can see each other
+        # and the prefix; position ids keep their order.
+        att_masks += [1 if has_state else 0] + [0] * (n_state - 1)
 
         time_emb = _create_sinusoidal_pos_embedding(
             timestep,

@@ -42,6 +42,11 @@ from neuracore.ml import (
 )
 from neuracore.ml.algorithm_utils.normalizer import MeanStdNormalizer
 from neuracore.ml.core.neuracore_model import MAX_DONE_POS_WEIGHT
+from neuracore.ml.utils.observation_history import (
+    broadcast_observation_mask,
+    collapse_singleton_time,
+    latest_frame,
+)
 
 from .modules import (
     ACTImageEncoder,
@@ -419,7 +424,8 @@ class ACT(NeuracoreModel):
             batch: Input batch containing joint state data
 
         Returns:
-            torch.FloatTensor: Combined and normalized joint state features
+            torch.FloatTensor: Normalized proprioception. Shape ``(B, D)`` for a
+            one-frame window and ``(B, T, D)`` otherwise, oldest frame first.
         """
         if self.state_embed is None:
             return None
@@ -437,7 +443,11 @@ class ACT(NeuracoreModel):
                 start_idx, end_idx = self.proprio_dims[data_type]
                 proprio_list.append(
                     torch.zeros(
-                        (len(batch), end_idx - start_idx),
+                        (
+                            len(batch),
+                            self.input_observation_horizon,
+                            end_idx - start_idx,
+                        ),
                         dtype=torch.float32,
                         device=self.device,
                     )
@@ -460,16 +470,20 @@ class ACT(NeuracoreModel):
                     [bjd.value for bjd in batched_joint_data], dim=-1
                 )
 
-            last_proprio = proprio_data[:, -1, :]  # (B, num_features)
-            masked_proprio = last_proprio * mask
-            proprio_list.append(masked_proprio)
+            time_steps = proprio_data.shape[1]
+            if time_steps != self.input_observation_horizon:
+                raise ValueError(
+                    f"Expected {self.input_observation_horizon} proprio frames "
+                    f"(input_observation_horizon), got {time_steps}."
+                )
+            proprio_list.append(broadcast_observation_mask(mask, proprio_data))
 
         # If no proprioception data is available, return None
         # This allows the algorithm to work with visual-only inputs
         if not proprio_list:
             return None
 
-        # Concatenate all proprio together: (B, total_proprio_dim)
+        # (B, T, total_proprio_dim), oldest frame first.
         all_proprio = torch.cat(proprio_list, dim=-1)
 
         # Normalize once on all proprio
@@ -479,8 +493,50 @@ class ACT(NeuracoreModel):
                 "Proprioception inputs were provided but no normalizer was available."
             )
         normalized_proprio = self.proprio_normalizer.normalize(all_proprio)
+        # A one-frame window stays (B, D) so existing checkpoints see the same
+        # state token they were trained with.
+        return collapse_singleton_time(normalized_proprio)
 
-        return normalized_proprio
+    def _proprio_token_sequence(
+        self,
+        states: torch.Tensor | None,
+        batch_size: int,
+        reference: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Project every proprio frame into sequence-first tokens.
+
+        A one-frame window is a single state token with the learned state
+        position. A longer window is one token per frame; the temporal
+        embedding makes the order visible, since those tokens otherwise share
+        the state position.
+
+        Args:
+            states: Normalized proprio ``(B, D)`` or ``(B, T, D)``, or None.
+            batch_size: Batch size.
+            reference: Tensor supplying device, dtype, and hidden size when
+                there is no state. Shape ``(B, H)``.
+
+        Returns:
+            tuple[torch.Tensor, torch.Tensor]: Tokens ``(T, B, H)`` and
+            positions ``(T, 1, H)``.
+        """
+        if states is None or self.state_embed is None:
+            tokens = reference.new_zeros(1, batch_size, reference.shape[-1])
+        else:
+            embedded = self.state_embed(states)
+            tokens = (
+                embedded.unsqueeze(0)
+                if embedded.dim() == 2
+                else embedded.transpose(0, 1)
+            )
+        positions = self.additional_pos_embed[1:2]
+        if tokens.shape[0] > 1:
+            # Every frame shares the state position. The temporal embedding,
+            # when present, is what makes their order visible.
+            positions = positions.expand(tokens.shape[0], -1, -1)
+            if self.temporal_pos_embed is not None:
+                positions = positions + self.temporal_pos_embed[: tokens.shape[0]]
+        return tokens, positions
 
     def _encode_latent(
         self,
@@ -495,9 +551,9 @@ class ACT(NeuracoreModel):
         along with proprioceptive state into latent distribution parameters.
 
         Args:
-            state: Proprioceptive state features. When None the state slot is
-                omitted from the encoder input (n_prefix=1 instead of 2) and
-                the padding mask is adjusted accordingly.
+            state: Proprioceptive state, ``(B, D)`` or ``(B, T, D)``. When None
+                the state slots are omitted from the encoder input and the
+                padding mask is adjusted accordingly.
             actions: Target action sequence
             actions_mask: Mask for valid action dimensions
             actions_sequence_mask: Mask for valid sequence positions
@@ -508,27 +564,29 @@ class ACT(NeuracoreModel):
         # Use actions to get batch_size: state may be None for visual-only inputs
         batch_size = actions.shape[0]
 
-        # Project state and actions
-        state_embed = (
-            self.state_embed(state)
-            if (self.state_embed is not None and state is not None)
-            else None
-        )  # [B, H] or None
+        # Project state and actions. Each observation frame is its own token
+        # so the latent sees the same history the action decoder sees.
+        if self.state_embed is not None and state is not None:
+            embedded = self.state_embed(state)
+            state_embed = (
+                embedded.unsqueeze(0)
+                if embedded.dim() == 2
+                else embedded.transpose(0, 1)
+            )  # [T, B, H]
+        else:
+            state_embed = None
         action_embed = self.action_embed(
             actions * actions_mask.unsqueeze(1)
         )  # [B, T, H]
 
         # Reshape to sequence first
-        state_embed = (
-            state_embed.unsqueeze(0) if state_embed is not None else None
-        )  # [1, B, H] or None
         action_embed = action_embed.transpose(0, 1)  # [T, B, H]
 
-        # Concatenate [CLS, (state_emb,) action_embed]
+        # Concatenate [CLS, state frames, action_embed]
         cls_token = self.cls_embed.expand(-1, batch_size, -1)  # [1, B, H]
         if state_embed is not None:
             encoder_input = torch.cat([cls_token, state_embed, action_embed], dim=0)
-            n_prefix = 2  # CLS + state
+            n_prefix = 1 + state_embed.shape[0]  # CLS + one token per frame
         else:
             encoder_input = torch.cat([cls_token, action_embed], dim=0)
             n_prefix = 1  # CLS only
@@ -632,26 +690,16 @@ class ACT(NeuracoreModel):
             pos_tokens = pos_tokens + self.temporal_pos_embed.unsqueeze(1)
         pos = pos_tokens.reshape(-1, batch_size, num_channels)
 
-        # Process joint positions and latent
-        # If no proprioception, create zero tensor with same shape as latent
-        if states is None:
-            state_features = torch.zeros_like(latent)  # [B, H]
-        else:
-            state_features = (
-                self.state_embed(states)
-                if self.state_embed is not None
-                else torch.zeros_like(latent)
-            )  # [B, H]
+        # One proprio token per frame, then the latent token. A one-frame
+        # window is the original [latent, state] pair.
+        state_tokens, state_pos = self._proprio_token_sequence(
+            states, batch_size, latent
+        )
+        additional_features = torch.cat([latent.unsqueeze(0), state_tokens], dim=0)
+        additional_pos = torch.cat(
+            [self.additional_pos_embed[0:1], state_pos], dim=0
+        ).expand(-1, batch_size, -1)
 
-        # Stack latent and proprio features
-        additional_features = torch.stack([latent, state_features], dim=0)  # [2, B, H]
-
-        # Add position embeddings from additional_pos_embed
-        additional_pos = self.additional_pos_embed.expand(
-            -1, batch_size, -1
-        )  # [2, B, H]
-
-        # Concatenate everything
         src = torch.cat([additional_features, src], dim=0)
         pos = torch.cat([additional_pos, pos], dim=0)
 
@@ -725,19 +773,13 @@ class ACT(NeuracoreModel):
         """
         batch_size = latent.shape[0]
 
-        if states is None:
-            state_features = torch.zeros_like(latent)
-        else:
-            state_features = (
-                self.state_embed(states)
-                if self.state_embed is not None
-                else torch.zeros_like(latent)
-            )  # [B, H]
-
-        additional_features = torch.stack([latent, state_features], dim=0)  # [2, B, H]
-        additional_pos = self.additional_pos_embed.expand(
-            -1, batch_size, -1
-        )  # [2, B, H]
+        state_tokens, state_pos = self._proprio_token_sequence(
+            states, batch_size, latent
+        )
+        additional_features = torch.cat([latent.unsqueeze(0), state_tokens], dim=0)
+        additional_pos = torch.cat(
+            [self.additional_pos_embed[0:1], state_pos], dim=0
+        ).expand(-1, batch_size, -1)
         src = additional_features + additional_pos
 
         memory = self.transformer["encoder"](src)
@@ -920,13 +962,16 @@ class ACT(NeuracoreModel):
 
         Args:
             vision_cond: Pooled image features with shape (B, vision_cond_dim).
-            proprio_state: Normalized proprioception with shape (B, state_dim),
-                or None when the model has no proprioception.
+            proprio_state: Normalized proprioception, ``(B, state_dim)`` or
+                ``(B, T, state_dim)``. Only the current frame is read. None
+                when the model has no proprioception.
 
         Returns:
             torch.Tensor: Done logits with shape (B, 1, 1).
         """
         assert self.done_head is not None
+        if proprio_state is not None:
+            proprio_state = latest_frame(proprio_state)
         logits = self.done_head(vision_cond)
         if self.done_proprio_to_logits is not None:
             proprio = self._done_proprio_features(

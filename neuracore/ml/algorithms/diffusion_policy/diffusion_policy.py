@@ -260,6 +260,9 @@ class DiffusionPolicy(NeuracoreModel):
                 self.proprio_dims[data_type] = (current_dim, current_dim + dim)
                 current_dim += dim
 
+        # Width of one proprio frame. The UNet sees this repeated across the
+        # window; the done head reads the last frame of that flat vector.
+        self.proprio_dim = current_dim
         global_cond_dim = current_dim * self.input_observation_horizon
 
         # Continuous action outputs only (DONE is handled by the done head).
@@ -466,7 +469,9 @@ class DiffusionPolicy(NeuracoreModel):
             batch: Input batch containing joint state data
 
         Returns:
-            torch.FloatTensor: Combined and normalized joint state features
+            torch.FloatTensor: Normalized proprioception flattened in time
+            order, shape ``(B, T * D)``. The oldest frame occupies the first
+            ``D`` columns and the current frame the last ``D``.
         """
         proprio_list = []
         for data_type in [
@@ -708,9 +713,10 @@ class DiffusionPolicy(NeuracoreModel):
 
         Returns:
             tuple: Global conditioning ``(B, global_cond_dim)``, normalized
-            proprioception ``(B, state_dim)`` or None, and pooled image
-            features for the done head ``(B, done_cond_dim)``, or None when
-            DONE is not an output.
+            proprioception flattened over the window ``(B, T * state_dim)`` or
+            None, and pooled image features for the done head
+            ``(B, done_cond_dim)``, or None when DONE is not an output. The
+            done head reads the last frame of that proprio vector.
         """
         batch_size = len(batch)
         # Normalize and combine joint states
@@ -853,14 +859,19 @@ class DiffusionPolicy(NeuracoreModel):
 
         Args:
             done_cond: Pooled image features with shape (B, done_cond_dim).
-            proprio_state: Normalized proprioception with shape (B, state_dim),
-                or None when the model has no proprioception.
+            proprio_state: Normalized proprioception flattened over the window,
+                shape ``(B, T * state_dim)``, or None when the model has no
+                proprioception. Only the current frame, the last ``state_dim``
+                columns, is read.
 
         Returns:
             torch.Tensor: Done logits with shape (B, 1, 1).
         """
         assert self.done_head is not None
         logits = self.done_head(done_cond)
+        if proprio_state is not None and self.proprio_dim > 0:
+            # Time-major flat vector: the current frame is the last block.
+            proprio_state = proprio_state[:, -self.proprio_dim :]
         if self.done_proprio_to_logits is not None:
             proprio = self._done_proprio_features(
                 proprio_state,

@@ -2,8 +2,9 @@
 
 This module implements a simple baseline model that combines convolutional
 neural networks for visual feature extraction with multi-layer perceptrons
-for action sequence prediction. The model processes single timestep inputs
-and outputs entire action sequences.
+for action sequence prediction. The model reads every frame in the observation
+window and outputs an entire action sequence. The done head reads the current
+frame only.
 
 With ``DataType.DONE`` as an output, CNNMLP also predicts whether the task is
 done; see docs/done_prediction.md.
@@ -324,7 +325,9 @@ class CNNMLP(NeuracoreModel):
                 partial(AutoTokenizer.from_pretrained, LANGUAGE_MODEL_NAME)
             )
             self.embedding_encoder = nn.Embedding(_tokenizer.vocab_size, 128)
-            self.encoder_output_dims[DataType.LANGUAGE] = cnn_output_dim
+            self.encoder_output_dims[DataType.LANGUAGE] = (
+                cnn_output_dim * self.input_observation_horizon
+            )
             self.encoders[DataType.LANGUAGE] = nn.Sequential(
                 nn.Linear(128, cnn_output_dim),
             )
@@ -611,8 +614,9 @@ class CNNMLP(NeuracoreModel):
 
         Returns:
             tuple[dict[DataType, torch.Tensor], torch.Tensor | None]: Encoded
-            features per proprio type, plus the normalized proprio state
-            ``(B, total_proprio_dim)``, or None without proprio inputs.
+            features per proprio type, using every frame, plus the current-frame
+            normalized proprio state ``(B, total_proprio_dim)`` for the done
+            head, or None without proprio inputs.
         """
         # Concatenate all proprio data
         proprio_list = []
@@ -679,7 +683,9 @@ class CNNMLP(NeuracoreModel):
                 ).view(batch_size, time_steps, -1)
                 features[data_type] = encoded.reshape(batch_size, -1)
 
-        return features, normalized_proprio
+        # The action MLP reads every frame through ``features``. The done head
+        # reads the current frame only.
+        return features, normalized_proprio[:, -1]
 
     def _encode_pose_data(
         self,
@@ -731,11 +737,12 @@ class CNNMLP(NeuracoreModel):
             encoder: Encoder module
 
         Returns:
-            Encoded language features (B, final_dim)
+            Encoded language features ``(B, final_dim * T)``, one block per
+            frame. A one-frame window is ``(B, final_dim)``.
         """
         batched_language_data = cast(list[BatchedLanguageData], batched_nc_data)
 
-        # Grab the last language group and last timestep
+        # One language stream. Every frame in the window is encoded.
         language_data = batched_language_data[-1]
 
         input_ids = language_data.input_ids  # (B, T, L)
@@ -758,10 +765,11 @@ class CNNMLP(NeuracoreModel):
         # Pass through MLP
         output = encoder[0](pooled)  # (B*T, output_dim)
 
-        # Reshape back to (B, T, output_dim)
+        # Reshape back to (B, T, output_dim) and keep every frame, oldest first.
+        # A one-frame window is (B, output_dim), matching the previous last-step
+        # slice.
         output = output.view(B, T, -1)
-
-        return output[:, -1, :]  # (B, final_dim)
+        return output.reshape(B, -1)
 
     def _encode_inputs(
         self, batch: BatchedInferenceInputs

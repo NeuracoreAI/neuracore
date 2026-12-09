@@ -21,6 +21,8 @@ import torch
 import torch.nn.functional as F
 from neuracore_types import BatchedLanguageData, BatchedRGBData
 
+from neuracore.ml.utils.observation_history import flatten_token_time
+
 logger = logging.getLogger(__name__)
 
 # Target resolution for the SigLip2 vision encoder
@@ -172,9 +174,10 @@ class GrootImageProcessor:
         # Extract language tokens if available
         if language_data is not None and len(language_data) > 0:
             lang_data = cast(BatchedLanguageData, language_data[-1])
-            # Take last timestep
-            lang_tokens = lang_data.input_ids[:, -1, :]  # (B, L_text)
-            lang_mask = lang_data.attention_mask[:, -1, :]  # (B, L_text)
+            # Every frame, oldest first. One frame matches the last-step slice.
+            lang_tokens, lang_mask = flatten_token_time(
+                lang_data.input_ids, lang_data.attention_mask
+            )
             text_len = lang_tokens.shape[1]
         else:
             # No language input - create empty placeholder
@@ -213,8 +216,7 @@ class GrootImageProcessor:
         """Extract pre-tokenized language data from the batch.
 
         Neuracore's data pipeline provides pre-tokenized language. This
-        method simply extracts and returns the tokens and masks from the
-        last timestep.
+        method extracts every frame and lays the tokens out in time order.
 
         Args:
             language_data: Pre-tokenized language data, or None.
@@ -232,7 +234,4 @@ class GrootImageProcessor:
             )
 
         lang_data = cast(BatchedLanguageData, language_data[-1])
-        # Take last timestep from the temporal sequence
-        input_ids = lang_data.input_ids[:, -1, :]  # (B, L)
-        attention_mask = lang_data.attention_mask[:, -1, :]  # (B, L)
-        return input_ids, attention_mask
+        return flatten_token_time(lang_data.input_ids, lang_data.attention_mask)
