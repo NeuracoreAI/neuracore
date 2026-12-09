@@ -881,6 +881,10 @@ class Pi05(NeuracoreModel):
     ) -> dict[DataType, list[BatchedNCData]]:
         """Perform inference to predict action sequence.
 
+        Call ``eval()`` on this policy before inference and ``train()`` before
+        training; this method preserves the caller-selected mode and gradient
+        checkpointing configuration.
+
         Args:
             batch: Input batch with observations
 
@@ -888,10 +892,6 @@ class Pi05(NeuracoreModel):
             Dictionary mapping output data types to lists of batched predictions,
             including done-flag probabilities when DONE is an output.
         """
-        self.model.eval()
-        for module in self._done_modules():
-            module.eval()
-        self.model.gradient_checkpointing_disable()
         if self.compile_model:
             self.model.compile_model_enable()
 
