@@ -357,6 +357,16 @@ class ACT(NeuracoreModel):
         # Additional position embeddings for proprio and latent
         self.additional_pos_embed = nn.Parameter(torch.randn(2, 1, hidden_dim))
 
+        # Image tokens from every observation frame share the same 2D spatial
+        # encoding, so without this the encoder cannot tell which frame is
+        # the newest. Only built for H_obs > 1 so H_obs=1 checkpoints load
+        # unchanged.
+        self.temporal_pos_embed: nn.Parameter | None = None
+        if self.input_observation_horizon > 1:
+            self.temporal_pos_embed = nn.Parameter(
+                torch.randn(self.input_observation_horizon, 1, hidden_dim)
+            )
+
         # Setup parameter groups
         self._setup_optimizer_param_groups()
 
@@ -571,38 +581,56 @@ class ACT(NeuracoreModel):
         batched_rgb_data = cast(list[BatchedRGBData], batched_nc_data)
         batch_size = latent.shape[0]
 
-        # Process images
+        # Process images across the observation horizon as extra visual tokens.
+        time_steps = batched_rgb_data[0].frame.shape[1]
+        if time_steps != self.input_observation_horizon:
+            raise ValueError(
+                f"Expected {self.input_observation_horizon} RGB frames per "
+                f"camera (input_observation_horizon), got {time_steps}."
+            )
         image_features = []
         image_pos = []
         for cam_id, (normalizer, encoder, input_rgb) in enumerate(
             zip(self.image_normalizers, self.image_encoders, batched_rgb_data)
         ):
-            last_frame = input_rgb.frame[:, -1, :, :, :]  # (B, 3, H, W)
-            transformed = normalizer(last_frame)
-            features, pos = encoder(
-                transformed
-            )  # Vision backbone provides features and pos
-            features *= camera_images_mask[:, cam_id].view(batch_size, 1, 1, 1)
-            image_features.append(features)
+            # Encode all frames of this camera in one backbone pass.
+            frames = input_rgb.frame  # (B, T, 3, H, W)
+            flat = frames.reshape(batch_size * time_steps, *frames.shape[2:])
+            features, pos = encoder(normalizer(flat))  # (B*T, C, h, w)
+            features = features.reshape(batch_size, time_steps, *features.shape[1:])
+            pos = pos.reshape(batch_size, time_steps, *pos.shape[1:])
+            mask = camera_images_mask[:, cam_id].view(batch_size, 1, 1, 1, 1)
+            image_features.append(features * mask)
             image_pos.append(pos)
 
-        # Attend over each camera's feature map for the done head.
-        # A masked camera is already zeros, so its pooled vector stays zero.
+        # The done head sees the current frame. Earlier frames stay in the
+        # action encoder only.
         vision_cond = None
         if self.done_head is not None:
             pooled = [
-                self._spatial_attention_pool(*self._done_encoder_tensors(features, pos))
+                self._spatial_attention_pool(
+                    *self._done_encoder_tensors(features[:, -1], pos[:, -1])
+                )
                 for features, pos in zip(image_features, image_pos)
             ]
             vision_cond = torch.cat(pooled, dim=-1)  # [B, hidden_dim * num_cameras]
 
-        # Combine image features and positions
-        combined_features = torch.cat(image_features, dim=3)  # [B, C, H, W]
-        combined_pos = torch.cat(image_pos, dim=3)  # [B, C, H, W]
+        # Cameras side by side along width: (B, T, C, h, W_total)
+        combined_features = torch.cat(image_features, dim=4)
+        combined_pos = torch.cat(image_pos, dim=4)
 
-        # Convert to sequence [H*W, B, C]
-        src = combined_features.flatten(2).permute(2, 0, 1)
-        pos = combined_pos.flatten(2).permute(2, 0, 1)
+        # Sequence first, time-major: [T * h * W_total, B, C]
+        num_channels = combined_features.shape[2]
+        src = (
+            combined_features.flatten(3)  # (B, T, C, hW)
+            .permute(1, 3, 0, 2)  # (T, hW, B, C)
+            .reshape(-1, batch_size, num_channels)
+        )
+        pos_tokens = combined_pos.flatten(3).permute(1, 3, 0, 2)  # (T, hW, B, C)
+        if self.temporal_pos_embed is not None:
+            # (T, 1, H) -> (T, 1, 1, H), broadcast over spatial tokens and batch.
+            pos_tokens = pos_tokens + self.temporal_pos_embed.unsqueeze(1)
+        pos = pos_tokens.reshape(-1, batch_size, num_channels)
 
         # Process joint positions and latent
         # If no proprioception, create zero tensor with same shape as latent
