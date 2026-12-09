@@ -260,7 +260,10 @@ class DiffusionPolicy(NeuracoreModel):
                 self.proprio_dims[data_type] = (current_dim, current_dim + dim)
                 current_dim += dim
 
-        global_cond_dim = current_dim
+        # Width of one proprio frame. The UNet sees this repeated across the
+        # window; the done head reads the last frame of that flat vector.
+        self.proprio_dim = current_dim
+        global_cond_dim = current_dim * self.input_observation_horizon
 
         # Continuous action outputs only (DONE is handled by the done head).
         self.action_output_data_types = [
@@ -356,7 +359,11 @@ class DiffusionPolicy(NeuracoreModel):
                     )
                 )
 
-            global_cond_dim += self.image_encoders[0].feature_dim * max_cameras
+            global_cond_dim += (
+                self.image_encoders[0].feature_dim
+                * max_cameras
+                * self.input_observation_horizon
+            )
             self.done_cond_dim = (
                 self.image_encoders[0].feature_map_channels * max_cameras
             )
@@ -462,7 +469,9 @@ class DiffusionPolicy(NeuracoreModel):
             batch: Input batch containing joint state data
 
         Returns:
-            torch.FloatTensor: Combined and normalized joint state features
+            torch.FloatTensor: Normalized proprioception flattened in time
+            order, shape ``(B, T * D)``. The oldest frame occupies the first
+            ``D`` columns and the current frame the last ``D``.
         """
         proprio_list = []
         for data_type in [
@@ -477,7 +486,11 @@ class DiffusionPolicy(NeuracoreModel):
                 start_idx, end_idx = self.proprio_dims[data_type]
                 proprio_list.append(
                     torch.zeros(
-                        (len(batch), end_idx - start_idx),
+                        (
+                            len(batch),
+                            self.input_observation_horizon,
+                            end_idx - start_idx,
+                        ),
                         dtype=torch.float32,
                         device=self.device,
                     )
@@ -500,8 +513,7 @@ class DiffusionPolicy(NeuracoreModel):
                     [bjd.value for bjd in batched_joint_data], dim=-1
                 )
 
-            last_proprio = proprio_data[:, -1, :]  # (B, num_features)
-            masked_proprio = last_proprio * mask
+            masked_proprio = proprio_data * mask.unsqueeze(1)
             proprio_list.append(masked_proprio)
 
         # If no proprioception data is available, return None
@@ -509,16 +521,18 @@ class DiffusionPolicy(NeuracoreModel):
         if not proprio_list:
             return None
 
-        # Concatenate all proprio together: (B, total_proprio_dim)
+        # Concatenate all proprio together: (B, T, total_proprio_dim)
         all_proprio = torch.cat(proprio_list, dim=-1)
+        batch_size, time_steps, proprio_dim = all_proprio.shape
 
-        # Normalize once on all proprio
         # Check if normalizer exists (it should if we have proprio data)
         if self.proprio_normalizer is None:
             raise ValueError(
                 "Proprioception inputs were provided but no normalizer was available."
             )
-        normalized_proprio = self.proprio_normalizer.normalize(all_proprio)
+        normalized_proprio = self.proprio_normalizer.normalize(
+            all_proprio.reshape(batch_size * time_steps, proprio_dim)
+        ).view(batch_size, time_steps * proprio_dim)
 
         return normalized_proprio
 
@@ -634,28 +648,33 @@ class DiffusionPolicy(NeuracoreModel):
             # Get batch size from image data
             batch_size = batched_rgb_data[0].frame.shape[0]
 
-        # Extract image features.
+        # Extract image features across the observation horizon. The done head
+        # sees the current frame only.
         done_feats = []
         for cam_id, (normalizer, encoder, input_rgb) in enumerate(
             zip(self.image_normalizers, self.image_encoders, batched_rgb_data)
         ):
-            last_frame = input_rgb.frame[:, -1, :, :, :]  # (B, 3, H, W)
-            transformed = normalizer(last_frame)
-            camera_mask = camera_images_mask[:, cam_id].view(batch_size, 1)
+            frames = input_rgb.frame  # (B, T, 3, H, W)
+            time_steps = frames.shape[1]
+            flat = frames.reshape(batch_size * time_steps, *frames.shape[2:])
+            transformed = normalizer(flat)
+            camera_mask = camera_images_mask[:, cam_id].view(batch_size, 1, 1)
             if self.done_head is None:
-                features = encoder(transformed)
+                features = encoder(transformed).view(batch_size, time_steps, -1)
             else:
-                # The encoder output is already pooled by spatial softmax into
-                # expected image coordinates, so the done head attends over the
-                # backbone feature map underneath it instead.
                 features, feature_map = encoder.forward_with_feature_map(transformed)
+                features = features.view(batch_size, time_steps, -1)
+                current_map = feature_map.reshape(
+                    batch_size, time_steps, *feature_map.shape[1:]
+                )[:, -1]
                 if self.detach_done_encoder:
-                    feature_map = feature_map.detach()
+                    current_map = current_map.detach()
                 done_feats.append(
-                    self._spatial_attention_pool(feature_map) * camera_mask
+                    self._spatial_attention_pool(current_map)
+                    * camera_images_mask[:, cam_id].view(batch_size, 1)
                 )
             features = features * camera_mask
-            global_cond_feats.append(features)
+            global_cond_feats.append(features.reshape(batch_size, -1))
 
         done_cond = torch.cat(done_feats, dim=-1) if done_feats else None
         # Concatenate features then flatten to (B, global_cond_dim).
@@ -694,9 +713,10 @@ class DiffusionPolicy(NeuracoreModel):
 
         Returns:
             tuple: Global conditioning ``(B, global_cond_dim)``, normalized
-            proprioception ``(B, state_dim)`` or None, and pooled image
-            features for the done head ``(B, done_cond_dim)``, or None when
-            DONE is not an output.
+            proprioception flattened over the window ``(B, T * state_dim)`` or
+            None, and pooled image features for the done head
+            ``(B, done_cond_dim)``, or None when DONE is not an output. The
+            done head reads the last frame of that proprio vector.
         """
         batch_size = len(batch)
         # Normalize and combine joint states
@@ -839,14 +859,19 @@ class DiffusionPolicy(NeuracoreModel):
 
         Args:
             done_cond: Pooled image features with shape (B, done_cond_dim).
-            proprio_state: Normalized proprioception with shape (B, state_dim),
-                or None when the model has no proprioception.
+            proprio_state: Normalized proprioception flattened over the window,
+                shape ``(B, T * state_dim)``, or None when the model has no
+                proprioception. Only the current frame, the last ``state_dim``
+                columns, is read.
 
         Returns:
             torch.Tensor: Done logits with shape (B, 1, 1).
         """
         assert self.done_head is not None
         logits = self.done_head(done_cond)
+        if proprio_state is not None and self.proprio_dim > 0:
+            # Time-major flat vector: the current frame is the last block.
+            proprio_state = proprio_state[:, -self.proprio_dim :]
         if self.done_proprio_to_logits is not None:
             proprio = self._done_proprio_features(
                 proprio_state,

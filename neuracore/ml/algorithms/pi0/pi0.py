@@ -39,6 +39,11 @@ from neuracore.ml import (
     NeuracoreModel,
 )
 from neuracore.ml.algorithm_utils.normalizer import MeanStdNormalizer
+from neuracore.ml.utils.observation_history import (
+    broadcast_observation_mask,
+    collapse_singleton_time,
+    flatten_token_time,
+)
 
 from .modules import PI0Policy
 from .utils import PI0Config, build_lr_lambda, pad_vector
@@ -77,6 +82,9 @@ class Pi0(NeuracoreModel):
 
     The architecture supports flexible finetuning strategies including
     action-expert-only, vision+action, or full model training.
+
+    TODO: When the Pi0 done head lands, it must read only the current frame
+    of every observation. The action path keeps the full window.
     """
 
     def __init__(
@@ -369,8 +377,9 @@ class Pi0(NeuracoreModel):
             batch: Input batch containing joint state data
 
         Returns:
-            Combined and normalized state tensor [B, max_state_dim], or None
-            if no proprioceptive data is available.
+            Combined and normalized state. ``[B, max_state_dim]`` for a
+            one-frame window and ``[B, T, max_state_dim]`` otherwise, oldest
+            frame first. None if no proprioceptive data is available.
         """
         proprio_list = []
         for data_type in [
@@ -399,13 +408,18 @@ class Pi0(NeuracoreModel):
                         [bjd.value for bjd in batched_joint_data], dim=-1
                     )
 
-                last_proprio = proprio_data[:, -1, :]  # (B, num_features)
-                masked_proprio = last_proprio * mask
+                time_steps = proprio_data.shape[1]
+                if time_steps != self.input_observation_horizon:
+                    raise ValueError(
+                        f"Expected {self.input_observation_horizon} proprio frames "
+                        f"(input_observation_horizon), got {time_steps}."
+                    )
+                masked_proprio = broadcast_observation_mask(mask, proprio_data)
             else:
                 start_idx, end_idx = self.proprio_dims[data_type]
                 dim = end_idx - start_idx
                 masked_proprio = torch.zeros(
-                    (len(batch), dim),
+                    (len(batch), self.input_observation_horizon, dim),
                     dtype=torch.float32,
                     device=self.device,
                 )
@@ -416,7 +430,7 @@ class Pi0(NeuracoreModel):
         if not proprio_list:
             return None
 
-        # Concatenate all proprio together: (B, total_proprio_dim)
+        # (B, T, total_proprio_dim), oldest frame first.
         all_proprio = torch.cat(proprio_list, dim=-1)
 
         # Normalize once on all proprio
@@ -431,8 +445,7 @@ class Pi0(NeuracoreModel):
         normalized_proprio = pad_vector(normalized_proprio, self.max_state_dim).to(
             self.device
         )
-
-        return normalized_proprio
+        return collapse_singleton_time(normalized_proprio)
 
     def _prepare_rgb_images(
         self, batch: BatchedInferenceInputs
@@ -463,7 +476,9 @@ class Pi0(NeuracoreModel):
                 dtype=torch.float32,
                 device=self.device,
             )
-            num_cameras = len(self.rgb_input_statistics)
+            num_cameras = (
+                len(self.rgb_input_statistics) * self.input_observation_horizon
+            )
             return [black] * num_cameras, [
                 torch.zeros(batch_size, device=self.device)
             ] * num_cameras
@@ -474,11 +489,12 @@ class Pi0(NeuracoreModel):
         images = []
         image_masks = []
         for cam_id, input_rgb in enumerate(batched_rgb_data):
-            last_frame = input_rgb.frame[:, -1, :, :, :]  # (B, 3, H, W)
-            # Normalize from range [0,1] to [-1,1] as expected by siglip
-            image = last_frame * 2.0 - 1.0
-            images.append(image)
-            image_masks.append(camera_mask[:, cam_id])
+            frames = input_rgb.frame  # (B, T, 3, H, W)
+            for step in range(frames.shape[1]):
+                # Normalize from range [0,1] to [-1,1] as expected by siglip
+                image = frames[:, step] * 2.0 - 1.0
+                images.append(image)
+                image_masks.append(camera_mask[:, cam_id])
 
         return images, image_masks
 
@@ -515,10 +531,12 @@ class Pi0(NeuracoreModel):
             batched_language_data = cast(
                 list[BatchedLanguageData], batch.inputs[DataType.LANGUAGE]
             )
-            # Grab the last language group and last timestep
+            # One language stream. Every frame is laid out in time order.
+            # A one-frame window is the same sequence as the last-step slice.
             language_data = batched_language_data[-1]
-            language_tokens = language_data.input_ids[:, -1, :]  # (B, L)
-            language_mask = language_data.attention_mask[:, -1, :]  # (B, L)
+            language_tokens, language_mask = flatten_token_time(
+                language_data.input_ids, language_data.attention_mask
+            )
 
         return language_tokens, language_mask
 

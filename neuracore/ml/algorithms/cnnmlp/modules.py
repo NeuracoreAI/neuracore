@@ -79,4 +79,4 @@ class ImageEncoder(nn.Module):
         """
         batch = x.shape[0]
         feature_map = self.proj_2d(self.backbone(x))
-        return self.linear(feature_map.view(batch, -1)), feature_map
+        return self.linear(feature_map.reshape(batch, -1)), feature_map

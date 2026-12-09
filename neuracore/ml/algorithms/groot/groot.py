@@ -59,6 +59,10 @@ from neuracore.ml import (
     NeuracoreModel,
 )
 from neuracore.ml.algorithm_utils.normalizer import MeanStdNormalizer
+from neuracore.ml.utils.observation_history import (
+    broadcast_observation_mask,
+    collapse_singleton_time,
+)
 
 from .image_processor import SIGLIP2_IMAGE_SIZE, GrootImageProcessor
 from .modules import (
@@ -103,6 +107,12 @@ class Groot(NeuracoreModel):
     ``finetune_action_expert``, ``finetune_vision_encoder``, and
     ``finetune_top_llm_layer``. By default only the projector MLPs and DiT are
     trained; VLM components are frozen.
+
+    TODO: When the Groot done head lands, it must read only the current frame
+    of every observation. Image features are camera-major and time-minor, so
+    the current frame of each camera is the last step of that camera's block,
+    not a suffix of the flattened token span. The action path keeps the full
+    window.
     """
 
     def __init__(
@@ -460,12 +470,21 @@ class Groot(NeuracoreModel):
                 f"max_action_pos_embeddings={self.max_action_pos_embeddings}"
             )
 
-        # State encoder: (B, max_state_dim) -> (B, input_embedding_dim)
+        # State encoder: (B, max_state_dim) -> (B, input_embedding_dim).
+        # A longer window is one token per frame through the same MLP.
         self.proprio_mlp = nn.Sequential(
             nn.Linear(max_state_dim, input_embedding_dim),
             nn.GELU(),
             nn.Linear(input_embedding_dim, input_embedding_dim),
         )
+        # State tokens share no other position, and the DiT has none of its
+        # own, so frame order would be invisible without this. Only built for
+        # H_obs > 1 so one-frame checkpoints load unchanged.
+        self.state_temporal_pos_embed: nn.Parameter | None = None
+        if self.input_observation_horizon > 1:
+            self.state_temporal_pos_embed = nn.Parameter(
+                torch.randn(self.input_observation_horizon, input_embedding_dim) * 0.02
+            )
 
         # Action encoder: (B, H, max_action_dim) -> (B, H, input_embedding_dim)
         self.action_encoder_mlp = nn.Sequential(
@@ -506,21 +525,20 @@ class Groot(NeuracoreModel):
         """Apply state dropout and noise to proprio tokens (training only).
 
         Args:
-            tokens: Proprio embedding (B, input_embedding_dim).
+            tokens: Proprio embedding ``(B, T, input_embedding_dim)`` or
+                ``(B, input_embedding_dim)``.
 
         Returns:
             Augmented tokens with the same shape.
         """
         if self.state_dropout_prob > 0.0 and self.state_mask_token is not None:
-            # Randomly replace entire proprio token with learned mask token
+            # Replace every frame of a sample together, matching the single
+            # state token this used to drop.
             do_drop = (
-                (
-                    torch.rand(tokens.shape[0], device=tokens.device)
-                    < self.state_dropout_prob
-                )
-                .float()
-                .unsqueeze(1)
-            )  # (B, 1)
+                torch.rand(tokens.shape[0], device=tokens.device)
+                < self.state_dropout_prob
+            ).to(dtype=tokens.dtype)
+            do_drop = do_drop.view(tokens.shape[0], *([1] * (tokens.dim() - 1)))
             tokens = tokens * (1 - do_drop) + self.state_mask_token * do_drop
 
         if self.state_noise_scale > 0.0:
@@ -610,7 +628,8 @@ class Groot(NeuracoreModel):
             batch: Input batch containing proprioceptive observations.
 
         Returns:
-            Normalized and padded state tensor (B, max_state_dim).
+            Normalized and padded state. ``(B, max_state_dim)`` for a one-frame
+            window and ``(B, T, max_state_dim)`` otherwise, oldest frame first.
         """
         proprio_list = []
         for data_type in [
@@ -633,34 +652,67 @@ class Groot(NeuracoreModel):
                 else:
                     batched = cast(list[BatchedJointData], batch.inputs[data_type])
                     data = torch.cat([b.value for b in batched], dim=-1)
-                proprio = data[:, -1, :] * mask
+                time_steps = data.shape[1]
+                if time_steps != self.input_observation_horizon:
+                    raise ValueError(
+                        f"Expected {self.input_observation_horizon} proprio frames "
+                        f"(input_observation_horizon), got {time_steps}."
+                    )
+                proprio = broadcast_observation_mask(mask, data)
             else:
                 start_idx, end_idx = self.proprio_dims[data_type]
                 dim = end_idx - start_idx
                 proprio = torch.zeros(
-                    (len(batch), dim),
+                    (len(batch), self.input_observation_horizon, dim),
                     dtype=torch.float32,
                     device=self.device,
                 )
 
-            proprio_list.append(proprio)  # last timestep / masked fallback
+            proprio_list.append(proprio)
 
         # If no proprioceptive inputs are requested, return zero state.
         if not proprio_list:
-            return self._pad_state(
-                torch.zeros(
-                    (len(batch), self.actual_state_dim),
-                    dtype=torch.float32,
-                    device=self.device,
-                )
+            zeros = torch.zeros(
+                (len(batch), self.input_observation_horizon, self.actual_state_dim),
+                dtype=torch.float32,
+                device=self.device,
             )
+            return collapse_singleton_time(self._pad_state(zeros))
 
-        all_proprio = torch.cat(proprio_list, dim=-1)  # (B, actual_state_dim)
+        all_proprio = torch.cat(proprio_list, dim=-1)  # (B, T, actual_state_dim)
         if self.proprio_normalizer is None:
-            return self._pad_state(all_proprio)  # (B, max_state_dim)
-        return self._pad_state(
-            self.proprio_normalizer.normalize(all_proprio)
-        )  # (B, max_state_dim)
+            padded = self._pad_state(all_proprio)
+        else:
+            padded = self._pad_state(self.proprio_normalizer.normalize(all_proprio))
+        return collapse_singleton_time(padded)
+
+    def _proprio_token_sequence(
+        self, batch: BatchedInferenceInputs, *, augment: bool
+    ) -> torch.Tensor:
+        """Embed every proprio frame as one DiT token.
+
+        The relative-delta base stays the current robot state. This sequence
+        is the policy input, so it keeps the whole window. A one-frame window
+        is a single token, which is what the DiT slice used to skip.
+
+        Args:
+            batch: Input observations.
+            augment: Apply training-time state dropout and noise.
+
+        Returns:
+            torch.Tensor: ``(B, T, input_embedding_dim)``.
+        """
+        tokens = self.proprio_mlp(self._combine_proprio(batch))
+        if tokens.dim() == 2:
+            tokens = tokens.unsqueeze(1)
+        if self.state_temporal_pos_embed is not None:
+            steps = tokens.shape[1]
+            tokens = tokens + self.state_temporal_pos_embed[:steps].to(
+                device=tokens.device, dtype=tokens.dtype
+            )
+        if augment:
+            tokens = self._augment_proprio_tokens(tokens)
+        return tokens
 
     def _prepare_vlm_inputs(
         self, batch: BatchedInferenceInputs
@@ -678,7 +730,8 @@ class Groot(NeuracoreModel):
             and DataType.RGB_IMAGES in batch.inputs
         ):
             rgb_data = cast(list[BatchedRGBData], batch.inputs[DataType.RGB_IMAGES])
-            num_cameras = len(rgb_data)
+            time_steps = rgb_data[0].frame.shape[1]
+            num_cameras = len(rgb_data) * time_steps
             pixel_values = self.image_processor.preprocess_images(rgb_data)
         else:
             # No camera input: substitute a single black image so the VLM/DiT
@@ -793,9 +846,8 @@ class Groot(NeuracoreModel):
 
         B = len(batch)
 
-        # -- 1. Proprio state --
-        proprio_padded = self._combine_proprio(batch)  # (B, max_state_dim)
-        proprio_tokens = self.proprio_mlp(proprio_padded)  # (B, input_embedding_dim)
+        # -- 1. Proprio state, one token per observation frame --
+        proprio_tokens = self._proprio_token_sequence(batch, augment=False)
 
         # Current output state for delta -> absolute conversion
         if self.use_relative_deltas:
@@ -837,7 +889,8 @@ class Groot(NeuracoreModel):
                 action_position_embedding=self.action_position_embedding,
                 max_action_pos_embeddings=self.max_action_pos_embeddings,
             )
-            sa_tokens = torch.cat([proprio_tokens.unsqueeze(1), action_tokens], dim=1)
+            n_state = proprio_tokens.shape[1]
+            sa_tokens = torch.cat([proprio_tokens, action_tokens], dim=1)
 
             dit_output = self.dit(
                 hidden_states=sa_tokens,
@@ -847,7 +900,7 @@ class Groot(NeuracoreModel):
                 image_mask=image_mask,
             )
 
-            v_pred = self.action_decoder_mlp(dit_output[:, 1:, :])
+            v_pred = self.action_decoder_mlp(dit_output[:, n_state:, :])
             x_t = x_t + dt * v_pred
             x_t = x_t * action_mask_expanded
 
@@ -928,9 +981,7 @@ class Groot(NeuracoreModel):
         )
 
         # -- 1. Proprio state --
-        proprio_padded = self._combine_proprio(inference_sample)
-        proprio_tokens = self.proprio_mlp(proprio_padded)
-        proprio_tokens = self._augment_proprio_tokens(proprio_tokens)
+        proprio_tokens = self._proprio_token_sequence(inference_sample, augment=True)
 
         # Current output state for delta conversion (only needed for relative deltas)
         if self.use_relative_deltas:
@@ -1034,7 +1085,8 @@ class Groot(NeuracoreModel):
             action_position_embedding=self.action_position_embedding,
             max_action_pos_embeddings=self.max_action_pos_embeddings,
         )
-        sa_tokens = torch.cat([proprio_tokens.unsqueeze(1), action_tokens], dim=1)
+        n_state = proprio_tokens.shape[1]
+        sa_tokens = torch.cat([proprio_tokens, action_tokens], dim=1)
 
         dit_output = self.dit(
             hidden_states=sa_tokens,
@@ -1043,7 +1095,7 @@ class Groot(NeuracoreModel):
             encoder_attention_mask=vl_attn_mask,
             image_mask=image_mask,
         )
-        v_pred = self.action_decoder_mlp(dit_output[:, 1:, :])
+        v_pred = self.action_decoder_mlp(dit_output[:, n_state:, :])
 
         # -- 6. Flow matching loss (only on real dims) --
         v_target = padded_targets - noise
