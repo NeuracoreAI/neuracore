@@ -2,7 +2,7 @@
 
 A policy can learn to say when the task is finished, so your control loop knows when to stop. You log a done flag while you record, add `DONE` to the outputs when you train, and read the done probability from each prediction.
 
-Supported algorithms: **ACT**, **Pi0**,**Diffusion Policy** and **CNNMLP**.
+Supported algorithms: **ACT**, **Pi0**, **Diffusion Policy**, **CNNMLP** and **GR00T N1.6**.
 
 ## 1. Log the done flag
 
