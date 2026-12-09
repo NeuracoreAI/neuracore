@@ -1,10 +1,12 @@
 """Every algorithm trains and infers on a multi-frame observation window.
 
-Inputs carry ``H_obs`` frames of RGB and joint/gripper history, so this covers
-both image history and joint-position history.
+Inputs carry ``H_obs`` frames of every observation the algorithm supports in
+this test. Action encoders read that history. Done heads read the current
+frame only.
 """
 
 import os
+from copy import deepcopy
 from pathlib import Path
 from typing import Any, cast
 
@@ -137,17 +139,20 @@ ALGORITHMS = [
 
 
 def _build(
-    model_cls: type, model_config: dict
+    model_cls: type, model_config: dict, *, with_done: bool = False
 ) -> tuple[torch.nn.Module, BatchedTrainingSamples]:
     supported = model_cls.get_supported_input_data_types()
     input_types = [t for t in HISTORY_INPUTS if t in supported]
     output_types = [DataType.JOINT_TARGET_POSITIONS]
+    robot_outputs: dict[DataType, dict] = {data_type: {} for data_type in output_types}
+    if with_done:
+        output_types = [*output_types, DataType.DONE]
+        # A robot logs exactly one done flag.
+        robot_outputs[DataType.DONE] = {0: "done"}
     input_description: CrossEmbodimentDescription = {
         "robot_1": {data_type: {} for data_type in input_types}
     }
-    output_description: CrossEmbodimentDescription = {
-        "robot_1": {data_type: {} for data_type in output_types}
-    }
+    output_description: CrossEmbodimentDescription = {"robot_1": robot_outputs}
     dataset = PytorchDummyDataset(
         num_samples=4,
         input_cross_embodiment_description=input_description,
@@ -204,6 +209,105 @@ def test_forward_backward_with_observation_history(
     loss = sum(output.losses.values())
     assert torch.isfinite(loss)
     loss.backward()
+    _assert_early_frame_reaches_the_action_encoder(model, batch)
+
+
+def _with_early_joint(
+    batch: BatchedTrainingSamples, early: float
+) -> BatchedTrainingSamples:
+    """Copy the batch with a new oldest joint frame and a shared current frame.
+
+    The dummy masks are zero, which would hide the values, so joint and gripper
+    masks are set present.
+    """
+    batch = deepcopy(batch)
+    joints = []
+    for item in batch.inputs[DataType.JOINT_POSITIONS]:
+        value = item.value.clone()
+        value[:, 0, :] = early
+        value[:, -1, :] = 0.25
+        joints.append(item.model_copy(update={"value": value}))
+    batch.inputs[DataType.JOINT_POSITIONS] = joints
+    for data_type in (
+        DataType.JOINT_POSITIONS,
+        DataType.PARALLEL_GRIPPER_OPEN_AMOUNTS,
+    ):
+        if data_type in batch.inputs_mask:
+            batch.inputs_mask[data_type] = torch.ones_like(batch.inputs_mask[data_type])
+    return batch
+
+
+def _inference(batch: BatchedTrainingSamples) -> BatchedInferenceInputs:
+    return BatchedInferenceInputs(
+        inputs=batch.inputs, inputs_mask=batch.inputs_mask, batch_size=BS
+    )
+
+
+def _assert_early_frame_reaches_the_action_encoder(
+    model: torch.nn.Module, batch: BatchedTrainingSamples
+) -> None:
+    """An early frame must change conditioning while the current frame stays."""
+    early = _with_early_joint(batch, 0.0)
+    changed = _with_early_joint(batch, 1.0)
+    if hasattr(model, "_encode_proprio") and not hasattr(model, "_combine_proprio"):
+        features_a, state_a = model._encode_proprio(_inference(early))
+        features_b, state_b = model._encode_proprio(_inference(changed))
+        assert state_a.shape[0] == BS and state_a.dim() == 2
+        assert torch.allclose(state_a, state_b)
+        assert not torch.allclose(
+            features_a[DataType.JOINT_POSITIONS],
+            features_b[DataType.JOINT_POSITIONS],
+        )
+        return
+
+    state_a = model._combine_proprio(_inference(early))
+    state_b = model._combine_proprio(_inference(changed))
+    assert not torch.allclose(state_a, state_b)
+    if state_a.dim() == 3:
+        assert state_a.shape[1] == H_OBS
+        assert torch.allclose(state_a[:, -1], state_b[:, -1])
+        assert not torch.allclose(state_a[:, 0], state_b[:, 0])
+    else:
+        width = model.proprio_dim
+        assert torch.allclose(state_a[:, -width:], state_b[:, -width:])
+        assert not torch.allclose(state_a[:, :width], state_b[:, :width])
+    if hasattr(model, "hidden_dim") and hasattr(model, "_proprio_token_sequence"):
+        reference = torch.zeros(BS, model.hidden_dim, device=DEVICE)
+        tokens, _positions = model._proprio_token_sequence(state_a, BS, reference)
+        assert tokens.shape[0] == H_OBS
+    if hasattr(model, "proprio_mlp"):
+        tokens = model._proprio_token_sequence(_inference(early), augment=False)
+        assert tokens.shape[1] == H_OBS
+
+
+FAST_DONE_ALGORITHMS = [
+    param for param in ALGORITHMS if param.id in {"act", "cnnmlp", "diffusion_policy"}
+]
+
+
+@pytest.mark.parametrize("model_factory, model_config", FAST_DONE_ALGORITHMS)
+def test_done_head_uses_the_current_frame_of_the_window(
+    model_factory, model_config: dict
+) -> None:
+    model, batch = _build(
+        model_factory(),
+        {**model_config, "done_use_proprio": True},
+        with_done=True,
+    )
+    assert model.done_head is not None
+    assert model.done_proprio_to_logits is not None
+
+    model.eval()
+    with torch.no_grad():
+        prediction = model(_inference(batch))
+    done = prediction[DataType.DONE][0].done
+    assert done.shape == (BS, 1, 1)
+    assert ((done >= 0) & (done <= 1)).all()
+
+    model.train()
+    output = model.training_step(batch)
+    assert torch.isfinite(sum(output.losses.values()))
+    sum(output.losses.values()).backward()
 
 
 def test_act_distinguishes_frame_order() -> None:
