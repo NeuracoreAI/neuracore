@@ -301,7 +301,7 @@ def test_remote_endpoint_filters_sync_point_from_endpoint_input_description(
 
     endpoint.predict()
 
-    request_body = mock_auth_requests.request_history[-1].json()
+    request_body = mock_auth_requests.request_history[-1].json()[0]
     assert set(request_body["data"]) == {"JOINT_POSITIONS"}
     assert set(request_body["data"]["JOINT_POSITIONS"]) == {
         "joint1",
@@ -571,7 +571,7 @@ def test_local_endpoint_filters_sync_point_from_input_description(
     _log_default_inputs()
     local_endpoint.predict()
 
-    request_body = mock_auth_requests.request_history[-1].json()
+    request_body = mock_auth_requests.request_history[-1].json()[0]
     assert set(request_body["data"]) == {"JOINT_POSITIONS"}
     assert set(request_body["data"]["JOINT_POSITIONS"]) == {
         "joint1",
@@ -1017,7 +1017,7 @@ def test_remote_endpoint_sends_remote_node_data_in_predict_request(
 
     _assert_joint_prediction_matches_expected(endpoint.predict())
 
-    request_body = mock_auth_requests.request_history[-1].json()
+    request_body = mock_auth_requests.request_history[-1].json()[0]
     assert set(request_body["data"]) == {
         "JOINT_POSITIONS",
         "RGB_IMAGES",
