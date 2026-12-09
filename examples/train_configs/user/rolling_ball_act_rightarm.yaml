@@ -3,7 +3,6 @@
 training_name: rolling_ball_act_right_arm_hobs3_100ep_20261126
 dataset_name: Rolling Ball Lossy 20261126
 epochs: 100
-input_observation_horizon: 3
 output_prediction_horizon: 100
 frequency: 50
 validation_rollout_episodes: 0
