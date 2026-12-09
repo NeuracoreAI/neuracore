@@ -142,14 +142,6 @@ def _serialize_cross_embodiment_union(
     return serializable
 
 
-def _cfg_input_observation_stride(cfg: DictConfig) -> int:
-    """Read the input-frame stride, treating a missing value as every tick."""
-    stride = getattr(cfg, "input_observation_stride", 1)
-    if stride is None:
-        return 1
-    return int(stride)
-
-
 def _save_local_training_metadata(
     cfg: DictConfig,
     algorithm_name: str,
@@ -186,7 +178,7 @@ def _save_local_training_metadata(
         ),
         "frequency": cfg.frequency,
         "input_observation_horizon": cfg.input_observation_horizon,
-        "input_observation_stride": _cfg_input_observation_stride(cfg),
+        "input_observation_stride": cfg.input_observation_stride,
         "output_prediction_horizon": cfg.output_prediction_horizon,
         # Align with cloud run schema for inspect output
         "epoch": -1,
@@ -321,7 +313,7 @@ def assert_valid_batch_size(
         input_data_types=extract_data_types(input_cross_embodiment_description),
         output_data_types=extract_data_types(output_cross_embodiment_description),
         input_observation_horizon=cfg.input_observation_horizon,
-        input_observation_stride=_cfg_input_observation_stride(cfg),
+        input_observation_stride=cfg.input_observation_stride,
         output_prediction_horizon=cfg.output_prediction_horizon,
         frequency=cfg.frequency,
     )
@@ -385,7 +377,7 @@ def determine_optimal_batch_size(
         input_data_types=extract_data_types(input_cross_embodiment_description),
         output_data_types=extract_data_types(output_cross_embodiment_description),
         input_observation_horizon=cfg.input_observation_horizon,
-        input_observation_stride=_cfg_input_observation_stride(cfg),
+        input_observation_stride=cfg.input_observation_stride,
         output_prediction_horizon=cfg.output_prediction_horizon,
         frequency=cfg.frequency,
     )
@@ -610,7 +602,7 @@ def run_training(
             input_data_types=input_data_types,
             output_data_types=output_data_types,
             input_observation_horizon=cfg.input_observation_horizon,
-            input_observation_stride=_cfg_input_observation_stride(cfg),
+            input_observation_stride=cfg.input_observation_stride,
             output_prediction_horizon=cfg.output_prediction_horizon,
             frequency=cfg.frequency,
         )
@@ -931,7 +923,7 @@ def _main(cfg: DictConfig) -> None:
             input_cross_embodiment_description=input_cross_embodiment_description,
             output_cross_embodiment_description=output_cross_embodiment_description,
             input_observation_horizon=cfg.input_observation_horizon,
-            input_observation_stride=_cfg_input_observation_stride(cfg),
+            input_observation_stride=cfg.input_observation_stride,
             output_prediction_horizon=cfg.output_prediction_horizon,
             input_preprocessing_config=train_input_preprocessing_config,
             output_preprocessing_config=train_output_preprocessing_config,
