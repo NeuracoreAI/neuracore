@@ -67,6 +67,7 @@ def policy(
     robot_name: str | None = None,
     instance: int = 0,
     include_remote: bool = True,
+    cache_observation_history: bool = False,
 ) -> DirectPolicy:
     """Launch a direct policy that runs the model in-process without any server.
 
@@ -85,6 +86,9 @@ def policy(
         robot_name: Robot name to resolve to robot_id before model loading.
         instance: Robot instance number used with robot_name resolution.
         include_remote: Whether to merge data logged from other processes.
+        cache_observation_history: If True, store recent observations on this
+            policy instance and assemble a window of length ``H_obs`` on each
+            single-point ``predict``.
 
     Returns:
         DirectPolicy object that provides direct in-process model inference.
@@ -114,6 +118,7 @@ def policy(
         device=device,
         robot_id=robot_id,
         include_remote=include_remote,
+        cache_observation_history=cache_observation_history,
     )
 
 
@@ -129,6 +134,7 @@ def policy_local_server(
     robot_name: str | None = None,
     instance: int = 0,
     include_remote: bool = True,
+    cache_observation_history: bool = False,
 ) -> LocalServerPolicy:
     """Launch and connect to a local server policy.
 
@@ -148,6 +154,9 @@ def policy_local_server(
         robot_name: Robot name to resolve to robot_id before model loading.
         instance: Robot instance number used with robot_name resolution.
         include_remote: Whether to merge data logged from other processes.
+        cache_observation_history: If True, store the observation history on
+            this client and POST a window of length ``H_obs``. The server does
+            not store it.
 
     Returns:
         LocalServerPolicy object that manages a local FastAPI server.
@@ -179,31 +188,59 @@ def policy_local_server(
         host=host,
         robot_id=robot_id,
         include_remote=include_remote,
+        cache_observation_history=cache_observation_history,
     )
 
 
 def policy_remote_server(
-    endpoint_name: str, include_remote: bool = True
+    endpoint_name: str | None = None,
+    include_remote: bool = True,
+    cache_observation_history: bool = False,
+    *,
+    base_url: str | None = None,
+    headers: dict[str, str] | None = None,
+    input_embodiment_description: EmbodimentDescription | None = None,
 ) -> RemoteServerPolicy:
-    """Connects to a policy that is remotely running on neuracore.
+    """Connect to a policy server that is already running.
 
-    Connects to a model endpoint deployed on the Neuracore cloud platform.
-    The endpoint must be active and accessible.
+    Pass ``endpoint_name`` to look up a deployed cloud endpoint. Pass
+    ``base_url`` to connect to a server by address, for example a FastAPI
+    process on another machine. Pass one of them.
 
     Args:
         endpoint_name: Name of the deployed endpoint to connect to.
         include_remote: whether to connect to remote nodes to gather their
             data. This is ignored if NEURACORE_CONSUME_LIVE_DATA is disabled.
+        cache_observation_history: If True, store this client's observation
+            history and POST a window of length ``H_obs``. ``H_obs`` comes
+            from ``/model_info``. The server does not store the history.
+        base_url: Server origin, for example ``http://192.168.1.10:8080``.
+            A trailing slash is removed. The local FastAPI server does not
+            check credentials.
+        headers: Optional HTTP headers used with ``base_url``. Cloud lookup
+            uses the current auth headers.
+        input_embodiment_description: Optional input spec used to project
+            local sync points before sending them. Cloud lookup fills this
+            from the endpoint record when it is present.
 
     Returns:
-        RemoteServerPolicy object for making predictions with the remote endpoint.
+        RemoteServerPolicy connected to the server.
 
     Raises:
+        ValueError: If both ``endpoint_name`` and ``base_url`` are passed,
+            or if neither is passed.
         EndpointError: If the endpoint connection fails due to invalid endpoint
             name, authentication issues, or network problems.
         ConfigError: If there is an error trying to get the current org.
     """
-    return _policy_remote_server(endpoint_name, include_remote=include_remote)
+    return _policy_remote_server(
+        endpoint_name,
+        include_remote=include_remote,
+        cache_observation_history=cache_observation_history,
+        base_url=base_url,
+        headers=headers,
+        input_embodiment_description=input_embodiment_description,
+    )
 
 
 # Deployment management functions
