@@ -1,5 +1,6 @@
 """Tests for synthesizing the done flag after synchronization."""
 
+import copy
 import logging
 import pickle
 from unittest.mock import MagicMock, patch
@@ -179,19 +180,19 @@ def _velocity(sync_point: SynchronizedPoint) -> float:
 class TestDoneTailLength:
     @pytest.mark.parametrize(
         ("tail_s", "frequency", "expected"),
-        [(0.5, 10, 5), (0.5, 30, 15), (0.01, 10, 2), (0.26, 10, 3)],
+        [(0.5, 10, 5), (0.5, 30, 15), (0.01, 10, 1), (0.26, 10, 3)],
     )
     def test_rounds_to_whole_frames(self, tail_s, frequency, expected):
         assert done_tail_length(tail_s, frequency) == expected
 
     def test_short_tail_keeps_a_done_frame_training_can_sample(self):
         # Training samples timesteps 0 .. length - 2, so the last frame is
-        # never a current-step target. A short tail must still leave a done
-        # frame before it.
+        # never a current-step target. The last real frame is done, so a
+        # one-frame tail still leaves a done frame before it.
         real_frames = 10
         tail = done_tail_length(0.01, 10)
         last_sampled = real_frames + tail - 2
-        first_done = real_frames
+        first_done = real_frames - 1
 
         assert tail == MIN_DONE_TAIL_FRAMES
         assert last_sampled >= first_done
@@ -250,11 +251,13 @@ class TestDoneTailRecording:
         assert len(recording) == 9
         assert recording.num_real_frames == 6
 
-    def test_real_frames_are_not_done_and_tail_repeats_last_frame_as_done(self):
+    def test_last_real_frame_and_tail_are_done(self):
         recording = DoneTailRecording(FakeRecording(6), tail_length=3)
         description = FULL_EMBODIMENT | {DataType.DONE: {0: DONE_SENSOR_NAME}}
         points = [recording.get_sync_point(t, description) for t in range(9)]
-        assert [_done(p) for p in points] == [False] * 6 + [True] * 3
+        # The last real frame is done too: the tail repeats it, so labelling
+        # it not done would train one observation on both labels.
+        assert [_done(p) for p in points] == [False] * 5 + [True] * 4
         assert [_position(p) for p in points] == [0, 1, 2, 3, 4, 5, 5, 5, 5]
 
     def test_tail_has_zero_velocity_and_real_frames_keep_theirs(self):
@@ -270,8 +273,8 @@ class TestDoneTailRecording:
 
     def test_get_sync_points_clamps_to_extended_length(self):
         recording = DoneTailRecording(FakeRecording(4), tail_length=2)
-        points = recording.get_sync_points(3, 100, FULL_EMBODIMENT)
-        assert [_done(p) for p in points] == [False, True, True]
+        points = recording.get_sync_points(2, 100, FULL_EMBODIMENT)
+        assert [_done(p) for p in points] == [False, True, True, True]
 
     @pytest.mark.parametrize("timestep", [-1, 6])
     def test_get_sync_point_out_of_range(self, timestep):
@@ -281,7 +284,7 @@ class TestDoneTailRecording:
 
     def test_indexing_and_iteration_cover_the_tail(self):
         recording = DoneTailRecording(FakeRecording(3), tail_length=2)
-        assert [_done(p) for p in recording] == [False, False, False, True, True]
+        assert [_done(p) for p in recording] == [False, False, True, True, True]
         assert _done(recording[-1])
         assert [_position(p) for p in recording[2:]] == [2, 2, 2]
 
@@ -351,7 +354,8 @@ class TestDoneTailDataset:
         assert len(done_stats) == 1
         assert isinstance(done_stats[0], DoneDataStats)
         assert done_stats[0].done.count.tolist() == [14]
-        assert done_stats[0].done.mean.tolist() == pytest.approx([4 / 14])
+        # Each episode has its last real frame and 2 tail frames done.
+        assert done_stats[0].done.mean.tolist() == pytest.approx([6 / 14])
         assert done_stats[0].done.min.tolist() == [0.0]
         assert done_stats[0].done.max.tolist() == [1.0]
 
@@ -367,7 +371,67 @@ class TestDoneTailDataset:
         assert joint_stats.value.count.tolist() == [4 + 2]
         done_stats = stats.dataset_statistics["output"][DataType.DONE][0]
         assert done_stats.done.count.tolist() == [6]
-        assert done_stats.done.mean.tolist() == pytest.approx([2 / 6])
+        assert done_stats.done.mean.tolist() == pytest.approx([3 / 6])
+
+
+class PicklableRawDataset:
+    """Raw dataset with its own __getstate__, like neuracore's Dataset."""
+
+    def __init__(self):
+        self.name = "my dataset"
+        self.data_types = [DataType.JOINT_POSITIONS, DataType.JOINT_VELOCITIES]
+
+    def get_full_embodiment_description(self, robot_id):
+        return dict(FULL_EMBODIMENT)
+
+    def __getstate__(self):
+        return dict(self.__dict__)
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+
+
+class TestDoneTailDatasetCopies:
+    """train.py deep-copies the dataset and DataLoader workers pickle it."""
+
+    def _dataset(self) -> DoneTailDataset:
+        inner = FakeSynchronizedDataset([FakeRecording(4), FakeRecording(3)])
+        inner.dataset = PicklableRawDataset()
+        dataset = DoneTailDataset(inner, 0.2)
+        dataset[0]  # Populate the recording cache so it is copied too.
+        return dataset
+
+    def _assert_intact(self, dataset: DoneTailDataset) -> None:
+        assert dataset.id == "synced-id+done_tail_0.2s"
+        assert dataset.tail_length == 2
+        assert DataType.DONE in dataset.dataset.data_types
+        assert dataset.dataset.name == "my dataset"
+        embodiment = dataset.dataset.get_full_embodiment_description(ROBOT_ID)
+        assert embodiment[DataType.DONE] == {0: DONE_SENSOR_NAME}
+        assert [len(r) for r in dataset] == [6, 5]
+        assert [_done(p) for p in dataset[1]] == [False, False, True, True, True]
+
+    def test_survives_deepcopy(self):
+        self._assert_intact(copy.deepcopy(self._dataset()))
+
+    def test_survives_pickling(self):
+        self._assert_intact(pickle.loads(pickle.dumps(self._dataset())))
+
+    def test_special_names_are_not_forwarded_to_the_wrapped_objects(self):
+        # On Python 3.10 object has no __getstate__, so forwarding it would
+        # copy the wrapped object's state instead of the wrapper's.
+        class Inner:
+            def __custom__(self):
+                return "inner"
+
+        dataset = self._dataset()
+        dataset._synchronized_dataset.__custom__ = Inner().__custom__
+        dataset.dataset._dataset.__custom__ = Inner().__custom__
+        recording = dataset[0]
+        recording._recording.__custom__ = Inner().__custom__
+        for wrapper in (dataset, dataset.dataset, recording):
+            with pytest.raises(AttributeError):
+                wrapper.__custom__  # noqa: B018
 
 
 class TestTrainingDatasetOverDoneTail:
@@ -408,14 +472,16 @@ class TestTrainingDatasetOverDoneTail:
             joint = sample.inputs[DataType.JOINT_POSITIONS][0].value
             return joint.flatten().tolist()[0]
 
-        # DONE predicts the next steps, so the window crosses the end at t=L-2.
+        # DONE is a target output, so its window starts at the input step.
+        # The last real frame, t=L-1, is the first done frame.
         assert done_labels(0, 3) == [0.0, 0.0]
         assert done_labels(0, 4) == [0.0, 1.0]
         assert done_labels(0, 5) == [1.0, 1.0]
         assert done_labels(0, 7) == [1.0, 1.0]
-        # Tail inputs repeat the last real frame.
-        assert input_position(0, 7) == 5.0
+        # The last real frame and the tail after it share an input and a label.
+        assert input_position(0, 5) == input_position(0, 6) == 5.0
         assert done_labels(1, 2) == [0.0, 1.0]
+        assert done_labels(1, 3) == [1.0, 1.0]
 
 
 class TestValidateSynthesizeDone:

@@ -4,8 +4,10 @@ A policy with a done head needs ``DataType.DONE`` labels, which older datasets
 never logged. ``DoneTailDataset`` wraps a ``SynchronizedDataset`` after
 synchronization and makes every episode look as if it ended with a short hold:
 it appends ``K = round(tail_s * frequency)`` virtual frames that repeat the
-last real frame, with zero joint velocities, and labels them ``done=1``. Real
-frames are labelled ``done=0``.
+last real frame, with zero joint velocities, and labels them ``done=1``. The
+last real frame is labelled ``done=1`` too, because the tail repeats it: giving
+it ``done=0`` would train the same observation on both labels. Every earlier
+real frame is labelled ``done=0``.
 
 The wrapper presents the same interface as the dataset it wraps, so the
 training dataset reads DONE from it exactly as it would read a logged DONE.
@@ -45,10 +47,10 @@ DONE_SENSOR_NAME = "done"
 _DONE_EMBODIMENT: dict[int, str] = {0: DONE_SENSOR_NAME}
 
 
-# Training never samples an episode's last frame as the current step, and the
-# done target is the current step's label. One done frame would never be a
-# target, so the tail keeps at least two.
-MIN_DONE_TAIL_FRAMES = 2
+# Training never samples an episode's last frame as the current step, but the
+# last real frame is labelled done and is sampled whenever the tail is at least
+# one frame long.
+MIN_DONE_TAIL_FRAMES = 1
 
 
 def done_tail_length(tail_s: float, frequency: float) -> int:
@@ -113,6 +115,10 @@ def add_done_to_cross_embodiment_description(
     }
 
 
+def _is_special_name(name: str) -> bool:
+    return name.startswith("__") and name.endswith("__")
+
+
 def _without_done(embodiment: EmbodimentDescription) -> EmbodimentDescription:
     return {
         data_type: names
@@ -171,8 +177,10 @@ class _DoneTailDatasetView:
         return self._dataset[idx]
 
     def __getattr__(self, name: str) -> Any:
-        # Guard against recursion while unpickling, before _dataset is set.
-        if name == "_dataset":
+        # Never forward special names: on Python 3.10 copy and pickle look up
+        # __getstate__ here and would get the wrapped dataset's state. Also
+        # guards against recursion while unpickling, before _dataset is set.
+        if _is_special_name(name) or name == "_dataset":
             raise AttributeError(name)
         return getattr(self._dataset, name)
 
@@ -180,11 +188,11 @@ class _DoneTailDatasetView:
 class DoneTailRecording(SynchronizedRecording):
     """Synchronized recording extended by a tail of virtual done frames.
 
-    Timesteps ``0 .. L-1`` are the real frames with ``done=0``. Timesteps
-    ``L .. L+K-1`` repeat frame ``L-1`` with zero joint velocities and
-    ``done=1``. The base class constructor is not called: every method the
-    training dataset uses is overridden here, and other attributes are read
-    from the wrapped recording.
+    Timesteps ``0 .. L-2`` are real frames with ``done=0``. Timestep ``L-1``
+    is the last real frame with ``done=1``. Timesteps ``L .. L+K-1`` repeat
+    frame ``L-1`` with zero joint velocities and ``done=1``. The base class
+    constructor is not called: every method the training dataset uses is
+    overridden here, and other attributes are read from the wrapped recording.
     """
 
     def __init__(self, recording: SynchronizedRecording, tail_length: int):
@@ -209,6 +217,11 @@ class DoneTailRecording(SynchronizedRecording):
         return self._tail_length
 
     @property
+    def num_done_frames(self) -> int:
+        """Number of frames labelled done: the last real frame and the tail."""
+        return self._tail_length + 1
+
+    @property
     def frequency(self) -> int:
         """Synchronization frequency of the wrapped recording in Hz."""
         return self._recording.frequency
@@ -222,6 +235,7 @@ class DoneTailRecording(SynchronizedRecording):
         self, sync_point: SynchronizedPoint, timestep: int
     ) -> SynchronizedPoint:
         is_tail = timestep >= self.num_real_frames
+        is_done = timestep >= self.num_real_frames - 1
         data = dict(sync_point.data)
         if is_tail and DataType.JOINT_VELOCITIES in data:
             # The tail is a hold, so the robot is not moving.
@@ -230,7 +244,7 @@ class DoneTailRecording(SynchronizedRecording):
                 for name, joint in data[DataType.JOINT_VELOCITIES].items()
             }
         data[DataType.DONE] = {
-            DONE_SENSOR_NAME: DoneData(done=is_tail, timestamp=sync_point.timestamp)
+            DONE_SENSOR_NAME: DoneData(done=is_done, timestamp=sync_point.timestamp)
         }
         return sync_point.model_copy(update={"data": data})
 
@@ -331,8 +345,9 @@ class DoneTailRecording(SynchronizedRecording):
 
     def __getattr__(self, name: str) -> Any:
         """Read any other attribute, such as id or robot_id, from the recording."""
-        # Guard against recursion while unpickling, before _recording is set.
-        if name == "_recording":
+        # Never forward special names (see _DoneTailDatasetView.__getattr__). Also
+        # guards against recursion while unpickling, before _recording is set.
+        if _is_special_name(name) or name == "_recording":
             raise AttributeError(name)
         return getattr(self._recording, name)
 
@@ -484,8 +499,9 @@ class DoneTailDataset(SynchronizedDataset):
 
     def __getattr__(self, name: str) -> Any:
         """Read any other attribute from the wrapped synchronized dataset."""
-        # Guard against recursion while unpickling, before it is set.
-        if name == "_synchronized_dataset":
+        # Never forward special names (see _DoneTailDatasetView.__getattr__). Also
+        # guards against recursion while unpickling, before it is set.
+        if _is_special_name(name) or name == "_synchronized_dataset":
             raise AttributeError(name)
         return getattr(self._synchronized_dataset, name)
 
@@ -529,7 +545,7 @@ def _done_statistics(
     for recording in recordings:
         if DataType.DONE in description.get(recording.robot_id, {}):
             num_frames += len(recording)
-            num_done += recording.tail_length
+            num_done += recording.num_done_frames
     rate = num_done / num_frames if num_frames else 0.0
     return DoneDataStats(
         done=DataItemStats(
