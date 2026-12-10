@@ -14,9 +14,13 @@ from neuracore.ml.code_policy.clients import CLI_BRIDGE_HEADER, ClaudeCliClient
 
 
 def test_cli_client_returns_stdout(monkeypatch):
-    def fake_run(command, input, text, capture_output, timeout, check):
+    def fake_run(command, input, text, capture_output, timeout, check, cwd=None):
         assert command[:2] == ["claude", "-p"]
-        assert "--tools" in command
+        assert command[command.index("--tools") + 1] == ""
+        system_prompt = command[command.index("--system-prompt") + 1]
+        assert "class Policy" in system_prompt
+        assert "memory" in system_prompt
+        assert "--bare" not in command
         assert input == "write a policy"
         assert "sk-" not in command
         return subprocess.CompletedProcess(
@@ -100,7 +104,7 @@ class _Upstream(BaseHTTPRequestHandler):
 def test_bridge_runs_the_cli_and_forwards_the_api(monkeypatch):
     monkeypatch.setattr(
         "neuracore.ml.code_policy.cli_bridge.run_claude_cli",
-        lambda model, prompt: f"{model}:{prompt}",
+        lambda model, prompt, workspace=None: f"{model}:{prompt}",
     )
     upstream = ThreadingHTTPServer(("127.0.0.1", 0), _Upstream)
     upstream_thread = threading.Thread(target=upstream.serve_forever, daemon=True)
@@ -149,6 +153,124 @@ def test_bridge_runs_the_cli_and_forwards_the_api(monkeypatch):
     finally:
         bridge.shutdown()
         upstream.shutdown()
+
+
+def test_bridge_runs_claude_in_the_uploaded_workspace(monkeypatch):
+    import io
+    import tarfile
+    from pathlib import Path
+
+    def fake_cli(model, prompt, workspace=None):
+        assert model == "sonnet"
+        assert workspace is not None
+        assert (Path(workspace) / "manifest.json").is_file()
+        return "class Policy:\n    pass\n"
+
+    monkeypatch.setattr(
+        "neuracore.ml.code_policy.cli_bridge.run_claude_cli",
+        fake_cli,
+    )
+    bridge = serve("127.0.0.1", 0, "bridge-token", "http://127.0.0.1:9")
+    bridge_thread = threading.Thread(target=bridge.serve_forever, daemon=True)
+    bridge_thread.start()
+    base = f"http://127.0.0.1:{bridge.server_address[1]}"
+    archive = io.BytesIO()
+    with tarfile.open(fileobj=archive, mode="w:gz") as handle:
+        payload = b'{"frequency": 50}\n'
+        info = tarfile.TarInfo("manifest.json")
+        info.size = len(payload)
+        handle.addfile(info, io.BytesIO(payload))
+    body = archive.getvalue()
+    try:
+        uploaded = urllib.request.Request(
+            f"{base}/workspace",
+            data=body,
+            method="POST",
+            headers={
+                "Content-Type": "application/gzip",
+                "Authorization": "Bearer bridge-token",
+            },
+        )
+        workspace_id = json.loads(
+            urllib.request.urlopen(uploaded, timeout=5).read().decode()
+        )["id"]
+        accepted = urllib.request.Request(
+            f"{base}/complete",
+            data=json.dumps({
+                "model": "sonnet",
+                "prompt": "write",
+                "workspace_id": workspace_id,
+            }).encode(),
+            method="POST",
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": "Bearer bridge-token",
+            },
+        )
+        reply = json.loads(urllib.request.urlopen(accepted, timeout=5).read().decode())
+        assert reply["text"] == "class Policy:\n    pass\n"
+    finally:
+        bridge.shutdown()
+
+
+def test_complete_sends_bytes_while_the_cli_is_still_running(monkeypatch):
+    import socket
+    import time
+
+    started = threading.Event()
+    release = threading.Event()
+
+    def slow_cli(model, prompt, workspace=None):
+        started.set()
+        assert release.wait(5)
+        return f"{model}:{prompt}"
+
+    monkeypatch.setattr(
+        "neuracore.ml.code_policy.cli_bridge.run_claude_cli",
+        slow_cli,
+    )
+    monkeypatch.setattr(
+        "neuracore.ml.code_policy.cli_bridge._KEEPALIVE_INTERVAL_S",
+        0.05,
+    )
+    bridge = serve("127.0.0.1", 0, "bridge-token", "http://127.0.0.1:9")
+    bridge_thread = threading.Thread(target=bridge.serve_forever, daemon=True)
+    bridge_thread.start()
+    host, port = bridge.server_address
+    body = json.dumps({"model": "sonnet", "prompt": "write"}).encode()
+    request = (
+        f"POST /complete HTTP/1.1\r\nHost: {host}:{port}\r\n"
+        "Authorization: Bearer bridge-token\r\n"
+        f"Content-Length: {len(body)}\r\n"
+        "Content-Type: application/json\r\n"
+        "Connection: close\r\n\r\n"
+    ).encode() + body
+    try:
+        sock = socket.create_connection((host, port), timeout=5)
+        sock.sendall(request)
+        received = b""
+        deadline = time.monotonic() + 2
+        while b"\r\n\r\n" not in received and time.monotonic() < deadline:
+            received += sock.recv(4096)
+        assert started.wait(2)
+        # A chunk arrives before the CLI is released, so the tunnel is not idle.
+        while (
+            b"\n" not in received.split(b"\r\n\r\n", 1)[-1]
+            and time.monotonic() < deadline
+        ):
+            received += sock.recv(4096)
+        assert b"\n" in received.split(b"\r\n\r\n", 1)[-1]
+        assert b"sonnet:write" not in received
+        release.set()
+        while time.monotonic() < deadline + 3:
+            chunk = sock.recv(4096)
+            if not chunk:
+                break
+            received += chunk
+        assert b"sonnet:write" in received
+    finally:
+        release.set()
+        bridge.shutdown()
 
 
 def test_tunnel_url_uses_the_bridge_port(monkeypatch):

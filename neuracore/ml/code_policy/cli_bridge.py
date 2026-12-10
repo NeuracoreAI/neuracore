@@ -16,7 +16,10 @@ import http.client
 import json
 import os
 import secrets
+import shutil
 import sys
+import tarfile
+import tempfile
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
@@ -27,6 +30,12 @@ from neuracore.ml.code_policy.clients import CLI_BRIDGE_HEADER, run_claude_cli
 
 _COMPLETE_LIMIT = 16 * 1024 * 1024
 _PROXY_LIMIT = 32 * 1024 * 1024
+_WORKSPACE_LIMIT = 4 * 1024 * 1024 * 1024
+_workspaces: dict[str, str] = {}
+_workspace_lock = threading.Lock()
+# ngrok closes an HTTP connection after 5 minutes with no bytes from the
+# upstream. /complete sends a newline at least this often until Claude replies.
+_KEEPALIVE_INTERVAL_S = 60.0
 _HOP_HEADERS = {
     "connection",
     "keep-alive",
@@ -40,6 +49,24 @@ _HOP_HEADERS = {
     "host",
 }
 _cli_lock = threading.Lock()
+
+
+def _workspace_root() -> str:
+    root = os.path.join(tempfile.gettempdir(), "code-policy-workspaces")
+    os.makedirs(root, exist_ok=True)
+    return root
+
+
+def _extract_workspace(identifier: str) -> str:
+    """Copy one stored archive into a fresh directory."""
+    with _workspace_lock:
+        archive = _workspaces.get(identifier, "")
+    if not archive or not os.path.isfile(archive):
+        raise FileNotFoundError("The workspace is not on this bridge.")
+    destination = tempfile.mkdtemp(prefix="code-policy-")
+    with tarfile.open(archive, "r:gz") as handle:
+        handle.extractall(destination, filter="data")
+    return destination
 
 
 class _BridgeServer(ThreadingHTTPServer):
@@ -109,6 +136,9 @@ def build_handler(token: str, upstream: str) -> type[BaseHTTPRequestHandler]:
             if path == "/complete":
                 self._complete()
                 return
+            if path == "/workspace":
+                self._accept_workspace()
+                return
             self._proxy()
 
         def _complete(self) -> None:
@@ -133,6 +163,18 @@ def build_handler(token: str, upstream: str) -> type[BaseHTTPRequestHandler]:
                 return
             model = payload.get("model") if isinstance(payload, dict) else None
             prompt = payload.get("prompt") if isinstance(payload, dict) else None
+            workspace_id = (
+                payload.get("workspace_id") if isinstance(payload, dict) else None
+            )
+            if workspace_id is not None and not isinstance(workspace_id, str):
+                self._send(400, {"error": "workspace_id must be a string."})
+                return
+            if isinstance(workspace_id, str) and workspace_id:
+                with _workspace_lock:
+                    known = workspace_id in _workspaces
+                if not known:
+                    self._send(400, {"error": "The workspace is not on this bridge."})
+                    return
             if not isinstance(model, str) or not isinstance(prompt, str) or not prompt:
                 self._send(400, {"error": "model and prompt are required."})
                 return
@@ -141,13 +183,80 @@ def build_handler(token: str, upstream: str) -> type[BaseHTTPRequestHandler]:
             ):
                 self._send(400, {"error": "The model id is not usable."})
                 return
+            outcome: dict[str, str] = {}
+
+            def run_cli() -> None:
+                extract = ""
+                try:
+                    if isinstance(workspace_id, str) and workspace_id:
+                        extract = _extract_workspace(workspace_id)
+                    with _cli_lock:
+                        outcome["text"] = run_claude_cli(model, prompt, extract or None)
+                except Exception as error:
+                    outcome["error"] = str(error)[:500]
+                finally:
+                    if extract:
+                        shutil.rmtree(extract, ignore_errors=True)
+
+            worker = threading.Thread(target=run_cli, daemon=True)
+            worker.start()
             try:
-                with _cli_lock:
-                    text = run_claude_cli(model, prompt)
-            except RuntimeError as error:
-                self._send(502, {"error": str(error)[:500]})
+                self._begin_chunked()
+                while worker.is_alive():
+                    worker.join(_KEEPALIVE_INTERVAL_S)
+                    if worker.is_alive():
+                        self._write_chunk(b"\n")
+                if "error" in outcome:
+                    payload = {"error": outcome["error"]}
+                else:
+                    payload = {"text": outcome.get("text", "")}
+                self._write_chunk(_json_bytes(payload))
+                self._end_chunks()
+            except (BrokenPipeError, ConnectionResetError):
                 return
-            self._send(200, {"text": text})
+
+        def _accept_workspace(self) -> None:
+            if self.command != "POST":
+                self._send(405, {"error": "POST only."})
+                return
+            presented = ""
+            authorization = self.headers.get("Authorization", "")
+            if authorization.startswith("Bearer "):
+                presented = authorization[len("Bearer ") :]
+            if not _authorized(presented, token):
+                self._send(401, {"error": "Unauthorized."})
+                return
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                self._send(400, {"error": "The workspace archive is missing."})
+                return
+            if length <= 0 or length > _WORKSPACE_LIMIT:
+                self._send(
+                    400, {"error": "The workspace archive is missing or too large."}
+                )
+                return
+            identifier = secrets.token_urlsafe(16)
+            path = os.path.join(_workspace_root(), f"{identifier}.tar.gz")
+            remaining = length
+            try:
+                with open(path, "wb") as handle:
+                    while remaining:
+                        chunk = self.rfile.read(min(1024 * 1024, remaining))
+                        if not chunk:
+                            break
+                        handle.write(chunk)
+                        remaining -= len(chunk)
+            except OSError as error:
+                self._send(400, {"error": str(error)})
+                return
+            if remaining:
+                os.remove(path)
+                self._send(400, {"error": "The workspace archive ended early."})
+                return
+            with _workspace_lock:
+                _workspaces[identifier] = path
+            self._send(200, {"id": identifier})
 
         def _proxy(self) -> None:
             if not _authorized(self.headers.get(CLI_BRIDGE_HEADER, ""), token):
@@ -202,6 +311,22 @@ def build_handler(token: str, upstream: str) -> type[BaseHTTPRequestHandler]:
             if length < 0 or length > limit:
                 raise ValueError("The request body is too large.")
             return self.rfile.read(length)
+
+        def _begin_chunked(self) -> None:
+            """Start a 200 response that can be written before Claude finishes."""
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            self._write_chunk(b"\n")
+
+        def _write_chunk(self, data: bytes) -> None:
+            self.wfile.write(f"{len(data):X}\r\n".encode() + data + b"\r\n")
+            self.wfile.flush()
+
+        def _end_chunks(self) -> None:
+            self.wfile.write(b"0\r\n\r\n")
+            self.wfile.flush()
 
         def _send(self, status: int, payload: dict[str, Any]) -> None:
             body = b"" if self.command == "HEAD" else _json_bytes(payload)

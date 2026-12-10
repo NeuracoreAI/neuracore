@@ -1,0 +1,355 @@
+"""Write the synchronized demonstrations Claude reads, and the frames we score."""
+
+from __future__ import annotations
+
+import http.client
+import json
+import tarfile
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlsplit
+
+import numpy as np
+from neuracore_types import (
+    CodePolicyEpisodes,
+    CodePolicyFrame,
+    CodePolicyRecording,
+    DataType,
+)
+from PIL import Image
+
+# One camera image passed to predict, keyed by recording id then sync-point index.
+ImageMap = dict[str, dict[int, dict[str, np.ndarray]]]
+
+
+@dataclass
+class WorkspaceStep:
+    """One synchronized timestep before the action window is attached.
+
+    Attributes:
+        index: Position of this timestep in the synchronized recording.
+        timestamp: Synchronization timestamp, in seconds.
+        inputs: Current observation, keyed by data type then sensor.
+        values: Current sample of every selected stream, used to build windows.
+        images: Camera frames as HxWx3 uint8 arrays.
+    """
+
+    index: int
+    timestamp: float
+    inputs: dict[str, dict[str, list[float]]]
+    values: dict[str, dict[str, list[float]]]
+    images: dict[str, np.ndarray] = field(default_factory=dict)
+
+
+@dataclass
+class WorkspaceRecording:
+    """One recording reduced to the streams the job selected."""
+
+    recording_id: str
+    robot_id: str
+    steps: list[WorkspaceStep]
+
+
+def vector_from_sample(sample: Any) -> list[float] | None:
+    """Read one sensor sample as a list of floats.
+
+    Args:
+        sample: A synchronized sensor value.
+
+    Returns:
+        The numeric vector, or None when the sample is not numeric.
+    """
+    if isinstance(sample, bool) or sample is None:
+        return None
+    if isinstance(sample, (int, float)):
+        return [float(sample)]
+    value = getattr(sample, "value", None)
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return [float(value)]
+    open_amount = getattr(sample, "open_amount", None)
+    if isinstance(open_amount, (int, float)) and not isinstance(open_amount, bool):
+        return [float(open_amount)]
+    pose = getattr(sample, "pose", None)
+    if pose is not None:
+        return [float(item) for item in np.asarray(pose).reshape(-1)]
+    data = getattr(sample, "data", None)
+    if data is not None and not isinstance(data, (str, bytes, dict)):
+        try:
+            flat = [float(item) for item in np.asarray(data).reshape(-1)]
+        except (TypeError, ValueError):
+            return None
+        if flat:
+            return flat
+    return None
+
+
+def image_array(frame: Any) -> np.ndarray | None:
+    """Return one camera frame as an HxWx3 uint8 array.
+
+    Args:
+        frame: A PIL image or an array-like frame.
+
+    Returns:
+        The array, or None when the frame is missing.
+    """
+    if frame is None:
+        return None
+    if hasattr(frame, "convert"):
+        array = np.asarray(frame.convert("RGB"))
+    else:
+        array = np.asarray(frame)
+    if array.ndim == 3 and array.shape[0] in {1, 3} and array.shape[-1] not in {1, 3}:
+        array = np.transpose(array, (1, 2, 0))
+    if array.ndim != 3 or array.shape[-1] != 3:
+        return None
+    if array.dtype != np.uint8:
+        array = np.clip(array, 0, 255).astype(np.uint8)
+    return array
+
+
+def _data_key(data_type: Any) -> str:
+    return data_type.value if isinstance(data_type, DataType) else str(data_type)
+
+
+def recording_from_synced(
+    recording: Any,
+    input_types: list[str],
+    output_types: list[str],
+) -> WorkspaceRecording:
+    """Copy one synchronized recording into the workspace shape.
+
+    Args:
+        recording: A ``SynchronizedRecording``. Indexing it loads each point.
+        input_types: Observation data type values.
+        output_types: Action data type values.
+
+    Returns:
+        The recording's selected streams and camera frames.
+    """
+    steps = []
+    for index in range(len(recording)):
+        point = recording[index]
+        inputs: dict[str, dict[str, list[float]]] = {}
+        values: dict[str, dict[str, list[float]]] = {}
+        images: dict[str, np.ndarray] = {}
+        for data_type, sensors in point.data.items():
+            key = _data_key(data_type)
+            if key == DataType.RGB_IMAGES.value:
+                if key not in input_types:
+                    continue
+                for name, camera in sensors.items():
+                    array = image_array(getattr(camera, "frame", None))
+                    if array is not None:
+                        images[str(name)] = array
+                continue
+            if key not in input_types and key not in output_types:
+                continue
+            numeric = {}
+            for name, sample in sensors.items():
+                vector = vector_from_sample(sample)
+                if vector is not None:
+                    numeric[str(name)] = vector
+            if not numeric:
+                continue
+            values[key] = numeric
+            if key in input_types:
+                inputs[key] = numeric
+        steps.append(
+            WorkspaceStep(
+                index=index,
+                timestamp=float(getattr(point, "timestamp", index)),
+                inputs=inputs,
+                values=values,
+                images=images,
+            )
+        )
+    return WorkspaceRecording(
+        recording_id=str(recording.id),
+        robot_id=str(getattr(recording, "robot_id", "") or ""),
+        steps=steps,
+    )
+
+
+def _windows(
+    recording: WorkspaceRecording,
+    output_types: list[str],
+    horizon: int,
+) -> list[tuple[WorkspaceStep, dict[str, dict[str, list[list[float]]]]]]:
+    usable = []
+    for index, step in enumerate(recording.steps):
+        if index + horizon >= len(recording.steps):
+            break
+        outputs: dict[str, dict[str, list[list[float]]]] = {}
+        for data_type in output_types:
+            sensors: dict[str, list[list[float]]] = {}
+            names = recording.steps[index + 1].values.get(data_type, {})
+            for name in names:
+                window: list[list[float]] = []
+                for future in recording.steps[index + 1 : index + 1 + horizon]:
+                    vector = future.values.get(data_type, {}).get(name)
+                    if vector is None:
+                        window = []
+                        break
+                    window.append(vector)
+                if len(window) == horizon:
+                    sensors[name] = window
+            if sensors:
+                outputs[data_type] = sensors
+        if step.inputs and outputs:
+            usable.append((step, outputs))
+    return usable
+
+
+def hold_out_ids(recording_ids: list[str]) -> list[str]:
+    """Return the recording ids a candidate must not fit on.
+
+    A single recording is used for both, matching the scorer.
+    """
+    if len(recording_ids) < 2:
+        return []
+    held = max(1, len(recording_ids) // 5)
+    return recording_ids[-held:]
+
+
+def write_workspace(
+    directory: Path,
+    recordings: list[WorkspaceRecording],
+    input_types: list[str],
+    output_types: list[str],
+    horizon: int,
+    frequency: int,
+) -> tuple[CodePolicyEpisodes, ImageMap]:
+    """Write the demonstration directory and the frames the scorer replays.
+
+    Args:
+        directory: Empty directory that becomes the workspace root.
+        recordings: Synchronized recordings in dataset order.
+        input_types: Observation data type values.
+        output_types: Action data type values.
+        horizon: Action rows each prediction returns.
+        frequency: Synchronization rate in Hz.
+
+    Returns:
+        The numeric episodes and the image arrays keyed like those frames.
+    """
+    directory.mkdir(parents=True, exist_ok=True)
+    held = set(hold_out_ids([recording.recording_id for recording in recordings]))
+    fit_ids = [
+        recording.recording_id
+        for recording in recordings
+        if recording.recording_id not in held
+    ]
+    manifest = {
+        "frequency": frequency,
+        "horizon": horizon,
+        "input_data_types": input_types,
+        "output_data_types": output_types,
+        "fit_recording_ids": fit_ids,
+        "held_out_recording_ids": [
+            recording.recording_id
+            for recording in recordings
+            if recording.recording_id in held
+        ],
+    }
+    (directory / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    episodes = []
+    images: ImageMap = {}
+    for recording in recordings:
+        root = directory / "recordings" / recording.recording_id
+        root.mkdir(parents=True, exist_ok=True)
+        frames = []
+        lines = []
+        images[recording.recording_id] = {}
+        for step, outputs in _windows(recording, output_types, horizon):
+            if step.images:
+                images[recording.recording_id][step.index] = step.images
+                for camera, array in step.images.items():
+                    camera_dir = root / "rgb" / camera
+                    camera_dir.mkdir(parents=True, exist_ok=True)
+                    Image.fromarray(array).save(
+                        camera_dir / f"{step.index}.jpg", format="JPEG", quality=90
+                    )
+            frames.append(
+                CodePolicyFrame(
+                    frame=step.index,
+                    inputs=step.inputs,
+                    outputs=outputs,
+                )
+            )
+            lines.append(
+                json.dumps({
+                    "frame": step.index,
+                    "timestamp": step.timestamp,
+                    "inputs": step.inputs,
+                    "outputs": outputs,
+                })
+            )
+        (root / "steps.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
+        episodes.append(
+            CodePolicyRecording(
+                recording_id=recording.recording_id,
+                recording_name=recording.recording_id,
+                robot_id=recording.robot_id,
+                frames=frames,
+            )
+        )
+    return CodePolicyEpisodes(recordings=episodes), images
+
+
+def pack_workspace(directory: Path, archive: Path) -> None:
+    """Write a gzipped tar of the workspace with paths relative to its root."""
+    with tarfile.open(archive, "w:gz") as handle:
+        for child in sorted(directory.iterdir()):
+            handle.add(child, child.name)
+
+
+def upload_workspace(directory: Path, bridge_url: str, token: str) -> str:
+    """Send the workspace to the bridge and return the id it stores.
+
+    Args:
+        directory: The workspace root.
+        bridge_url: The bridge origin, without a path.
+        token: The bearer token the bridge expects.
+
+    Returns:
+        The workspace id.
+
+    Raises:
+        RuntimeError: The bridge did not accept the archive.
+    """
+    archive = directory.parent / f"{directory.name}.tar.gz"
+    pack_workspace(directory, archive)
+    url = urlsplit(bridge_url)
+    port = url.port or (443 if url.scheme == "https" else 80)
+    connection_type = (
+        http.client.HTTPSConnection
+        if url.scheme == "https"
+        else http.client.HTTPConnection
+    )
+    connection = connection_type(url.hostname or "127.0.0.1", port, timeout=600)
+    try:
+        path = f"{url.path.rstrip('/')}/workspace"
+        connection.putrequest("POST", path)
+        connection.putheader("Content-Type", "application/gzip")
+        connection.putheader("Content-Length", str(archive.stat().st_size))
+        connection.putheader("Authorization", f"Bearer {token}")
+        connection.putheader("ngrok-skip-browser-warning", "1")
+        connection.endheaders()
+        with archive.open("rb") as handle:
+            while chunk := handle.read(1024 * 1024):
+                connection.send(chunk)
+        response = connection.getresponse()
+        body = response.read()
+    finally:
+        connection.close()
+    if response.status != 200:
+        detail = body.decode(errors="replace")[:500]
+        raise RuntimeError(f"The Claude bridge rejected the workspace: {detail}")
+    payload = json.loads(body.decode())
+    identifier = payload.get("id") if isinstance(payload, dict) else None
+    if not isinstance(identifier, str) or not identifier:
+        raise RuntimeError("The Claude bridge did not return a workspace id.")
+    return identifier

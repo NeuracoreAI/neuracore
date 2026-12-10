@@ -1,0 +1,120 @@
+"""The demonstration directory keeps every synchronized step and its image."""
+
+import json
+from pathlib import Path
+
+import numpy as np
+import pytest
+from neuracore_types import CodePolicyProvider, DataType
+from neuracore_types.code_policy.code_policy_requests import CodePolicyJobRequest
+from pydantic import ValidationError
+
+from neuracore.ml.code_policy.clients import run_claude_cli
+from neuracore.ml.code_policy.workspace import (
+    WorkspaceRecording,
+    WorkspaceStep,
+    write_workspace,
+)
+
+
+def _request(**overrides):
+    payload = {
+        "name": "policy",
+        "dataset_id": "dataset",
+        "provider": CodePolicyProvider.ANTHROPIC,
+        "model": "sonnet",
+        "input_data_types": [DataType.JOINT_POSITIONS],
+        "output_data_types": [DataType.JOINT_POSITIONS],
+    }
+    payload.update(overrides)
+    return CodePolicyJobRequest(**payload)
+
+
+def test_frequency_matches_the_training_options():
+    assert _request().frequency == 50
+    assert _request(frequency=5).frequency == 5
+    with pytest.raises(ValidationError):
+        _request(frequency=7)
+
+
+def test_workspace_writes_every_step_and_the_camera_frame(tmp_path: Path):
+    image = np.zeros((2, 2, 3), dtype=np.uint8)
+    image[0, 0] = (1, 2, 3)
+    recordings = [
+        WorkspaceRecording(
+            recording_id="fit-rec",
+            robot_id="robot",
+            steps=[
+                WorkspaceStep(
+                    index=index,
+                    timestamp=float(index),
+                    inputs={"JOINT_POSITIONS": {"joint": [float(index)]}},
+                    values={
+                        "JOINT_POSITIONS": {"joint": [float(index)]},
+                        "JOINT_TARGET_POSITIONS": {"joint": [float(index + 1)]},
+                    },
+                    images={"cam": image},
+                )
+                for index in range(3)
+            ],
+        ),
+        WorkspaceRecording(
+            recording_id="held-rec",
+            robot_id="robot",
+            steps=[
+                WorkspaceStep(
+                    index=index,
+                    timestamp=float(index),
+                    inputs={"JOINT_POSITIONS": {"joint": [float(index)]}},
+                    values={
+                        "JOINT_POSITIONS": {"joint": [float(index)]},
+                        "JOINT_TARGET_POSITIONS": {"joint": [float(index + 1)]},
+                    },
+                )
+                for index in range(3)
+            ],
+        ),
+    ]
+
+    episodes, images = write_workspace(
+        tmp_path,
+        recordings,
+        ["JOINT_POSITIONS", "RGB_IMAGES"],
+        ["JOINT_TARGET_POSITIONS"],
+        horizon=2,
+        frequency=50,
+    )
+
+    manifest = json.loads((tmp_path / "manifest.json").read_text())
+    assert manifest["frequency"] == 50
+    assert manifest["fit_recording_ids"] == ["fit-rec"]
+    assert manifest["held_out_recording_ids"] == ["held-rec"]
+    steps_path = tmp_path / "recordings" / "fit-rec" / "steps.jsonl"
+    steps = steps_path.read_text().splitlines()
+    assert len(steps) == 1
+    assert json.loads(steps[0])["frame"] == 0
+    assert (tmp_path / "recordings" / "fit-rec" / "rgb" / "cam" / "0.jpg").is_file()
+    assert episodes.recordings[0].frames[0].frame == 0
+    assert images["fit-rec"][0]["cam"] is image
+    assert "held-rec" not in images or 0 not in images["held-rec"]
+
+
+def test_workspace_cli_returns_policy_py(tmp_path: Path, monkeypatch):
+    def fake_run(command, input, text, capture_output, timeout, check, cwd):
+        assert "Read,Write,Edit,Bash,Glob,Grep" in command
+        assert "--bare" not in command
+        assert cwd == str(tmp_path)
+        policy = tmp_path / "policy.py"
+        policy.write_text("class Policy:\n    pass\n", encoding="utf-8")
+        completed = __import__("subprocess").CompletedProcess
+        return completed(command, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(
+        "neuracore.ml.code_policy.clients.shutil.which", lambda name: "/usr/bin/claude"
+    )
+    monkeypatch.setattr("neuracore.ml.code_policy.clients.subprocess.run", fake_run)
+
+    assert (
+        run_claude_cli("sonnet", "write a policy", str(tmp_path))
+        == "class Policy:\n    pass\n"
+    )

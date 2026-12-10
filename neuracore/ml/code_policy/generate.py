@@ -65,43 +65,47 @@ def _prompt(
     horizon: int,
     previous: str | None = None,
 ) -> str:
+    del episodes
     lines = [
-        "Write a Python visuomotor policy for the demonstrations below.",
+        "Write policy.py in this directory. It is a Python visuomotor policy.",
         "The task is whatever the demonstrations show. Do not assume a task name.",
+        "Organize the program as perceive, then move, then plan.",
+        "Perceive: measure classical visual features from observation['images']. "
+        "images is {camera: HxWx3 uint8}. It is empty when the job has no RGB input.",
+        "Move: fit the motion from recordings/{id}/steps.jsonl. "
+        "Each line is one synchronized timestep, with inputs and the action window.",
+        "Plan: keep the stage and history in reset, predict, and on_action_issued.",
         "Do not import anything except math, json, collections, statistics, "
-        "functools, itertools and numpy. No network, no neural network, no files.",
+        "functools, itertools and numpy. No network and no neural network. "
+        "Do not open files. Images arrive in the observation.",
         "Define class Policy with reset(), predict(observation, horizon) and "
         "on_action_issued(action).",
         "reset() clears the policy's own history.",
-        "observation is a dict with 'inputs' and 'images'. inputs is "
-        "{data_type: {sensor: [floats]}} for the current timestep. "
-        "images may be empty.",
+        "observation['inputs'] is {data_type: {sensor: [floats]}} for the current "
+        "timestep.",
         f"The input data types are: {', '.join(input_types)}.",
         "predict returns {data_type: {sensor: [step, ...]}} with exactly "
         f"{horizon} steps. Each step is a list of floats. The output data types are: "
         f"{', '.join(output_types)}.",
         "on_action_issued(action) is called with the action that was actually sent. "
         "Use it to remember the prefix. Do not read it from anywhere else.",
-        "Fit constants from the demonstrations. Do not subsample them and do not "
-        "describe the task in the program.",
-        f"Held-out recording ids, which must not be used to choose constants: "
+        "Read manifest.json for the frequency, the horizon, and which recordings "
+        "are held out. Fit constants on the fit recordings. Do not subsample them "
+        "and do not describe the task in the program. You may check features on "
+        "the held-out recordings, and you must not use them to choose constants.",
+        "Held-out recording ids: "
         f"{', '.join(recording.recording_id for recording in held_out) or 'none'}.",
+        "Fit recording ids: "
+        f"{', '.join(recording.recording_id for recording in fit) or 'none'}.",
+        "Camera frames for a timestep are recordings/{id}/rgb/{camera}/{frame}.jpg.",
     ]
     if previous:
         lines.append(
             "Refit the constants in this program on every demonstration, including "
-            "the ones that were held out. Return the full program.\n" + previous
+            "the ones that were held out. Write the full program to policy.py.\n"
+            + previous
         )
-    for recording in fit:
-        lines.append(
-            f"Recording {recording.recording_id} robot {recording.robot_id} "
-            f"frames {len(recording.frames)}."
-        )
-        for frame in recording.frames[:2]:
-            lines.append(
-                f"  frame {frame.frame} inputs {frame.inputs} outputs {frame.outputs}"
-            )
-    lines.append("Return only one python code block.")
+    lines.append("Write the program to policy.py.")
     return "\n".join(lines)
 
 
@@ -157,15 +161,31 @@ def _truth(frame: CodePolicyFrame, output_types: list[str]) -> list[float]:
     return values
 
 
+def _frame_images(images: dict | None, recording_id: str, frame: int) -> dict:
+    if not images:
+        return {}
+    return dict(images.get(recording_id, {}).get(frame, {}))
+
+
 def _score_recording(
-    policy: Any, recording: CodePolicyRecording, output_types: list[str], horizon: int
+    policy: Any,
+    recording: CodePolicyRecording,
+    output_types: list[str],
+    horizon: int,
+    images: dict | None = None,
 ) -> float:
     if hasattr(policy, "reset"):
         policy.reset()
     total = 0.0
     count = 0
     for frame in recording.frames:
-        action = policy.predict({"inputs": frame.inputs, "images": {}}, horizon)
+        action = policy.predict(
+            {
+                "inputs": frame.inputs,
+                "images": _frame_images(images, recording.recording_id, frame.frame),
+            },
+            horizon,
+        )
         if hasattr(policy, "on_action_issued"):
             policy.on_action_issued(action)
         predicted = _flatten(action, frame, output_types)
@@ -184,11 +204,12 @@ def _score(
     recordings: list[CodePolicyRecording],
     output_types: list[str],
     horizon: int,
+    images: dict | None = None,
 ) -> float:
     if not recordings:
         return float("inf")
     errors = [
-        _score_recording(policy, recording, output_types, horizon)
+        _score_recording(policy, recording, output_types, horizon, images)
         for recording in recordings
     ]
     if any(error == float("inf") for error in errors):
@@ -213,12 +234,19 @@ def _rollout(
     recording: CodePolicyRecording,
     output_types: list[str],
     horizon: int,
+    images: dict | None = None,
 ) -> list[PolicyRollout]:
     if hasattr(policy, "reset"):
         policy.reset()
     rollouts = []
     for frame in recording.frames[:_ROLLOUT_FRAMES]:
-        action = policy.predict({"inputs": frame.inputs, "images": {}}, horizon)
+        action = policy.predict(
+            {
+                "inputs": frame.inputs,
+                "images": _frame_images(images, recording.recording_id, frame.frame),
+            },
+            horizon,
+        )
         if hasattr(policy, "on_action_issued"):
             policy.on_action_issued(action)
         series: dict[DataType, dict[str, PolicyRolloutSeries]] = {}
@@ -259,14 +287,15 @@ def _run(
     held_out: list[CodePolicyRecording],
     output_types: list[str],
     horizon: int,
+    images: dict | None = None,
 ) -> tuple[float, list[PolicyRollout]]:
     policy = load_policy(source)
-    error = _score(policy, held_out, output_types, horizon)
+    error = _score(policy, held_out, output_types, horizon, images)
     if error == float("inf"):
         raise PolicyRejected("The program's actions did not match the output sensors.")
     rollouts = []
     for recording in held_out:
-        rollouts.extend(_rollout(policy, recording, output_types, horizon))
+        rollouts.extend(_rollout(policy, recording, output_types, horizon, images))
     return error, rollouts
 
 
@@ -277,6 +306,7 @@ def generate(
     horizon: int,
     input_types: list[str],
     output_types: list[str],
+    images: dict | None = None,
 ) -> GenerationResult:
     """Write the requested number of programs and keep the lowest held-out error.
 
@@ -291,6 +321,8 @@ def generate(
         horizon: Action rows each prediction returns.
         input_types: Observation data types.
         output_types: Action data types.
+        images: Camera frames keyed by recording id, then sync-point index,
+            then camera name. Empty when the job has no RGB input.
 
     Returns:
         The winning program, the per-candidate report, and the rollouts.
@@ -307,7 +339,7 @@ def generate(
                     _prompt(episodes, fit, held_out, input_types, output_types, horizon)
                 )
             )
-            error, rollouts = _run(source, held_out, output_types, horizon)
+            error, rollouts = _run(source, held_out, output_types, horizon, images)
         except Exception as failure:
             result.candidates.append(
                 CodePolicyCandidateReport(index=index, error=str(failure))
@@ -338,7 +370,9 @@ def generate(
                 )
             )
         )
-        refit_error, refit_rollouts = _run(refit, held_out, output_types, horizon)
+        refit_error, refit_rollouts = _run(
+            refit, held_out, output_types, horizon, images
+        )
     except Exception:
         refit = None
         refit_error = float("inf")
