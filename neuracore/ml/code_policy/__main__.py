@@ -20,17 +20,21 @@ from neuracore.ml.code_policy.clients import (
 from neuracore.ml.code_policy.generate import generate
 
 
-def _request(method: str, url: str, api_key: str, payload: dict | None = None) -> dict:
+def _request(method: str, url: str, bearer: str, payload: dict | None = None) -> dict:
     data = None if payload is None else json.dumps(payload).encode()
+    headers = {
+        "Content-Type": "application/json",
+        NGROK_SKIP_HEADER: "1",
+    }
+    # The key exchange is public. Job routes reject the raw API key and need
+    # the JWT that exchange returns.
+    if bearer:
+        headers["Authorization"] = f"Bearer {bearer}"
     request = urllib.request.Request(
         url,
         data=data,
         method=method,
-        headers={
-            "Authorization": f"Bearer {api_key}",
-            "Content-Type": "application/json",
-            NGROK_SKIP_HEADER: "1",
-        },
+        headers=headers,
     )
     bridge_token = os.environ.get("CODE_POLICY_CLI_TOKEN", "")
     if bridge_token:
@@ -39,9 +43,23 @@ def _request(method: str, url: str, api_key: str, payload: dict | None = None) -
         return json.loads(response.read().decode())
 
 
-def _post_complete(url: str, api_key: str, payload: dict) -> None:
+def _access_token(api_url: str, api_key: str) -> str:
+    """Exchange the workload API key for a JWT the job routes accept."""
+    body = _request(
+        "POST",
+        f"{api_url}/auth/verify-api-key",
+        "",
+        {"api_key": api_key},
+    )
+    token = body.get("access_token")
+    if not token:
+        raise RuntimeError("Login succeeded but no access token returned.")
+    return token
+
+
+def _post_complete(url: str, bearer: str, payload: dict) -> None:
     try:
-        _request("POST", url, api_key, payload)
+        _request("POST", url, bearer, payload)
     except urllib.error.HTTPError as error:
         detail = error.read().decode()
         raise RuntimeError(
@@ -57,13 +75,14 @@ def main() -> None:
     args = parser.parse_args()
     api_url = os.environ["NEURACORE_API_URL"].rstrip("/")
     api_key = os.environ["NEURACORE_API_KEY"]
+    token = _access_token(api_url, api_key)
     model_key = os.environ.get("CODE_POLICY_API_KEY", "")
     bridge_url = os.environ.get("CODE_POLICY_CLI_URL", "")
     bridge_token = os.environ.get("CODE_POLICY_CLI_TOKEN", "")
     job_url = f"{api_url}/org/{args.org_id}/code-policies/jobs/{args.job_id}"
-    job = CodePolicyJob.model_validate(_request("GET", job_url, api_key))
+    job = CodePolicyJob.model_validate(_request("GET", job_url, token))
     episodes = CodePolicyEpisodes.model_validate(
-        _request("GET", f"{job_url}/episodes", api_key)
+        _request("GET", f"{job_url}/episodes", token)
     )
     client: ModelClient
     if model_key:
@@ -84,7 +103,7 @@ def main() -> None:
     except Exception as error:
         _post_complete(
             f"{job_url}/complete",
-            api_key,
+            token,
             {
                 "status": CodePolicyJobStatus.FAILED.value,
                 "error": str(error),
@@ -100,7 +119,7 @@ def main() -> None:
     )
     _post_complete(
         f"{job_url}/complete",
-        api_key,
+        token,
         {
             "status": status.value,
             "error": result.error,
