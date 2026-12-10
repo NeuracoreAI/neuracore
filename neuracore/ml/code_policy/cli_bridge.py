@@ -1,0 +1,346 @@
+"""HTTP bridge that lets a cluster pod use the Claude CLI on this machine.
+
+The pod cannot see this machine's Claude login. It calls this process instead.
+``/complete`` runs ``claude -p``. Every other path is forwarded to the local
+Neuracore API, so the same tunnel carries the dataset calls.
+
+Both kinds of request must present the bridge token. ``/complete`` uses
+``Authorization: Bearer``. Forwarded requests use ``X-Code-Policy-Bridge``.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hmac
+import http.client
+import json
+import os
+import secrets
+import sys
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any
+from urllib.parse import urlsplit
+from urllib.request import urlopen
+
+from neuracore.ml.code_policy.clients import CLI_BRIDGE_HEADER, run_claude_cli
+
+_COMPLETE_LIMIT = 16 * 1024 * 1024
+_PROXY_LIMIT = 32 * 1024 * 1024
+_HOP_HEADERS = {
+    "connection",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "te",
+    "trailers",
+    "transfer-encoding",
+    "upgrade",
+    "content-length",
+    "host",
+}
+_cli_lock = threading.Lock()
+
+
+class _BridgeServer(ThreadingHTTPServer):
+    """Serves the bridge until it is shut down."""
+
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+def _authorized(presented: str, token: str) -> bool:
+    if not presented or len(presented) != len(token):
+        return False
+    return hmac.compare_digest(presented, token)
+
+
+def _json_bytes(payload: dict[str, Any]) -> bytes:
+    return json.dumps(payload).encode()
+
+
+def build_handler(token: str, upstream: str) -> type[BaseHTTPRequestHandler]:
+    """Build a request handler bound to one token and one local API.
+
+    Args:
+        token: The secret callers must present.
+        upstream: The local Neuracore origin, such as ``http://127.0.0.1:8000``.
+
+    Returns:
+        A handler class for ``ThreadingHTTPServer``.
+    """
+    origin = urlsplit(upstream)
+
+    class Handler(BaseHTTPRequestHandler):
+        """Accept one bridge request."""
+
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, fmt: str, *args: Any) -> None:
+            """Skip the default log, which can include request details."""
+            return
+
+        def do_GET(self) -> None:  # noqa: N802
+            self._dispatch()
+
+        def do_POST(self) -> None:  # noqa: N802
+            self._dispatch()
+
+        def do_PUT(self) -> None:  # noqa: N802
+            self._dispatch()
+
+        def do_PATCH(self) -> None:  # noqa: N802
+            self._dispatch()
+
+        def do_DELETE(self) -> None:  # noqa: N802
+            self._dispatch()
+
+        def do_OPTIONS(self) -> None:  # noqa: N802
+            self._dispatch()
+
+        def do_HEAD(self) -> None:  # noqa: N802
+            self._dispatch()
+
+        def _dispatch(self) -> None:
+            path = urlsplit(self.path).path
+            if path == "/health" and self.command in {"GET", "HEAD"}:
+                self._send(200, {"ok": True})
+                return
+            if path == "/complete":
+                self._complete()
+                return
+            self._proxy()
+
+        def _complete(self) -> None:
+            if self.command != "POST":
+                self._send(405, {"error": "POST only."})
+                return
+            presented = ""
+            authorization = self.headers.get("Authorization", "")
+            if authorization.startswith("Bearer "):
+                presented = authorization[len("Bearer ") :]
+            if not _authorized(presented, token):
+                self._send(401, {"error": "Unauthorized."})
+                return
+            try:
+                raw = self._read_body(_COMPLETE_LIMIT)
+                payload = json.loads(raw.decode())
+            except ValueError as error:
+                self._send(400, {"error": str(error)})
+                return
+            except json.JSONDecodeError:
+                self._send(400, {"error": "The request body is not JSON."})
+                return
+            model = payload.get("model") if isinstance(payload, dict) else None
+            prompt = payload.get("prompt") if isinstance(payload, dict) else None
+            if not isinstance(model, str) or not isinstance(prompt, str) or not prompt:
+                self._send(400, {"error": "model and prompt are required."})
+                return
+            if not all(
+                character.isalnum() or character in "._:-" for character in model
+            ):
+                self._send(400, {"error": "The model id is not usable."})
+                return
+            try:
+                with _cli_lock:
+                    text = run_claude_cli(model, prompt)
+            except RuntimeError as error:
+                self._send(502, {"error": str(error)[:500]})
+                return
+            self._send(200, {"text": text})
+
+        def _proxy(self) -> None:
+            if not _authorized(self.headers.get(CLI_BRIDGE_HEADER, ""), token):
+                self._send(401, {"error": "Unauthorized."})
+                return
+            try:
+                body = self._read_body(_PROXY_LIMIT)
+            except ValueError as error:
+                self._send(400, {"error": str(error)})
+                return
+            headers = {
+                key: value
+                for key, value in self.headers.items()
+                if key.lower() not in _HOP_HEADERS
+                and key.lower() != CLI_BRIDGE_HEADER.lower()
+            }
+            headers["Host"] = origin.netloc
+            if body:
+                headers["Content-Length"] = str(len(body))
+            connection = http.client.HTTPConnection(
+                origin.hostname or "127.0.0.1",
+                origin.port or 80,
+                timeout=300,
+            )
+            try:
+                connection.request(
+                    self.command, self.path, body=body or None, headers=headers
+                )
+                upstream_response = connection.getresponse()
+                payload = upstream_response.read()
+                status = upstream_response.status
+                response_headers = [
+                    (key, value)
+                    for key, value in upstream_response.getheaders()
+                    if key.lower() not in _HOP_HEADERS
+                ]
+            except Exception as error:
+                self._send(502, {"error": f"The local API is unreachable: {error}"})
+                return
+            finally:
+                connection.close()
+            self._send_raw(status, payload, response_headers)
+
+        def _read_body(self, limit: int) -> bytes:
+            raw_length = self.headers.get("Content-Length", "")
+            if not raw_length:
+                return b""
+            try:
+                length = int(raw_length)
+            except ValueError as error:
+                raise ValueError("Content-Length is not a number.") from error
+            if length < 0 or length > limit:
+                raise ValueError("The request body is too large.")
+            return self.rfile.read(length)
+
+        def _send(self, status: int, payload: dict[str, Any]) -> None:
+            body = b"" if self.command == "HEAD" else _json_bytes(payload)
+            self._send_raw(
+                status,
+                body,
+                [("Content-Type", "application/json")],
+            )
+
+        def _send_raw(
+            self, status: int, body: bytes, headers: list[tuple[str, str]]
+        ) -> None:
+            self.send_response(status)
+            for key, value in headers:
+                self.send_header(key, value)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(body)
+
+    return Handler
+
+
+def serve(host: str, port: int, token: str, upstream: str) -> _BridgeServer:
+    """Listen for bridge requests.
+
+    Args:
+        host: The bind address. This should stay on localhost.
+        port: The bind port. ``0`` asks the operating system to choose one.
+        token: The secret callers must present.
+        upstream: The local Neuracore origin.
+
+    Returns:
+        The running server's owner. Call ``serve_forever`` on it.
+    """
+    return _BridgeServer((host, port), build_handler(token, upstream))
+
+
+def _tunnel_url(api: str, port: int) -> str:
+    """Return the https address of the tunnel that forwards to this bridge.
+
+    Args:
+        api: The ngrok agent API, such as ``http://127.0.0.1:4040``.
+        port: The local port this bridge is listening on.
+
+    Returns:
+        The public https URL, or an empty string when that port is not published.
+    """
+    with urlopen(f"{api.rstrip('/')}/api/tunnels", timeout=2) as response:
+        payload = json.loads(response.read().decode())
+    suffix = f":{port}"
+    for tunnel in payload.get("tunnels", []):
+        if not isinstance(tunnel, dict):
+            continue
+        public = str(tunnel.get("public_url", ""))
+        config = tunnel.get("config")
+        addr = str(config.get("addr", "")) if isinstance(config, dict) else ""
+        if public.startswith("https://") and addr.rstrip("/").endswith(suffix):
+            return public.rstrip("/")
+    return ""
+
+
+def _write_bridge_file(path: str, url: str, token: str) -> None:
+    directory = os.path.dirname(path)
+    if directory:
+        os.makedirs(directory, exist_ok=True)
+    temporary = f"{path}.tmp"
+    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+        json.dump({"url": url, "token": token}, handle)
+    os.replace(temporary, path)
+
+
+def _remember_token(path: str) -> str:
+    try:
+        with open(path, encoding="utf-8") as handle:
+            payload = json.load(handle)
+    except (OSError, json.JSONDecodeError):
+        return secrets.token_urlsafe(32)
+    token = payload.get("token") if isinstance(payload, dict) else None
+    if isinstance(token, str) and len(token.strip()) >= 16:
+        return token.strip()
+    return secrets.token_urlsafe(32)
+
+
+def _publish(path: str, token: str, api: str, port: int, stop: threading.Event) -> None:
+    misses = 0
+    while not stop.is_set():
+        try:
+            url = _tunnel_url(api, port)
+        except Exception:
+            url = ""
+        if url:
+            misses = 0
+            try:
+                _write_bridge_file(path, url, token)
+            except OSError as error:
+                print(f"Could not publish the bridge address: {error}", file=sys.stderr)
+        else:
+            misses += 1
+            if misses >= 3 and os.path.exists(path):
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+        stop.wait(2)
+
+
+def main() -> None:
+    """Serve the bridge and publish its ngrok address for the backend."""
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--upstream", default="http://127.0.0.1:8000")
+    parser.add_argument("--publish-file", default="")
+    parser.add_argument("--ngrok-api", default="http://127.0.0.1:4040")
+    args = parser.parse_args()
+    token = (
+        _remember_token(args.publish_file)
+        if args.publish_file
+        else secrets.token_urlsafe(32)
+    )
+    stop = threading.Event()
+    if args.publish_file:
+        threading.Thread(
+            target=_publish,
+            args=(args.publish_file, token, args.ngrok_api, args.port, stop),
+            daemon=True,
+        ).start()
+    server = serve(args.host, args.port, token, args.upstream)
+    print(f"Claude bridge listening on http://{args.host}:{args.port}", flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        stop.set()
+    finally:
+        stop.set()
+        server.shutdown()
+
+
+if __name__ == "__main__":
+    main()
