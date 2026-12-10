@@ -134,6 +134,7 @@ distclass
 distilbert
 docstrings
 doctests
+dofadr
 DONTNEED
 dtype
 dtyped
