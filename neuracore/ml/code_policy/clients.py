@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 import urllib.error
@@ -13,6 +14,20 @@ from neuracore_types import CodePolicyProvider
 
 CLI_BRIDGE_HEADER = "X-Code-Policy-Bridge"
 NGROK_SKIP_HEADER = "ngrok-skip-browser-warning"
+# Replaces Claude Code's agent prompt, which otherwise looks up auto-memory.
+_CLI_SYSTEM_PROMPT = (
+    "You write one Python program from the user message. "
+    "Do not read files, memory, or earlier sessions. Do not call tools. "
+    "Return one python code block that defines class Policy with reset(), "
+    "predict(observation, horizon), and on_action_issued(action)."
+)
+_CLI_WORKSPACE_PROMPT = (
+    "You are in a demonstration directory. Work only in this directory. "
+    "Do not read memory, earlier sessions, or the network. "
+    "Write policy.py. It defines class Policy with reset(), "
+    "predict(observation, horizon), and on_action_issued(action)."
+)
+_CLI_TOOLS = "Read,Write,Edit,Bash,Glob,Grep"
 
 
 class ModelClient(Protocol):
@@ -104,51 +119,69 @@ class CodingAgentClient:
             raise RuntimeError(f"The coding agent request failed: {error}") from error
 
 
-def run_claude_cli(model: str, prompt: str) -> str:
-    """Send one prompt to ``claude -p`` and return the text reply.
+def run_claude_cli(model: str, prompt: str, workspace: str | None = None) -> str:
+    """Send one prompt to ``claude -p`` and return the program it wrote.
 
-    Tools are disabled, so the CLI answers in text and does not edit files.
-    The CLI uses the login on this machine. It does not take an API key.
+    Without a workspace, tools are disabled and the reply is the stdout. With a
+    workspace, the CLI may read and run code in that directory, and the reply
+    is the ``policy.py`` it writes. The CLI uses the login on this machine. It
+    does not take an API key.
 
     Args:
         model: A Claude model id or alias, such as ``sonnet``.
         prompt: The instruction and the demonstration summary.
+        workspace: Directory of demonstrations. Empty answers from the prompt.
 
     Returns:
-        The reply text.
+        The program text.
 
     Raises:
-        RuntimeError: The CLI is missing, or it exits with an error.
+        RuntimeError: The CLI is missing, it exits with an error, or it does
+            not write ``policy.py``.
     """
     if shutil.which("claude") is None:
         raise RuntimeError(
             "The claude CLI is not installed on the machine running this job."
         )
+    command = [
+        "claude",
+        "-p",
+        "--output-format",
+        "text",
+        "--no-session-persistence",
+        "--system-prompt",
+        _CLI_WORKSPACE_PROMPT if workspace else _CLI_SYSTEM_PROMPT,
+        "--tools",
+        _CLI_TOOLS if workspace else "",
+        "--model",
+        model,
+    ]
     try:
         completed = subprocess.run(
-            [
-                "claude",
-                "-p",
-                "--output-format",
-                "text",
-                "--no-session-persistence",
-                "--tools",
-                "",
-                "--model",
-                model,
-            ],
+            command,
             input=prompt,
             text=True,
             capture_output=True,
             timeout=600,
             check=False,
+            cwd=workspace,
         )
     except subprocess.TimeoutExpired as error:
         raise RuntimeError("The claude CLI timed out.") from error
     if completed.returncode != 0:
         detail = (completed.stderr or completed.stdout).strip()
         raise RuntimeError(f"The claude CLI failed: {detail}")
-    return completed.stdout.strip()
+    if not workspace:
+        return completed.stdout.strip()
+    policy = os.path.join(workspace, "policy.py")
+    try:
+        with open(policy, encoding="utf-8") as handle:
+            text = handle.read()
+    except OSError as error:
+        raise RuntimeError("The claude CLI did not write policy.py.") from error
+    if not text.strip():
+        raise RuntimeError("The claude CLI did not write policy.py.")
+    return text
 
 
 class ClaudeCliClient:
@@ -172,6 +205,15 @@ class ClaudeCliClient:
         self._model = model
         self._bridge_url = bridge_url.rstrip("/")
         self._bridge_token = bridge_token
+        self._workspace_id = ""
+
+    def bind_workspace(self, workspace_id: str) -> None:
+        """Remember the demonstration archive the bridge already stored.
+
+        Args:
+            workspace_id: The id returned by the bridge's workspace upload.
+        """
+        self._workspace_id = workspace_id
 
     def complete(self, prompt: str) -> str:
         """Send one prompt to the CLI and return the text reply.
@@ -192,9 +234,12 @@ class ClaudeCliClient:
     def _complete_remote(self, prompt: str) -> str:
         if not self._bridge_token:
             raise RuntimeError("The Claude bridge token is missing.")
+        payload = {"model": self._model, "prompt": prompt}
+        if self._workspace_id:
+            payload["workspace_id"] = self._workspace_id
         request = urllib.request.Request(
             f"{self._bridge_url}/complete",
-            data=json.dumps({"model": self._model, "prompt": prompt}).encode(),
+            data=json.dumps(payload).encode(),
             method="POST",
             headers={
                 "content-type": "application/json",
@@ -212,6 +257,10 @@ class ClaudeCliClient:
             ) from error
         except Exception as error:
             raise RuntimeError(f"The Claude bridge request failed: {error}") from error
+        if isinstance(body, dict):
+            failure = body.get("error")
+            if isinstance(failure, str) and failure:
+                raise RuntimeError(f"The Claude bridge rejected the request: {failure}")
         text = body.get("text", "") if isinstance(body, dict) else ""
         if not isinstance(text, str) or not text.strip():
             raise RuntimeError("The Claude bridge returned an empty reply.")

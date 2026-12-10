@@ -5,11 +5,14 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import tempfile
 import urllib.error
 import urllib.request
+from pathlib import Path
 
-from neuracore_types import CodePolicyEpisodes, CodePolicyJob, CodePolicyJobStatus
+from neuracore_types import CodePolicyJob, CodePolicyJobStatus
 
+from neuracore.core.data.dataset import SynchronizedDataset
 from neuracore.ml.code_policy.clients import (
     CLI_BRIDGE_HEADER,
     NGROK_SKIP_HEADER,
@@ -18,6 +21,11 @@ from neuracore.ml.code_policy.clients import (
     ModelClient,
 )
 from neuracore.ml.code_policy.generate import generate
+from neuracore.ml.code_policy.workspace import (
+    recording_from_synced,
+    upload_workspace,
+    write_workspace,
+)
 
 
 def _request(method: str, url: str, bearer: str, payload: dict | None = None) -> dict:
@@ -57,6 +65,48 @@ def _access_token(api_url: str, api_key: str) -> str:
     return token
 
 
+def _install_bridge_header() -> None:
+    """Add the bridge token to SDK requests that travel through the tunnel."""
+    token = os.environ.get("CODE_POLICY_CLI_TOKEN", "")
+    if not token:
+        return
+    from neuracore.core.auth import get_auth
+
+    auth = get_auth()
+    original = auth.get_headers
+
+    def headers() -> dict:
+        return {
+            **original(),
+            CLI_BRIDGE_HEADER: token,
+            NGROK_SKIP_HEADER: "1",
+        }
+
+    auth.get_headers = headers  # type: ignore[method-assign]
+
+
+def _synchronized(job: CodePolicyJob, org_id: str) -> SynchronizedDataset:
+    """Load the dataset the way a training run does, at the job's frequency."""
+    import neuracore as nc
+    from neuracore.core.utils.embodiment_description_utils import (
+        merge_cross_embodiment_description,
+    )
+
+    _install_bridge_header()
+    nc.login()
+    nc.set_organization(org_id)
+    dataset = nc.get_dataset(id=job.dataset_id)
+    union = merge_cross_embodiment_description(
+        job.input_cross_embodiment_description,
+        job.output_cross_embodiment_description,
+    )
+    return dataset.synchronize(
+        frequency=job.frequency,
+        prefetch_videos=True,
+        cross_embodiment_union=union,
+    )
+
+
 def _post_complete(url: str, bearer: str, payload: dict) -> None:
     try:
         _request("POST", url, bearer, payload)
@@ -81,9 +131,6 @@ def main() -> None:
     bridge_token = os.environ.get("CODE_POLICY_CLI_TOKEN", "")
     job_url = f"{api_url}/org/{args.org_id}/code-policies/jobs/{args.job_id}"
     job = CodePolicyJob.model_validate(_request("GET", job_url, token))
-    episodes = CodePolicyEpisodes.model_validate(
-        _request("GET", f"{job_url}/episodes", token)
-    )
     client: ModelClient
     if model_key:
         client = CodingAgentClient(job.provider, job.model, model_key)
@@ -91,14 +138,33 @@ def main() -> None:
         client = ClaudeCliClient(job.model, bridge_url, bridge_token)
     else:
         raise RuntimeError("OpenAI needs an API key. The Claude CLI is Anthropic only.")
+    input_types = [data_type.value for data_type in job.input_data_types]
+    output_types = [data_type.value for data_type in job.output_data_types]
     try:
+        synced = _synchronized(job, args.org_id)
+        recordings = [
+            recording_from_synced(synced[index], input_types, output_types)
+            for index in range(len(synced))
+        ]
+        directory = Path(tempfile.mkdtemp(prefix="code-policy-workspace-"))
+        episodes, images = write_workspace(
+            directory,
+            recordings,
+            input_types,
+            output_types,
+            job.horizon,
+            job.frequency,
+        )
+        if isinstance(client, ClaudeCliClient) and bridge_url and bridge_token:
+            client.bind_workspace(upload_workspace(directory, bridge_url, bridge_token))
         result = generate(
             episodes,
             client,
             job.candidate_count,
             job.horizon,
-            [data_type.value for data_type in job.input_data_types],
-            [data_type.value for data_type in job.output_data_types],
+            input_types,
+            output_types,
+            images,
         )
     except Exception as error:
         _post_complete(
