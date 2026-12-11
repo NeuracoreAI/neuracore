@@ -253,15 +253,16 @@ def write_workspace(
             for recording in recordings
             if recording.recording_id in held
         ],
+        "held_out_frames": {},
     }
-    (directory / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
     episodes = []
     images: ImageMap = {}
+    held_out_frames: dict[str, list[int]] = {}
     for recording in recordings:
         root = directory / "recordings" / recording.recording_id
         root.mkdir(parents=True, exist_ok=True)
         frames = []
-        lines = []
+        rows = []
         images[recording.recording_id] = {}
         for step, outputs in _windows(recording, output_types, horizon):
             if step.images:
@@ -279,14 +280,22 @@ def write_workspace(
                     outputs=outputs,
                 )
             )
-            lines.append(
-                json.dumps({
-                    "frame": step.index,
-                    "timestamp": step.timestamp,
-                    "inputs": step.inputs,
-                    "outputs": outputs,
-                })
-            )
+            rows.append({
+                "frame": step.index,
+                "timestamp": step.timestamp,
+                "inputs": step.inputs,
+                "outputs": outputs,
+                "held_out": False,
+            })
+        if len(recordings) == 1 and frames:
+            held_count = max(1, len(frames) // 5)
+            for frame, row in zip(frames[-held_count:], rows[-held_count:]):
+                frame.held_out = True
+                row["held_out"] = True
+            held_out_frames[recording.recording_id] = [
+                frame.frame for frame in frames if frame.held_out
+            ]
+        lines = [json.dumps(row) for row in rows]
         (root / "steps.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
         episodes.append(
             CodePolicyRecording(
@@ -296,6 +305,8 @@ def write_workspace(
                 frames=frames,
             )
         )
+    manifest["held_out_frames"] = held_out_frames
+    (directory / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
     return CodePolicyEpisodes(recordings=episodes), images
 
 

@@ -9,7 +9,8 @@ from neuracore_types import CodePolicyProvider, DataType
 from neuracore_types.code_policy.code_policy_requests import CodePolicyJobRequest
 from pydantic import ValidationError
 
-from neuracore.ml.code_policy.clients import run_claude_cli
+from neuracore.ml.code_policy.clients import PolicyBundle, run_claude_cli
+from neuracore.ml.code_policy.runtime import PolicyRejected, load_fit, load_policy
 from neuracore.ml.code_policy.workspace import (
     WorkspaceRecording,
     WorkspaceStep,
@@ -106,6 +107,11 @@ def test_workspace_cli_returns_policy_py(tmp_path: Path, monkeypatch):
         assert cwd == str(tmp_path)
         policy = tmp_path / "policy.py"
         policy.write_text("class Policy:\n    pass\n", encoding="utf-8")
+        fit = tmp_path / "fit.py"
+        fit.write_text("from policy import Policy\n", encoding="utf-8")
+        (tmp_path / "parameters.json").write_text("{}\n", encoding="utf-8")
+        (tmp_path / "fit_report.json").write_text("{}\n", encoding="utf-8")
+        (tmp_path / "README.md").write_text("Goals.\n", encoding="utf-8")
         completed = __import__("subprocess").CompletedProcess
         return completed(command, 0, stdout="", stderr="")
 
@@ -114,7 +120,53 @@ def test_workspace_cli_returns_policy_py(tmp_path: Path, monkeypatch):
     )
     monkeypatch.setattr("neuracore.ml.code_policy.clients.subprocess.run", fake_run)
 
-    assert (
-        run_claude_cli("sonnet", "write a policy", str(tmp_path))
-        == "class Policy:\n    pass\n"
+    bundle = run_claude_cli("sonnet", "write a policy", str(tmp_path))
+    assert isinstance(bundle, PolicyBundle)
+    assert bundle.policy_source == "class Policy:\n    pass\n"
+    assert bundle.fit_source.startswith("from policy import")
+    assert bundle.readme == "Goals.\n"
+
+
+def test_one_recording_holds_out_the_last_fifth(tmp_path: Path):
+    recording = WorkspaceRecording(
+        recording_id="only",
+        robot_id="robot",
+        steps=[
+            WorkspaceStep(
+                index=index,
+                timestamp=float(index),
+                inputs={"JOINT_POSITIONS": {"joint": [float(index)]}},
+                values={"JOINT_TARGET_POSITIONS": {"joint": [float(index + 1)]}},
+            )
+            for index in range(6)
+        ],
     )
+    episodes, _images = write_workspace(
+        tmp_path,
+        [recording],
+        ["JOINT_POSITIONS"],
+        ["JOINT_TARGET_POSITIONS"],
+        horizon=1,
+        frequency=15,
+    )
+    frames = episodes.recordings[0].frames
+    assert len(frames) == 5
+    assert [frame.held_out for frame in frames] == [False, False, False, False, True]
+    manifest = json.loads((tmp_path / "manifest.json").read_text())
+    assert manifest["held_out_frames"] == {"only": [4]}
+    last = json.loads(
+        (tmp_path / "recordings" / "only" / "steps.jsonl").read_text().splitlines()[-1]
+    )
+    assert last["held_out"] is True
+
+
+def test_runtime_allows_pil_and_rejects_a_fit_the_policy_cannot_run():
+    load_policy("import PIL\nimport scipy\n\nclass Policy:\n    pass\n")
+    load_fit("from policy import Policy\n", "class Policy:\n    pass\n")
+    with pytest.raises(PolicyRejected, match="cv2"):
+        load_fit(
+            "from policy import Policy\nimport cv2\n",
+            "class Policy:\n    pass\n",
+        )
+    with pytest.raises(PolicyRejected, match="policy.py"):
+        load_fit("import numpy\n", "class Policy:\n    pass\n")

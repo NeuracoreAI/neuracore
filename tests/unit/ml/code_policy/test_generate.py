@@ -1,5 +1,7 @@
 """A stub program's predictions are the rollout JSON the playback console reads."""
 
+import json
+
 from neuracore_types import (
     CodePolicyEpisodes,
     CodePolicyFrame,
@@ -8,7 +10,32 @@ from neuracore_types import (
     PolicyRollout,
 )
 
-from neuracore.ml.code_policy.generate import _prompt, generate
+from neuracore.ml.code_policy.clients import PolicyBundle
+from neuracore.ml.code_policy.generate import _prompt, _score_recording, generate
+
+_CHECKS = {
+    name: {"passed": True, "note": "ok"}
+    for name in (
+        "feature_robustness",
+        "feature_updates",
+        "motion_accuracy",
+        "controller_stability",
+        "execution_continuity",
+        "skill_transitions",
+        "action_interface",
+    )
+}
+
+
+def _bundle(policy: str) -> PolicyBundle:
+    return PolicyBundle(
+        policy_source=policy,
+        fit_source="from policy import Policy\n",
+        parameters="{}",
+        fit_report=json.dumps({"checks": _CHECKS}),
+        readme="The demonstrations show the motion.\n",
+    )
+
 
 STUB = """
 class Policy:
@@ -60,19 +87,27 @@ def _episodes() -> CodePolicyEpisodes:
 def test_stub_predictions_match_the_rollout_the_console_reads():
     result = generate(
         _episodes(),
-        FakeModelClient([REJECTED, STUB, STUB]),
-        candidate_count=2,
+        FakeModelClient([_bundle(STUB), _bundle(STUB)]),
+        candidate_count=1,
         horizon=2,
         input_types=["JOINT_POSITIONS"],
         output_types=["JOINT_POSITIONS"],
     )
 
-    assert result.selected_candidate == 2
+    assert result.selected_candidate == 1
     assert result.policy_source is not None
     assert "import socket" not in result.policy_source
-    assert result.candidates[0].error
-    assert result.candidates[1].held_out_error == 2.5
-    assert [rollout.epoch for rollout in result.rollouts] == [2]
+    assert result.fit_source is not None and "import Policy" in result.fit_source
+    assert result.candidates[0].held_out_error == 2.5
+    report = json.loads(result.fit_report or "{}")
+    assert report["worker"]["trajectory_error"] == 2.5
+    assert set(report["worker"]["continuity"]) == {
+        "quarter",
+        "half",
+        "three_quarter",
+    }
+    assert report["checks"]["feature_robustness"]["passed"] is True
+    assert [rollout.epoch for rollout in result.rollouts] == [1]
 
     rollout = PolicyRollout.model_validate(result.rollouts[0].rollouts[0].model_dump())
     series = rollout.series[DataType.JOINT_POSITIONS]["joint"]
@@ -80,6 +115,33 @@ def test_stub_predictions_match_the_rollout_the_console_reads():
     assert series.ground_truth == [1.0, 2.0]
     assert rollout.recording_id == "rec"
     assert rollout.frame == 0
+
+
+def test_scoring_issues_the_recorded_command():
+    class Recorder:
+        def __init__(self) -> None:
+            self.issued: list[dict] = []
+
+        def reset(self) -> None:
+            self.issued = []
+
+        def predict(self, observation: dict, horizon: int) -> dict:
+            del observation
+            return {"JOINT_POSITIONS": {"joint": [[0.0] for _ in range(horizon)]}}
+
+        def on_action_issued(self, action: dict) -> None:
+            self.issued.append(action)
+
+    policy = Recorder()
+    error = _score_recording(
+        policy,
+        _episodes().recordings[0],
+        ["JOINT_POSITIONS"],
+        2,
+    )
+
+    assert error == 2.5
+    assert policy.issued == [{"JOINT_POSITIONS": {"joint": [[1.0]]}}]
 
 
 def test_scoring_passes_the_synced_image():
@@ -99,9 +161,9 @@ class Policy:
 """
 
     class SameProgram:
-        def complete(self, prompt: str) -> str:
+        def complete(self, prompt: str) -> PolicyBundle:
             del prompt
-            return source
+            return _bundle(source)
 
     image = __import__("numpy").zeros((2, 2, 3), dtype="uint8")
     result = generate(
@@ -164,3 +226,7 @@ def test_prompt_points_at_the_demonstration_directory():
     assert "held-rec" in text
     assert "9.0" not in text
     assert "policy.py" in text
+    assert "fit.py" in text
+    assert "README.md" in text
+    assert "feature_robustness" in text
+    assert "Replan only when" in text
