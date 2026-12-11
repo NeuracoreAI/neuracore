@@ -8,6 +8,7 @@ import pytest
 from neuracore_types import DataType, JointData, LanguageData, SynchronizedPoint
 
 from neuracore.core.streaming.p2p.consumer.client_consumer_stream_manager import (
+    RETAINED_SAMPLE_KEEP_S,
     ClientConsumerStreamManager,
 )
 from neuracore.core.streaming.p2p.enabled_manager import EnabledManager
@@ -60,6 +61,7 @@ def _manager() -> ClientConsumerStreamManager:
     manager = ClientConsumerStreamManager.__new__(ClientConsumerStreamManager)
     manager.connections = {}
     manager._retained_data = {}
+    manager._retained_at = {}
     return manager
 
 
@@ -162,3 +164,57 @@ async def test_peer_close_keeps_samples_already_received() -> None:
     kept = manager.get_latest_data()
     assert kept[DataType.JOINT_POSITIONS]["arm"].value == 0.4
     assert kept[DataType.LANGUAGE]["instruction"].text == "hold"
+
+
+def test_retained_samples_expire_when_the_replacement_sends_nothing() -> None:
+    """A replaced link is not kept longer than a minute without new samples."""
+    manager = _manager()
+    manager.connections["c1"] = _Connection(
+        "joint-node", _sync_point(1_000, joint=0.5, text="pick")
+    )
+    manager.get_latest_data()
+    asyncio.run(manager.remove_connection("c1"))
+    manager.connections["c2"] = _Connection("joint-node", SynchronizedPoint())
+
+    manager._retained_at["joint-node"] -= RETAINED_SAMPLE_KEEP_S
+    assert not manager.get_latest_data().data
+
+
+def test_a_newer_sample_restarts_how_long_the_other_keys_are_kept() -> None:
+    manager = _manager()
+    manager.connections["c1"] = _Connection(
+        "joint-node", _sync_point(1_000, joint=0.5, text="pick")
+    )
+    manager.get_latest_data()
+    asyncio.run(manager.remove_connection("c1"))
+    replacement = _Connection("joint-node", SynchronizedPoint())
+    manager.connections["c2"] = replacement
+
+    manager._retained_at["joint-node"] -= RETAINED_SAMPLE_KEEP_S - 1
+    replacement.data = _sync_point(2_000, joint=0.9)
+    updated = manager.get_latest_data()
+    assert updated[DataType.JOINT_POSITIONS]["arm"].value == 0.9
+    assert updated[DataType.LANGUAGE]["instruction"].text == "pick"
+
+    # The link drops again. The sample just received starts a new minute.
+    asyncio.run(manager.remove_connection("c2"))
+    manager._retained_at["joint-node"] -= RETAINED_SAMPLE_KEEP_S
+    assert not manager.get_latest_data().data
+
+
+def test_a_connected_node_is_kept_when_a_replaced_one_expires() -> None:
+    manager = _manager()
+    manager.connections["joints"] = _Connection(
+        "joint-node", _sync_point(1_000, joint=0.25)
+    )
+    manager.connections["camera"] = _Connection(
+        "camera-node", _sync_point(1_000, text="frame")
+    )
+    manager.get_latest_data()
+    asyncio.run(manager.remove_connection("joints"))
+
+    for remote_stream_id in ("joint-node", "camera-node"):
+        manager._retained_at[remote_stream_id] -= RETAINED_SAMPLE_KEEP_S
+    kept = manager.get_latest_data()
+    assert DataType.JOINT_POSITIONS not in kept.data
+    assert kept[DataType.LANGUAGE]["instruction"].text == "frame"
