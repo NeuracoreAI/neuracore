@@ -137,6 +137,7 @@ jobs:
             else configured_algorithm_names
         )
 
+        # One matrix cell per training job; all nested evaluations run in-process.
         matrix = [
             {
                 "algorithm": algorithm_name,
