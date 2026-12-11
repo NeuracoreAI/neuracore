@@ -318,7 +318,8 @@ def load_fit(
 
     The script may import ``os`` and call ``open`` so it can read the workspace
     while fitting. That reading belongs under ``if __name__ == "__main__"``:
-    loading the script does not run it. The policy it imports still cannot
+    loading the script does not run it. ``__file__`` is ``fit.py``, so the
+    script can build paths at import time. The policy it imports still cannot
     touch the filesystem.
 
     Args:
@@ -360,6 +361,7 @@ def load_fit(
     namespace: dict[str, Any] = {
         "__builtins__": {**_builtins(), "open": open, "__import__": allow},
         "__name__": "fit",
+        "__file__": "fit.py",
     }
     try:
         exec(fit_source, namespace, namespace)  # noqa: S102
