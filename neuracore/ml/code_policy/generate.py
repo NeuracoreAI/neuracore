@@ -113,7 +113,7 @@ def _prompt(
         "Plan with the stage and the history in reset, predict, and",
         "on_action_issued.",
         "policy.py may import only math, json, collections, statistics,",
-        "functools, itertools, numpy, PIL, and scipy.",
+        "functools, itertools, copy, dataclasses, enum, numpy, PIL, and scipy.",
         "No network and no neural network.",
         "policy.py reads fitted constants from the global PARAMETERS.",
         "Do not import os in policy.py and do not call open.",

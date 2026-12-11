@@ -195,6 +195,28 @@ def test_fit_may_read_the_workspace_and_the_policy_may_not():
         )
 
 
+def test_policy_may_take_the_first_value():
+    source = (
+        "import copy\n"
+        "import dataclasses\n"
+        "import enum\n"
+        "def first(values):\n"
+        "    try:\n"
+        "        return next(iter(values))\n"
+        "    except StopIteration:\n"
+        "        return None\n"
+        "class Policy:\n"
+        "    def __init__(self):\n"
+        "        self.empty = first([])\n"
+        "        self.one = first([1])\n"
+        "        self.copied = copy.copy([self.one])\n"
+    )
+    policy = load_policy(source)
+    assert policy.empty is None
+    assert policy.one == 1
+    assert policy.copied == [1]
+
+
 def test_policy_reads_injected_parameters():
     source = (
         "class Policy:\n"
