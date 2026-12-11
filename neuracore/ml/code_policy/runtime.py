@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import builtins
+import io
 import json
 import re
+import tokenize
 import types
 from typing import Any
 
@@ -57,6 +59,34 @@ _FORBIDDEN = (
     "compile(",
 )
 _FIT_FORBIDDEN = tuple(token for token in _FORBIDDEN if token not in _FILE_ACCESS)
+_FORBIDDEN_MODULES = frozenset({
+    "os",
+    "sys",
+    "subprocess",
+    "socket",
+    "urllib",
+    "requests",
+    "http",
+    "torch",
+    "tensorflow",
+    "jax",
+    "neuracore",
+    "pickle",
+})
+_FORBIDDEN_CALLS = frozenset({"open", "eval", "exec", "compile"})
+# cspell:ignore FSTRING
+_IGNORED_TOKENS = {
+    tokenize.COMMENT,
+    tokenize.STRING,
+    tokenize.NL,
+    tokenize.ENCODING,
+    tokenize.ENDMARKER,
+    tokenize.INDENT,
+    tokenize.DEDENT,
+    getattr(tokenize, "FSTRING_START", tokenize.STRING),
+    getattr(tokenize, "FSTRING_MIDDLE", tokenize.STRING),
+    getattr(tokenize, "FSTRING_END", tokenize.STRING),
+}
 
 
 class PolicyRejected(Exception):
@@ -158,11 +188,74 @@ def extract_python(text: str) -> str:
     return text.strip()
 
 
+def _substring_token(source: str, *, fitting: bool) -> str | None:
+    """A forbidden substring, used when the source does not tokenize."""
+    lowered = source.lower()
+    tokens = _FIT_FORBIDDEN if fitting else _FORBIDDEN
+    for token in tokens:
+        if token in lowered:
+            return token
+    return None
+
+
+def _forbidden_token(source: str, *, fitting: bool) -> str | None:
+    """The forbidden call or import in ``source``, ignoring comments and strings.
+
+    A docstring may say ``open()``. That mention is not a call. A real call,
+    including ``Image.open(...)``, still counts.
+    """
+    modules = _FORBIDDEN_MODULES - {"os"} if fitting else _FORBIDDEN_MODULES
+    calls = _FORBIDDEN_CALLS - {"open"} if fitting else _FORBIDDEN_CALLS
+    try:
+        parsed = tokenize.generate_tokens(io.StringIO(source).readline)
+        kept = [tok for tok in parsed if tok.type not in _IGNORED_TOKENS]
+    except (tokenize.TokenError, IndentationError, SyntaxError):
+        return _substring_token(source, fitting=fitting)
+
+    for index, tok in enumerate(kept):
+        if tok.type != tokenize.NAME:
+            continue
+        name = tok.string.lower()
+        if name == "__import__":
+            return "__import__"
+        nxt = kept[index + 1] if index + 1 < len(kept) else None
+        if name in calls and nxt is not None and nxt.string == "(":
+            return f"{name}("
+        if name == "import":
+            found = _imported_name(kept, index, modules)
+            if found:
+                return f"import {found}"
+        if name == "from" and nxt is not None and nxt.string.lower() in modules:
+            return f"from {nxt.string.lower()}"
+    return None
+
+
+def _imported_name(
+    tokens: list[tokenize.TokenInfo], index: int, modules: frozenset[str]
+) -> str | None:
+    """The forbidden module in an ``import`` statement, or None."""
+    cursor = index + 1
+    while cursor < len(tokens) and tokens[cursor].type != tokenize.NEWLINE:
+        tok = tokens[cursor]
+        prev = tokens[cursor - 1]
+        if tok.type == tokenize.OP and tok.string == ";":
+            break
+        root = (prev.type == tokenize.NAME and prev.string.lower() == "import") or (
+            prev.type == tokenize.OP and prev.string == ","
+        )
+        if tok.type == tokenize.NAME and tok.string.lower() in modules and root:
+            return tok.string.lower()
+        cursor += 1
+    return None
+
+
 def forbidden_reason(source: str, *, fitting: bool = False) -> str | None:
     """Why a program imports something the runtime will not run.
 
     A fitting script may import ``os`` and call ``open`` to read the workspace.
     A policy may not: its fitted constants arrive as ``PARAMETERS``.
+    Comments and string literals are skipped, so mentioning ``open()`` is
+    allowed.
 
     Args:
         source: A policy or a fitting script.
@@ -171,11 +264,9 @@ def forbidden_reason(source: str, *, fitting: bool = False) -> str | None:
     Returns:
         The reason, or None when every import is allowed.
     """
-    lowered = source.lower()
-    tokens = _FIT_FORBIDDEN if fitting else _FORBIDDEN
-    for token in tokens:
-        if token in lowered:
-            return f"The program uses {token}, which a code policy cannot."
+    token = _forbidden_token(source, fitting=fitting)
+    if token:
+        return f"The program uses {token}, which a code policy cannot."
     return None
 
 

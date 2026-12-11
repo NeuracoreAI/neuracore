@@ -195,6 +195,17 @@ def test_fit_may_read_the_workspace_and_the_policy_may_not():
         )
 
 
+def test_a_docstring_may_mention_open():
+    load_policy(
+        '"""This module never calls open() or imports os."""\n'
+        "# import os\n"
+        "class Policy:\n"
+        "    pass\n"
+    )
+    with pytest.raises(PolicyRejected, match="open"):
+        load_policy("class Policy:\n    def reset(self):\n        Image.open('x')\n")
+
+
 def test_policy_may_take_the_first_value():
     source = (
         "import copy\n"
