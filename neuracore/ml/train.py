@@ -176,15 +176,17 @@ def _save_local_training_metadata(
         "output_cross_embodiment_description": _serialize_cross_embodiment_description(
             output_cross_embodiment_description
         ),
-        "frequency": getattr(cfg, "frequency", None),
-        "output_prediction_horizon": getattr(cfg, "output_prediction_horizon", None),
+        "frequency": cfg.frequency,
+        "input_observation_horizon": cfg.input_observation_horizon,
+        "input_observation_stride": cfg.input_observation_stride,
+        "output_prediction_horizon": cfg.output_prediction_horizon,
         # Align with cloud run schema for inspect output
         "epoch": -1,
         "step": -1,
         "gpu_type": None,
         "num_gpus": None,
         "synchronization_details": {
-            "frequency": getattr(cfg, "frequency", None),
+            "frequency": cfg.frequency,
             "allow_duplicates": getattr(cfg, "allow_duplicates", True),
             "max_delay_s": (
                 sys.float_info.max
@@ -310,6 +312,8 @@ def assert_valid_batch_size(
         output_dataset_statistics=dataset_statistics_by_role["output"],
         input_data_types=extract_data_types(input_cross_embodiment_description),
         output_data_types=extract_data_types(output_cross_embodiment_description),
+        input_observation_horizon=cfg.input_observation_horizon,
+        input_observation_stride=cfg.input_observation_stride,
         output_prediction_horizon=cfg.output_prediction_horizon,
         frequency=cfg.frequency,
     )
@@ -372,6 +376,8 @@ def determine_optimal_batch_size(
         output_dataset_statistics=dataset_statistics_by_role["output"],
         input_data_types=extract_data_types(input_cross_embodiment_description),
         output_data_types=extract_data_types(output_cross_embodiment_description),
+        input_observation_horizon=cfg.input_observation_horizon,
+        input_observation_stride=cfg.input_observation_stride,
         output_prediction_horizon=cfg.output_prediction_horizon,
         frequency=cfg.frequency,
     )
@@ -595,6 +601,8 @@ def run_training(
             output_dataset_statistics=dataset_statistics_by_role["output"],
             input_data_types=input_data_types,
             output_data_types=output_data_types,
+            input_observation_horizon=cfg.input_observation_horizon,
+            input_observation_stride=cfg.input_observation_stride,
             output_prediction_horizon=cfg.output_prediction_horizon,
             frequency=cfg.frequency,
         )
@@ -914,6 +922,8 @@ def _main(cfg: DictConfig) -> None:
             synchronized_dataset=synchronized_dataset,
             input_cross_embodiment_description=input_cross_embodiment_description,
             output_cross_embodiment_description=output_cross_embodiment_description,
+            input_observation_horizon=cfg.input_observation_horizon,
+            input_observation_stride=cfg.input_observation_stride,
             output_prediction_horizon=cfg.output_prediction_horizon,
             input_preprocessing_config=train_input_preprocessing_config,
             output_preprocessing_config=train_output_preprocessing_config,
