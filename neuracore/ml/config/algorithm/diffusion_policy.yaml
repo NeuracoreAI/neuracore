@@ -13,7 +13,6 @@ algorithm:
   hidden_dim: 64                          # Output dim per image encoder (spatial_softmax_num_keypoints * 2)
   spatial_softmax_num_keypoints: 32       # Number of keypoints for spatial softmax pooling
   use_pretrained_weights: true            # Load pretrained ResNet weights
-  use_resnet_stats: true                  # Use ResNet normalization statistics
 
   # Generative process
   process_type: "diffusion"               # "diffusion" or "flow_matching"
