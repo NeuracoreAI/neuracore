@@ -82,6 +82,9 @@ _USER_TIMEOUT_MS = 30_000
 _thread_local = threading.local()
 """Per-thread, per-process session cache and HTTP-time accounting."""
 
+_extra_session_headers: dict[str, str] = {}
+"""Headers added to every session this process returns."""
+
 _DROPPED_CONNECTION_ERRORS = (
     ConnectionResetError,
     ConnectionAbortedError,
@@ -254,6 +257,26 @@ _TRANSIENT_READ_TIMEOUT_RETRY = _TRANSIENT_RETRY.new(
 )
 
 
+def install_session_headers(headers: Mapping[str, str]) -> None:
+    """Attach headers to every session this process returns.
+
+    A later call replaces the previous set. Sessions already created on this
+    thread are updated immediately, and other threads pick the headers up the
+    next time they ask for a session.
+
+    Args:
+        headers: Header names and values. An empty mapping removes the
+            previously installed headers.
+    """
+    removed = set(_extra_session_headers) - set(headers)
+    _extra_session_headers.clear()
+    _extra_session_headers.update(headers)
+    for session in getattr(_thread_local, "sessions", {}).values():
+        for name in removed:
+            session.headers.pop(name, None)
+        session.headers.update(_extra_session_headers)
+
+
 def thread_local_session(
     retry_transient: bool = False,
     retry_read_timeout: bool = False,
@@ -297,8 +320,11 @@ def thread_local_session(
         adapter = _DefaultTimeoutAdapter(max_retries=retry_policy)
         session.mount("https://", adapter)
         session.mount("http://", adapter)
+        session.headers.update(_extra_session_headers)
 
         _thread_local.sessions[session_key] = session
+    elif _extra_session_headers:
+        session.headers.update(_extra_session_headers)
 
     return session
 
