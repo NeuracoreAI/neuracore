@@ -66,21 +66,24 @@ def _access_token(api_url: str, api_key: str) -> str:
 
 
 def _install_bridge_header() -> None:
-    """Add the bridge token to SDK requests that travel through the tunnel."""
+    """Add the bridge token to SDK requests that travel through the tunnel.
+
+    The version check and the key exchange do not use the auth headers, so the
+    token also has to sit on the shared session.
+    """
     token = os.environ.get("CODE_POLICY_CLI_TOKEN", "")
     if not token:
         return
     from neuracore.core.auth import get_auth
+    from neuracore.core.utils.http_session import install_session_headers
 
+    extra = {CLI_BRIDGE_HEADER: token, NGROK_SKIP_HEADER: "1"}
+    install_session_headers(extra)
     auth = get_auth()
     original = auth.get_headers
 
     def headers() -> dict:
-        return {
-            **original(),
-            CLI_BRIDGE_HEADER: token,
-            NGROK_SKIP_HEADER: "1",
-        }
+        return {**original(), **extra}
 
     auth.get_headers = headers  # type: ignore[method-assign]
 
