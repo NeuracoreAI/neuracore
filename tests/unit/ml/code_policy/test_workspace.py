@@ -195,6 +195,13 @@ def test_fit_may_read_the_workspace_and_the_policy_may_not():
         )
 
 
+def test_fit_may_name_its_own_file():
+    load_fit(
+        "import os\nfrom policy import Policy\n" "path = os.path.dirname(__file__)\n",
+        "class Policy:\n    pass\n",
+    )
+
+
 def test_a_docstring_may_mention_open():
     load_policy(
         '"""This module never calls open() or imports os."""\n'
