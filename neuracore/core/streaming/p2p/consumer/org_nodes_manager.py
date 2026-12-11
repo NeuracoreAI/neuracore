@@ -603,10 +603,9 @@ class OrgNodesManager(BaseSSEConsumer):
             existing_streams = current_streams & old_streams
 
             for removed_stream in removed_streams:
-                (connection_id, _) = self.connections[robot].pop(removed_stream)
-
+                self.connections[robot].pop(removed_stream)
                 self.background_tracker.submit_background_coroutine(
-                    self.consumers[robot].remove_connection(connection_id)
+                    manager.forget_remote(removed_stream)
                 )
 
             for added_stream in added_streams:

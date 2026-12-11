@@ -423,6 +423,8 @@ def _consumer_manager(session: Any) -> ClientConsumerStreamManager:
     manager.loop = asyncio.get_running_loop()
     manager.auth = MagicMock()
     manager.connections = {}
+    manager._retained_data = {}
+    manager._retained_at = {}
     return manager
 
 
