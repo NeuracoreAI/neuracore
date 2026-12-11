@@ -14,9 +14,10 @@ from neuracore.ml.code_policy.clients import CLI_BRIDGE_HEADER, ClaudeCliClient
 
 
 def test_cli_client_returns_stdout(monkeypatch):
-    def fake_run(command, input, text, capture_output, timeout, check, cwd=None):
+    def fake_run(command, input, text, capture_output, check, cwd=None):
         assert command[:2] == ["claude", "-p"]
         assert command[command.index("--tools") + 1] == ""
+        assert "--permission-mode" not in command
         system_prompt = command[command.index("--system-prompt") + 1]
         assert "class Policy" in system_prompt
         assert "memory" in system_prompt

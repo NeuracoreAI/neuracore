@@ -28,8 +28,10 @@ _CLI_WORKSPACE_PROMPT = (
     "Write policy.py, fit.py, parameters.json, fit_report.json, and README.md. "
     "policy.py defines class Policy with reset(), predict(observation, horizon), "
     "and on_action_issued(action). "
-    "Bash may import only math, json, collections, statistics, functools, "
-    "itertools, numpy, PIL, and scipy."
+    "policy.py reads fitted constants from the global PARAMETERS and does not "
+    "import os or call open. "
+    "fit.py may import os and open the workspace under "
+    'if __name__ == "__main__".'
 )
 _BUNDLE_FILES = ("fit.py", "parameters.json", "fit_report.json", "README.md")
 
@@ -184,8 +186,9 @@ def run_claude_cli(
 
     Without a workspace, tools are disabled and the reply is the stdout. With a
     workspace, the CLI may read and run code in that directory, and the reply
-    is the ``policy.py`` it writes. The CLI uses the login on this machine. It
-    does not take an API key.
+    is the ``policy.py`` it writes. Print mode would otherwise wait for a write
+    approval that nobody can give, so that session accepts edits. The CLI uses
+    the login on this machine. It does not take an API key.
 
     Args:
         model: A Claude model id or alias, such as ``sonnet``.
@@ -193,7 +196,8 @@ def run_claude_cli(
         workspace: Directory of demonstrations. Empty answers from the prompt.
 
     Returns:
-        The program text, or the bundle when a workspace was given.
+        The program text, or the bundle when a workspace was given. The call
+        waits until the CLI exits.
 
     Raises:
         RuntimeError: The CLI is missing, it exits with an error, or it does
@@ -209,31 +213,42 @@ def run_claude_cli(
         "--output-format",
         "text",
         "--no-session-persistence",
+    ]
+    if workspace:
+        command.extend([
+            "--permission-mode",
+            "acceptEdits",
+            "--allowedTools",
+            _CLI_TOOLS,
+        ])
+    command.extend([
         "--system-prompt",
         _CLI_WORKSPACE_PROMPT if workspace else _CLI_SYSTEM_PROMPT,
         "--tools",
         _CLI_TOOLS if workspace else "",
         "--model",
         model,
-    ]
-    try:
-        completed = subprocess.run(
-            command,
-            input=prompt,
-            text=True,
-            capture_output=True,
-            timeout=600,
-            check=False,
-            cwd=workspace,
-        )
-    except subprocess.TimeoutExpired as error:
-        raise RuntimeError("The claude CLI timed out.") from error
+    ])
+    completed = subprocess.run(
+        command,
+        input=prompt,
+        text=True,
+        capture_output=True,
+        check=False,
+        cwd=workspace,
+    )
     if completed.returncode != 0:
         detail = (completed.stderr or completed.stdout).strip()
         raise RuntimeError(f"The claude CLI failed: {detail}")
     if not workspace:
         return completed.stdout.strip()
-    return _read_bundle(workspace)
+    try:
+        return _read_bundle(workspace)
+    except RuntimeError as error:
+        detail = (completed.stdout or completed.stderr).strip()
+        if not detail:
+            raise
+        raise RuntimeError(f"{error} {detail[:400]}") from error
 
 
 class ClaudeCliClient:

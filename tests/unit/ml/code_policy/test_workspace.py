@@ -101,8 +101,12 @@ def test_workspace_writes_every_step_and_the_camera_frame(tmp_path: Path):
 
 
 def test_workspace_cli_returns_policy_py(tmp_path: Path, monkeypatch):
-    def fake_run(command, input, text, capture_output, timeout, check, cwd):
+    def fake_run(command, input, text, capture_output, check, cwd):
         assert "Read,Write,Edit,Bash,Glob,Grep" in command
+        assert command[command.index("--permission-mode") + 1] == "acceptEdits"
+        assert command[command.index("--allowedTools") + 1] == (
+            "Read,Write,Edit,Bash,Glob,Grep"
+        )
         assert "--bare" not in command
         assert cwd == str(tmp_path)
         policy = tmp_path / "policy.py"
@@ -170,3 +174,32 @@ def test_runtime_allows_pil_and_rejects_a_fit_the_policy_cannot_run():
         )
     with pytest.raises(PolicyRejected, match="policy.py"):
         load_fit("import numpy\n", "class Policy:\n    pass\n")
+
+
+def test_fit_may_read_the_workspace_and_the_policy_may_not():
+    load_fit(
+        "import os\nfrom policy import Policy\n\n"
+        "def read():\n    return open('manifest.json')\n",
+        "class Policy:\n    pass\n",
+    )
+    with pytest.raises(PolicyRejected, match="import os"):
+        load_policy("import os\n\nclass Policy:\n    pass\n")
+    with pytest.raises(PolicyRejected, match="open"):
+        load_policy("class Policy:\n    def reset(self):\n        open('x')\n")
+    with pytest.raises(PolicyRejected, match="import os"):
+        load_fit("from policy import Policy\n", "import os\nclass Policy:\n    pass\n")
+    with pytest.raises(PolicyRejected, match="socket"):
+        load_fit(
+            "from policy import Policy\nimport socket\n",
+            "class Policy:\n    pass\n",
+        )
+
+
+def test_policy_reads_injected_parameters():
+    source = (
+        "class Policy:\n"
+        "    def __init__(self):\n"
+        "        self.value = PARAMETERS['gain']\n"
+    )
+    policy = load_policy(source, '{"gain": 3}')
+    assert policy.value == 3
