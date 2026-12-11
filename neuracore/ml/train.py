@@ -311,6 +311,7 @@ def assert_valid_batch_size(
         input_data_types=extract_data_types(input_cross_embodiment_description),
         output_data_types=extract_data_types(output_cross_embodiment_description),
         output_prediction_horizon=cfg.output_prediction_horizon,
+        frequency=cfg.frequency,
     )
     model_factory = partial(
         _create_model_for_batch_validation, cfg, model_init_description
@@ -372,6 +373,7 @@ def determine_optimal_batch_size(
         input_data_types=extract_data_types(input_cross_embodiment_description),
         output_data_types=extract_data_types(output_cross_embodiment_description),
         output_prediction_horizon=cfg.output_prediction_horizon,
+        frequency=cfg.frequency,
     )
     model_factory = partial(
         _create_model_for_batch_validation, cfg, model_init_description
@@ -594,6 +596,7 @@ def run_training(
             input_data_types=input_data_types,
             output_data_types=output_data_types,
             output_prediction_horizon=cfg.output_prediction_horizon,
+            frequency=cfg.frequency,
         )
 
         model, algorithm_config = get_model_and_algorithm_config(
