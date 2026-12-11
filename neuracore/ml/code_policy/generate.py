@@ -112,9 +112,16 @@ def _prompt(
         "A line with held_out true is not for fitting constants.",
         "Plan with the stage and the history in reset, predict, and",
         "on_action_issued.",
-        "Import only math, json, collections, statistics, functools, itertools,",
-        "numpy, PIL, and scipy. No network and no neural network.",
-        "Do not open files. Images arrive in the observation.",
+        "policy.py may import only math, json, collections, statistics,",
+        "functools, itertools, numpy, PIL, and scipy.",
+        "No network and no neural network.",
+        "policy.py reads fitted constants from the global PARAMETERS.",
+        "Do not import os in policy.py and do not call open.",
+        "Images for predict arrive in observation['images'].",
+        "fit.py may import os and open manifest.json,",
+        "recordings/{id}/steps.jsonl, and",
+        "recordings/{id}/rgb/{camera}/{frame}.jpg.",
+        'Run that reading from if __name__ == "__main__".',
         "fit.py imports its feature functions from policy.py.",
         "Define class Policy with reset(), predict(observation, horizon), and",
         "on_action_issued(action).",
@@ -472,9 +479,9 @@ def _accept(
     images: dict | None,
 ) -> tuple[float, list[PolicyRollout], PolicyBundle]:
     ready = _require_bundle(bundle)
-    load_fit(ready.fit_source, ready.policy_source)
+    load_fit(ready.fit_source, ready.policy_source, ready.parameters)
     report = _require_checks(ready.fit_report)
-    policy = load_policy(ready.policy_source)
+    policy = load_policy(ready.policy_source, ready.parameters)
     error = _score(policy, recordings, output_types, horizon, images)
     if error == float("inf"):
         raise PolicyRejected("The program's actions did not match the output sensors.")
