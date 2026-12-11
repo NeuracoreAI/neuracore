@@ -26,7 +26,11 @@ from typing import Any
 from urllib.parse import urlsplit
 from urllib.request import urlopen
 
-from neuracore.ml.code_policy.clients import CLI_BRIDGE_HEADER, run_claude_cli
+from neuracore.ml.code_policy.clients import (
+    CLI_BRIDGE_HEADER,
+    PolicyBundle,
+    run_claude_cli,
+)
 
 _COMPLETE_LIMIT = 16 * 1024 * 1024
 _PROXY_LIMIT = 32 * 1024 * 1024
@@ -191,7 +195,12 @@ def build_handler(token: str, upstream: str) -> type[BaseHTTPRequestHandler]:
                     if isinstance(workspace_id, str) and workspace_id:
                         extract = _extract_workspace(workspace_id)
                     with _cli_lock:
-                        outcome["text"] = run_claude_cli(model, prompt, extract or None)
+                        result = run_claude_cli(model, prompt, extract or None)
+                    if isinstance(result, PolicyBundle):
+                        outcome["text"] = result.policy_source
+                        outcome["files"] = json.dumps(result.files())
+                    else:
+                        outcome["text"] = result
                 except Exception as error:
                     outcome["error"] = str(error)[:500]
                 finally:
@@ -210,6 +219,8 @@ def build_handler(token: str, upstream: str) -> type[BaseHTTPRequestHandler]:
                     payload = {"error": outcome["error"]}
                 else:
                     payload = {"text": outcome.get("text", "")}
+                    if outcome.get("files"):
+                        payload["files"] = json.loads(outcome["files"])
                 self._write_chunk(_json_bytes(payload))
                 self._end_chunks()
             except (BrokenPipeError, ConnectionResetError):

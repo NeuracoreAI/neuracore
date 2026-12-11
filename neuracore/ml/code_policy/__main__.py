@@ -190,6 +190,10 @@ def main() -> None:
             "status": status.value,
             "error": result.error,
             "policy_source": result.policy_source,
+            "fit_source": result.fit_source,
+            "parameters": result.parameters,
+            "fit_report": result.fit_report,
+            "readme": result.readme,
             "selected_candidate": result.selected_candidate,
             "candidates": [candidate.model_dump() for candidate in result.candidates],
             "rollouts": [

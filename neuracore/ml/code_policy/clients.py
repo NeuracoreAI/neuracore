@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import urllib.error
 import urllib.request
+from dataclasses import dataclass
 from typing import Protocol
 
 from neuracore_types import CodePolicyProvider
@@ -24,23 +25,57 @@ _CLI_SYSTEM_PROMPT = (
 _CLI_WORKSPACE_PROMPT = (
     "You are in a demonstration directory. Work only in this directory. "
     "Do not read memory, earlier sessions, or the network. "
-    "Write policy.py. It defines class Policy with reset(), "
-    "predict(observation, horizon), and on_action_issued(action)."
+    "Write policy.py, fit.py, parameters.json, fit_report.json, and README.md. "
+    "policy.py defines class Policy with reset(), predict(observation, horizon), "
+    "and on_action_issued(action). "
+    "Bash may import only math, json, collections, statistics, functools, "
+    "itertools, numpy, PIL, and scipy."
 )
+_BUNDLE_FILES = ("fit.py", "parameters.json", "fit_report.json", "README.md")
+
+
+@dataclass
+class PolicyBundle:
+    """The files one agent session writes.
+
+    Attributes:
+        policy_source: The program that runs at prediction time.
+        fit_source: The script that fits constants by importing the policy.
+        parameters: Fitted constants as JSON text.
+        fit_report: The seven checks as JSON text.
+        readme: The English account of goals, features, and limits.
+    """
+
+    policy_source: str
+    fit_source: str = ""
+    parameters: str = ""
+    fit_report: str = ""
+    readme: str = ""
+
+    def files(self) -> dict[str, str]:
+        """Return the bundle files other than the policy itself."""
+        return {
+            "fit.py": self.fit_source,
+            "parameters.json": self.parameters,
+            "fit_report.json": self.fit_report,
+            "README.md": self.readme,
+        }
+
+
 _CLI_TOOLS = "Read,Write,Edit,Bash,Glob,Grep"
 
 
 class ModelClient(Protocol):
     """Something that turns a prompt into a model reply."""
 
-    def complete(self, prompt: str) -> str:
+    def complete(self, prompt: str) -> str | PolicyBundle:
         """Return the model's reply.
 
         Args:
             prompt: The instruction and the demonstration summary.
 
         Returns:
-            The reply text.
+            The policy text, or the bundle when the agent wrote files.
         """
         ...
 
@@ -60,21 +95,24 @@ class CodingAgentClient:
         self._model = model
         self._api_key = api_key
 
-    def complete(self, prompt: str) -> str:
+    def complete(self, prompt: str) -> PolicyBundle:
         """Ask the configured model to write a policy.
 
         Args:
             prompt: The instruction and the demonstration summary.
 
         Returns:
-            The reply text.
+            The reply, kept as the policy text. A key-based model has no
+            directory to write the other bundle files.
 
         Raises:
             RuntimeError: The provider rejected the request.
         """
         if self._provider is CodePolicyProvider.ANTHROPIC:
-            return self._anthropic(prompt)
-        return self._openai(prompt)
+            text = self._anthropic(prompt)
+        else:
+            text = self._openai(prompt)
+        return PolicyBundle(policy_source=text)
 
     def _anthropic(self, prompt: str) -> str:
         payload = {
@@ -119,7 +157,29 @@ class CodingAgentClient:
             raise RuntimeError(f"The coding agent request failed: {error}") from error
 
 
-def run_claude_cli(model: str, prompt: str, workspace: str | None = None) -> str:
+def _read_bundle(workspace: str) -> PolicyBundle:
+    files = {}
+    for name in ("policy.py", *_BUNDLE_FILES):
+        path = os.path.join(workspace, name)
+        try:
+            with open(path, encoding="utf-8") as handle:
+                files[name] = handle.read()
+        except OSError as error:
+            raise RuntimeError(f"The claude CLI did not write {name}.") from error
+        if not files[name].strip():
+            raise RuntimeError(f"The claude CLI did not write {name}.")
+    return PolicyBundle(
+        policy_source=files["policy.py"],
+        fit_source=files["fit.py"],
+        parameters=files["parameters.json"],
+        fit_report=files["fit_report.json"],
+        readme=files["README.md"],
+    )
+
+
+def run_claude_cli(
+    model: str, prompt: str, workspace: str | None = None
+) -> str | PolicyBundle:
     """Send one prompt to ``claude -p`` and return the program it wrote.
 
     Without a workspace, tools are disabled and the reply is the stdout. With a
@@ -133,7 +193,7 @@ def run_claude_cli(model: str, prompt: str, workspace: str | None = None) -> str
         workspace: Directory of demonstrations. Empty answers from the prompt.
 
     Returns:
-        The program text.
+        The program text, or the bundle when a workspace was given.
 
     Raises:
         RuntimeError: The CLI is missing, it exits with an error, or it does
@@ -173,15 +233,7 @@ def run_claude_cli(model: str, prompt: str, workspace: str | None = None) -> str
         raise RuntimeError(f"The claude CLI failed: {detail}")
     if not workspace:
         return completed.stdout.strip()
-    policy = os.path.join(workspace, "policy.py")
-    try:
-        with open(policy, encoding="utf-8") as handle:
-            text = handle.read()
-    except OSError as error:
-        raise RuntimeError("The claude CLI did not write policy.py.") from error
-    if not text.strip():
-        raise RuntimeError("The claude CLI did not write policy.py.")
-    return text
+    return _read_bundle(workspace)
 
 
 class ClaudeCliClient:
@@ -215,23 +267,26 @@ class ClaudeCliClient:
         """
         self._workspace_id = workspace_id
 
-    def complete(self, prompt: str) -> str:
-        """Send one prompt to the CLI and return the text reply.
+    def complete(self, prompt: str) -> PolicyBundle:
+        """Send one prompt to the CLI and return the bundle it wrote.
 
         Args:
             prompt: The instruction and the demonstration summary.
 
         Returns:
-            The reply text.
+            The policy and, when a workspace was uploaded, the other files.
 
         Raises:
             RuntimeError: The CLI or the bridge rejected the request.
         """
         if self._bridge_url:
             return self._complete_remote(prompt)
-        return run_claude_cli(self._model, prompt)
+        result = run_claude_cli(self._model, prompt)
+        if isinstance(result, PolicyBundle):
+            return result
+        return PolicyBundle(policy_source=result)
 
-    def _complete_remote(self, prompt: str) -> str:
+    def _complete_remote(self, prompt: str) -> PolicyBundle:
         if not self._bridge_token:
             raise RuntimeError("The Claude bridge token is missing.")
         payload = {"model": self._model, "prompt": prompt}
@@ -264,4 +319,18 @@ class ClaudeCliClient:
         text = body.get("text", "") if isinstance(body, dict) else ""
         if not isinstance(text, str) or not text.strip():
             raise RuntimeError("The Claude bridge returned an empty reply.")
-        return text.strip()
+        files = body.get("files", {}) if isinstance(body, dict) else {}
+        if not isinstance(files, dict):
+            files = {}
+
+        def _file(name: str) -> str:
+            value = files.get(name, "")
+            return value if isinstance(value, str) else ""
+
+        return PolicyBundle(
+            policy_source=text.strip(),
+            fit_source=_file("fit.py"),
+            parameters=_file("parameters.json"),
+            fit_report=_file("fit_report.json"),
+            readme=_file("README.md"),
+        )

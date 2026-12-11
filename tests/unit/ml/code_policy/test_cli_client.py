@@ -32,10 +32,8 @@ def test_cli_client_returns_stdout(monkeypatch):
     )
     monkeypatch.setattr("neuracore.ml.code_policy.clients.subprocess.run", fake_run)
 
-    assert (
-        ClaudeCliClient("sonnet").complete("write a policy")
-        == "class Policy:\n    pass"
-    )
+    bundle = ClaudeCliClient("sonnet").complete("write a policy")
+    assert bundle.policy_source == "class Policy:\n    pass"
 
 
 def test_cli_client_reports_a_missing_binary(monkeypatch):
@@ -77,12 +75,10 @@ def test_cli_client_calls_the_bridge_instead_of_the_local_binary(monkeypatch):
         lambda name: (_ for _ in ()).throw(AssertionError("local CLI")),
     )
 
-    assert (
-        ClaudeCliClient("sonnet", "https://tunnel.example", "bridge-token").complete(
-            "write a policy"
-        )
-        == "class Policy:\n    pass"
-    )
+    bundle = ClaudeCliClient(
+        "sonnet", "https://tunnel.example", "bridge-token"
+    ).complete("write a policy")
+    assert bundle.policy_source == "class Policy:\n    pass"
 
 
 class _Upstream(BaseHTTPRequestHandler):
