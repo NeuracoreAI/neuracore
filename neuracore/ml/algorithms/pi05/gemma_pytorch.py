@@ -291,29 +291,6 @@ class PaliGemmaWithExpertModel(nn.Module):
         self.gemma_expert = GemmaForCausalLM(config=action_expert_config_gemma)
         self.gemma_expert.model.embed_tokens = None
         self.to_bfloat16_for_selected_params(precision)
-        self._freeze_parameters_outside_the_loss()
-
-    def _freeze_parameters_outside_the_loss(self) -> None:
-        """Stop training the weights that never contribute to the loss.
-
-        The action expert reads only the keys and values of each VLM layer.
-        In the last VLM layer, the prefix's attention output projection, MLP
-        and post-attention norm, and then the VLM's final norm, produce an
-        output that nothing reads. The expert's ``lm_head`` is never called,
-        because actions come out through ``action_out_proj``. These weights get
-        no gradient, which makes multi-GPU (DDP) training fail, so they are
-        frozen. They stay in the model so pretrained checkpoints still load.
-        """
-        language_model = self.paligemma.model.language_model
-        last_layer = language_model.layers[-1]
-        for module in (
-            last_layer.self_attn.o_proj,
-            last_layer.mlp,
-            last_layer.post_attention_layernorm,
-            language_model.norm,
-            self.gemma_expert.lm_head,
-        ):
-            module.requires_grad_(False)
 
     def to_bfloat16_for_selected_params(
         self, precision: Literal["bfloat16", "float32"] = "bfloat16"
