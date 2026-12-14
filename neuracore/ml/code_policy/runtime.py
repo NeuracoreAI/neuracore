@@ -13,6 +13,7 @@ from typing import Any
 _ALLOWED_MODULES = frozenset({
     "math",
     "json",
+    "re",
     "collections",
     "statistics",
     "functools",
