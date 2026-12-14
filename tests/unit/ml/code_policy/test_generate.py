@@ -1,7 +1,10 @@
 """A stub program's predictions are the rollout JSON the playback console reads."""
 
+import base64
+import io
 import json
 
+import numpy as np
 from neuracore_types import (
     CodePolicyEpisodes,
     CodePolicyFrame,
@@ -9,9 +12,15 @@ from neuracore_types import (
     DataType,
     PolicyRollout,
 )
+from PIL import Image
 
 from neuracore.ml.code_policy.clients import PolicyBundle
-from neuracore.ml.code_policy.generate import _prompt, _score_recording, generate
+from neuracore.ml.code_policy.generate import (
+    _prompt,
+    _rollout,
+    _score_recording,
+    generate,
+)
 
 _CHECKS = {
     name: {"passed": True, "note": "ok"}
@@ -141,7 +150,84 @@ def test_scoring_issues_the_recorded_command():
     )
 
     assert error == 2.5
-    assert policy.issued == [{"JOINT_POSITIONS": {"joint": [[1.0]]}}]
+    assert policy.issued == [
+        {"JOINT_POSITIONS": {"joint": [[1.0]]}},
+        {"JOINT_POSITIONS": {"joint": [[2.0]]}},
+    ]
+
+
+def test_rollout_predicts_once_per_action_window():
+    frames = [
+        CodePolicyFrame(
+            frame=index,
+            inputs={"JOINT_POSITIONS": {"joint": [float(index)]}},
+            outputs={
+                "JOINT_POSITIONS": {"joint": [[float(index)], [float(index + 1)]]}
+            },
+        )
+        for index in range(5)
+    ]
+    recording = CodePolicyRecording(
+        recording_id="rec",
+        recording_name="demo",
+        robot_id="robot",
+        frames=frames,
+    )
+
+    class Counter:
+        def __init__(self) -> None:
+            self.seen: list[float] = []
+
+        def predict(self, observation: dict, horizon: int) -> dict:
+            del horizon
+            self.seen.append(observation["inputs"]["JOINT_POSITIONS"]["joint"][0])
+            return {"JOINT_POSITIONS": {"joint": [[0.0], [0.0]]}}
+
+    policy = Counter()
+    rollouts, pictures = _rollout(policy, recording, ["JOINT_POSITIONS"], 2)
+
+    assert [rollout.frame for rollout in rollouts] == [0, 2, 4]
+    assert pictures == []
+    assert policy.seen == [0.0, 2.0, 4.0]
+
+
+def test_rollout_saves_the_rgb_frame_it_saw():
+    image = np.zeros((8, 8, 3), dtype=np.uint8)
+    image[:, :] = (12, 34, 56)
+    frames = [
+        CodePolicyFrame(
+            frame=index,
+            inputs={"JOINT_POSITIONS": {"joint": [float(index)]}},
+            outputs={
+                "JOINT_POSITIONS": {"joint": [[float(index)], [float(index + 1)]]}
+            },
+        )
+        for index in range(4)
+    ]
+    recording = CodePolicyRecording(
+        recording_id="rec",
+        recording_name="demo",
+        robot_id="robot",
+        frames=frames,
+    )
+
+    class Repeat:
+        def predict(self, observation: dict, horizon: int) -> dict:
+            del observation, horizon
+            return {"JOINT_POSITIONS": {"joint": [[0.0], [0.0]]}}
+
+    _, pictures = _rollout(
+        Repeat(),
+        recording,
+        ["JOINT_POSITIONS"],
+        2,
+        images={"rec": {0: {"cam": image}}},
+    )
+
+    assert [(picture.frame, picture.camera) for picture in pictures] == [(0, "cam")]
+    restored = Image.open(io.BytesIO(base64.b64decode(pictures[0].jpeg)))
+    assert restored.size == (8, 8)
+    assert restored.mode == "RGB"
 
 
 def test_scoring_passes_the_synced_image():
