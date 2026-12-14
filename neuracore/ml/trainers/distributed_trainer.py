@@ -51,6 +51,10 @@ CHECK_MEMORY_INTERVAL = 100
 # sample.
 SECONDS_PER_EPOCH_EMA_ALPHA = 0.3
 
+# Cap on how many parameter names the unused-parameter check lists, so a model
+# with a large dead submodule does not flood the log.
+MAX_UNUSED_PARAMETERS_SHOWN = 20
+
 
 class NestedModule(nn.Module):
     """A special case to allow NeuracoreModel to be used in DDP."""
@@ -202,6 +206,7 @@ class DistributedTrainer:
         self.global_val_step = 0
         self._seconds_per_epoch_ema: float | None = None
         self._seconds_per_checkpoint_ema: float | None = None
+        self._checked_parameters_receive_gradients = False
 
         num_training_steps = self.num_epochs * len(self.train_loader)
         self.optimizers = model.configure_optimizers()
@@ -261,6 +266,10 @@ class DistributedTrainer:
 
             # Backward pass
             loss.backward()
+
+            if not self._checked_parameters_receive_gradients:
+                self._check_parameters_receive_gradients()
+                self._checked_parameters_receive_gradients = True
 
             # Clip gradients if configured
             if self.clip_grad_norm:
@@ -705,6 +714,48 @@ class DistributedTrainer:
         self.global_val_step = checkpoint.get("global_val_step", 0)
 
         return checkpoint
+
+    def _check_parameters_receive_gradients(self) -> None:
+        """Check that every trainable parameter got a gradient.
+
+        Call this once, after the first backward pass. DDP is built with
+        ``find_unused_parameters=False``, so a trainable parameter that does
+        not contribute to the loss makes the next step fail with a confusing
+        "Expected to have finished reduction" error. That error names
+        parameters by index only. This check names them and fails on the first
+        step. Without DDP the parameters are harmless but never train, so it
+        only warns.
+
+        Raises:
+            RuntimeError: If the model is wrapped in DDP and some trainable
+                parameters received no gradient.
+        """
+        model = self.get_model_without_ddp()
+        missing = [
+            name
+            for name, param in model.named_parameters()
+            if param.requires_grad and param.grad is None
+        ]
+        if not missing:
+            return
+
+        shown = missing[:MAX_UNUSED_PARAMETERS_SHOWN]
+        listed = "\n".join(f"  - {name}" for name in shown)
+        if len(missing) > len(shown):
+            listed += f"\n  ... and {len(missing) - len(shown)} more"
+        message = (
+            f"{len(missing)} trainable parameter(s) received no gradient on the "
+            f"first training step:\n{listed}\n"
+            "They do not contribute to the loss. Set requires_grad=False on "
+            "them or remove them from the model."
+        )
+        uses_ddp = isinstance(self.model, DDP)
+        if uses_ddp:
+            raise RuntimeError(
+                f"{message} Multi-GPU (DDP) training cannot run with them."
+            )
+        if self.rank == 0:
+            logger.warning(f"{message} Multi-GPU (DDP) training would fail.")
 
     def _log_gradients(self, step: int) -> None:
         """Log gradient histograms for model parameters.

@@ -12,3 +12,5 @@ Example: "This release adds support for multi-GPU training and improves streamin
 <!-- Append your summary here -->
 
 Training can now learn a done flag on datasets that never logged one. Set `synthesize_done_tail_s` (for example `0.5`) and each episode is extended after synchronization by that many seconds of its last frame, labelled done. The last real frame is labelled done too, and every earlier frame not done. The setting is ignored, with a warning, when the dataset already logs DONE, and the run fails before fetching data if the algorithm cannot output DONE.
+
+Multi-GPU training now fails on the first step, with a readable error, when an algorithm has trainable parameters that do not contribute to the loss. The error names those parameters. Before, DDP failed on the second step with "Expected to have finished reduction in the prior iteration" and listed the parameters by index only. Single-GPU runs log the same list as a warning and keep training. To fix it, set `requires_grad=False` on those parameters or remove them from the model.
