@@ -165,8 +165,11 @@ def test_one_recording_holds_out_the_last_fifth(tmp_path: Path):
 
 
 def test_runtime_allows_pil_and_rejects_a_fit_the_policy_cannot_run():
-    load_policy("import PIL\nimport scipy\n\nclass Policy:\n    pass\n")
-    load_fit("from policy import Policy\n", "class Policy:\n    pass\n")
+    load_policy("import PIL\nimport scipy\nimport re\n\nclass Policy:\n    pass\n")
+    load_fit(
+        "import re\nfrom policy import Policy\n",
+        "class Policy:\n    pass\n",
+    )
     with pytest.raises(PolicyRejected, match="cv2"):
         load_fit(
             "from policy import Policy\nimport cv2\n",

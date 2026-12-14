@@ -112,7 +112,7 @@ def _prompt(
         "A line with held_out true is not for fitting constants.",
         "Plan with the stage and the history in reset, predict, and",
         "on_action_issued.",
-        "policy.py may import only math, json, collections, statistics,",
+        "policy.py may import only math, json, re, collections, statistics,",
         "functools, itertools, copy, dataclasses, enum, numpy, PIL, and scipy.",
         "No network and no neural network.",
         "policy.py reads fitted constants from the global PARAMETERS.",
