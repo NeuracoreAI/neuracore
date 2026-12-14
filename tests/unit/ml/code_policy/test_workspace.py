@@ -246,3 +246,14 @@ def test_policy_reads_injected_parameters():
     )
     policy = load_policy(source, '{"gain": 3}')
     assert policy.value == 3
+
+
+def test_a_default_assignment_does_not_replace_fitted_constants():
+    source = (
+        "PARAMETERS = {'gain': 0}\n"
+        "class Policy:\n"
+        "    def __init__(self):\n"
+        "        self.value = PARAMETERS['gain']\n"
+    )
+    policy = load_policy(source, '{"gain": 3}')
+    assert policy.value == 3

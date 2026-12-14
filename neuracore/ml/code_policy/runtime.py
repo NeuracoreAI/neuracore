@@ -135,6 +135,7 @@ def _builtins() -> dict[str, Any]:
         "sum",
         "tuple",
         "zip",
+        "slice",
         "iter",
         "next",
         "reversed",
@@ -307,6 +308,8 @@ def _policy_module(policy_source: str, parameters: Any) -> types.ModuleType:
         "PARAMETERS": parameters,
     }
     exec(policy_source, namespace, namespace)  # noqa: S102
+    # A default assignment while the module loads must not discard the fit.
+    namespace["PARAMETERS"] = parameters
     module = types.ModuleType("policy")
     module.__dict__.update(namespace)
     return module
@@ -373,8 +376,9 @@ def load_fit(
 def load_policy(source: str, parameters: str | Any | None = None) -> Any:
     """Execute a candidate and return an instance of its Policy.
 
-    ``parameters.json`` is the global ``PARAMETERS`` inside the program. The
-    policy reads that name. It does not open the file.
+    ``parameters.json`` is the global ``PARAMETERS`` inside the program, after
+    the program has loaded. A default assignment in the program does not
+    replace it. The policy reads that name. It does not open the file.
 
     Args:
         source: The program.
@@ -401,6 +405,7 @@ def load_policy(source: str, parameters: str | Any | None = None) -> Any:
         exec(source, namespace, namespace)  # noqa: S102
     except Exception as error:
         raise PolicyRejected(f"The program failed to load: {error}") from error
+    namespace["PARAMETERS"] = constants
     policy_type = namespace.get("Policy")
     if policy_type is None:
         raise PolicyRejected("The program does not define Policy.")
