@@ -3,6 +3,7 @@
 import logging
 import os
 import time
+from datetime import timedelta
 from functools import partial
 from pathlib import Path
 from typing import cast
@@ -761,12 +762,16 @@ class DistributedTrainer:
             )
 
 
-def setup_distributed(rank: int, world_size: int) -> None:
+def setup_distributed(
+    rank: int, world_size: int, timeout: timedelta | None = None
+) -> None:
     """Initialize the distributed process group.
 
     Args:
         rank: Rank of this process
         world_size: Total number of processes
+        timeout: How long a process waits for the others in a collective
+            operation, or None for the PyTorch default.
     """
     os.environ["MASTER_ADDR"] = "localhost"
     os.environ["MASTER_PORT"] = "12355"
@@ -775,7 +780,9 @@ def setup_distributed(rank: int, world_size: int) -> None:
     torch.cuda.set_device(rank)
 
     # Initialize process group
-    dist.init_process_group(backend="nccl", rank=rank, world_size=world_size)
+    dist.init_process_group(
+        backend="nccl", rank=rank, world_size=world_size, timeout=timeout
+    )
     logger.info(f"Initialized process group for rank {rank}/{world_size}")
 
 

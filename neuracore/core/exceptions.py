@@ -92,6 +92,12 @@ class TrainingRunError(Exception):
     pass
 
 
+class ComputeLicenceError(Exception):
+    """Raised when every compute licence of the organization is in use."""
+
+    pass
+
+
 class RobotMismatchError(ValueError):
     """Raised when inference robot_id is not in the model's training spec."""
 

@@ -26,6 +26,7 @@ from neuracore_types import (
     GPUType,
     JointDataStats,
     ModelInitDescription,
+    SynchronizationDetails,
 )
 from omegaconf import DictConfig, OmegaConf
 
@@ -35,8 +36,10 @@ from neuracore.ml import BatchedTrainingOutputs, NeuracoreModel
 from neuracore.ml.datasets.pytorch_synchronized_dataset import (
     PytorchSynchronizedDataset,
 )
+from neuracore.ml.logging.local_training_run_logger import LocalTrainingRunLogger
 from neuracore.ml.train import (
     DEFAULT_OPEN_FILE_LIMIT,
+    LOCAL_TRAINING_RUN_PROCESS_GROUP_TIMEOUT,
     _main,
     _raise_open_file_limit,
     _resolve_recording_cache_dir,
@@ -530,6 +533,7 @@ def mock_cfg_batch_size(temp_output_dir):
 def mock_cfg_training(temp_output_dir) -> DictConfig:
     return OmegaConf.create({
         "algorithm_id": "test-algorithm-id",
+        "dataset_id": "test-dataset-id",
         "local_output_dir": str(temp_output_dir),
         "seed": 42,
         "validation_split": 0.2,
@@ -576,6 +580,9 @@ def mock_dataset(
     }
     dataset.__len__ = Mock(return_value=100)
     dataset.collate_fn = lambda x: x
+    dataset.synchronized_dataset = Mock(
+        synchronization_details=SynchronizationDetails(frequency=30)
+    )
     return dataset
 
 
@@ -1696,6 +1703,38 @@ class TestRunTraining:
         setup.mock_cloud_logger.assert_called_once_with(training_id="test-training-id")
         setup.mock_trainer.train.assert_called_once()
 
+    def test_run_training_records_the_local_run_as_a_training_job(
+        self,
+        mock_cfg_training,
+        mock_dataset,
+        model_init_description,
+        mock_model_class,
+        monkeypatch,
+    ):
+        local_training_run_client = Mock()
+        monkeypatch.setattr(
+            "neuracore.ml.train.LocalTrainingRunClient", local_training_run_client
+        )
+        setup = RunTrainingTestSetup(
+            monkeypatch, model_init_description, mock_model_class
+        )
+        setup.setup_mocks()
+
+        setup.call_run_training(mock_cfg_training, mock_dataset)
+
+        training_logger = setup.mock_trainer_class.call_args.kwargs["training_logger"]
+        assert isinstance(training_logger, LocalTrainingRunLogger)
+        setup.mock_tensorboard_logger.assert_called_once()
+        request = local_training_run_client.call_args.args[0]
+        assert request.dataset_id == "test-dataset-id"
+        assert request.algorithm_id == "test-algorithm-id"
+        assert request.name == Path(mock_cfg_training.local_output_dir).name
+        assert request.algorithm_config["epochs"] == mock_cfg_training.epochs
+        assert request.algorithm_config["validation_rollout_points"] == 0
+        assert request.synchronization_details == (
+            mock_dataset.synchronized_dataset.synchronization_details
+        )
+
     def test_run_training_resumes_from_checkpoint_with_correct_epoch(
         self,
         mock_cfg_training,
@@ -1868,6 +1907,10 @@ class TestRunTraining:
         setup.mock_trainer.train.assert_not_called()
         setup.mock_cleanup.assert_called_once()
 
+    @pytest.mark.parametrize(
+        ("training_id", "timeout"),
+        [(None, LOCAL_TRAINING_RUN_PROCESS_GROUP_TIMEOUT), ("test-training-id", None)],
+    )
     def test_run_training_sets_up_distributed_training_when_world_size_greater_than_one(
         self,
         mock_cfg_training,
@@ -1875,19 +1918,25 @@ class TestRunTraining:
         model_init_description,
         mock_model_class,
         monkeypatch,
+        training_id,
+        timeout,
     ):
+        mock_cfg_training.training_id = training_id
         setup = RunTrainingTestSetup(
             monkeypatch,
             model_init_description,
             mock_model_class,
             world_size=2,
             rank=1,
+            use_cloud_logger=training_id is not None,
         )
         setup.setup_mocks()
 
         setup.call_run_training(mock_cfg_training, mock_dataset)
 
-        setup.mock_setup.assert_called_once_with(setup.rank, setup.world_size)
+        setup.mock_setup.assert_called_once_with(
+            setup.rank, setup.world_size, timeout=timeout
+        )
         setup.mock_cleanup.assert_called_once()
         setup.mock_login.assert_called_once()
 

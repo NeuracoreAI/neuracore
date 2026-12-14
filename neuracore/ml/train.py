@@ -8,6 +8,7 @@ import os
 import sys
 import time
 import traceback
+from datetime import timedelta
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -23,7 +24,9 @@ import torch.multiprocessing as mp
 from neuracore_types import (
     CrossEmbodimentDescription,
     CrossEmbodimentUnion,
+    LocalTrainingJobRequest,
     ModelInitDescription,
+    SynchronizationDetails,
     TrainingJobStatus,
     TrainingPhaseProgress,
     TrainingProgress,
@@ -49,6 +52,10 @@ from neuracore.ml.datasets.pytorch_synchronized_dataset import (
 from neuracore.ml.logging.cloud_log_streamer import CloudLogStreamer
 from neuracore.ml.logging.cloud_training_logger import CloudTrainingLogger
 from neuracore.ml.logging.json_line_formatter import JsonLineLogFormatter
+from neuracore.ml.logging.local_training_run_logger import (
+    LocalTrainingRunClient,
+    LocalTrainingRunLogger,
+)
 from neuracore.ml.logging.stream_handlers import build_stream_handlers
 from neuracore.ml.logging.training_logger import TrainingLogger
 from neuracore.ml.preprocessing.base import PreprocessingConfiguration
@@ -83,6 +90,9 @@ os.environ["PJRT_DEVICE"] = "GPU"
 logger = logging.getLogger(__name__)
 
 MAX_AUTOTUNE_SAMPLE_CANDIDATES = 1000
+# A local run pauses on GPU 0 while the Neuracore server cannot be reached, and
+# the other GPU processes wait for it this long before the run fails.
+LOCAL_TRAINING_RUN_PROCESS_GROUP_TIMEOUT = timedelta(hours=1)
 DEFAULT_OPEN_FILE_LIMIT = 10240
 
 
@@ -140,6 +150,30 @@ def _serialize_cross_embodiment_union(
             key = data_type.name if hasattr(data_type, "name") else str(data_type)
             serializable[robot_id][key] = list(names)
     return serializable
+
+
+def _local_training_job_request(
+    cfg: DictConfig,
+    algorithm_config: dict[str, Any],
+    synchronization_details: SynchronizationDetails,
+    input_cross_embodiment_description: CrossEmbodimentDescription,
+    output_cross_embodiment_description: CrossEmbodimentDescription,
+) -> LocalTrainingJobRequest:
+    """Build the request that records a local run as a training job."""
+    return LocalTrainingJobRequest(
+        dataset_id=cfg.dataset_id,
+        name=Path(cfg.local_output_dir).name,
+        algorithm_id=cfg.algorithm_id,
+        # A local run uploads no rollouts, so the web app shows them as off.
+        algorithm_config={
+            **algorithm_config,
+            "epochs": cfg.epochs,
+            "validation_rollout_points": 0,
+        },
+        synchronization_details=synchronization_details,
+        input_cross_embodiment_description=input_cross_embodiment_description,
+        output_cross_embodiment_description=output_cross_embodiment_description,
+    )
 
 
 def _save_local_training_metadata(
@@ -486,7 +520,12 @@ def run_training(
     # Setup for distributed training
     if world_size > 1:
         nc.login()  # Ensure Neuracore is logged in on this process
-        setup_distributed(rank, world_size)
+        is_local_run = getattr(cfg, "training_id", None) is None
+        setup_distributed(
+            rank,
+            world_size,
+            timeout=LOCAL_TRAINING_RUN_PROCESS_GROUP_TIMEOUT if is_local_run else None,
+        )
 
     # Setup logging (different file per process)
     setup_logging(cfg.local_output_dir, rank)
@@ -625,8 +664,19 @@ def run_training(
                 TensorboardTrainingLogger,
             )
 
-            training_logger = TensorboardTrainingLogger(
-                log_dir=Path(cfg.local_output_dir) / "tensorboard",
+            training_logger = LocalTrainingRunLogger(
+                tensorboard_logger=TensorboardTrainingLogger(
+                    log_dir=Path(cfg.local_output_dir) / "tensorboard",
+                ),
+                client=LocalTrainingRunClient(
+                    _local_training_job_request(
+                        cfg,
+                        algorithm_config,
+                        dataset.synchronized_dataset.synchronization_details,
+                        input_cross_embodiment_description,
+                        output_cross_embodiment_description,
+                    )
+                ),
             )
         else:
             training_logger = CloudTrainingLogger(
