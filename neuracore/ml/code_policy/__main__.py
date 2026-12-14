@@ -202,6 +202,7 @@ def main() -> None:
             "rollouts": [
                 rollout.model_dump(mode="json") for rollout in result.rollouts
             ],
+            "rollout_images": [image.model_dump() for image in result.rollout_images],
         },
     )
     if status is CodePolicyJobStatus.FAILED:
