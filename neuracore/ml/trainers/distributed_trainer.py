@@ -27,6 +27,10 @@ from neuracore.ml.logging.training_logger import TrainingLogger
 from neuracore.ml.preprocessing.base import PreprocessingConfiguration
 from neuracore.ml.trainers.metric_accumulator import MetricAccumulator
 from neuracore.ml.utils.device_utils import get_default_device
+from neuracore.ml.utils.gradient_checks import (
+    describe_parameters_without_gradients,
+    find_parameters_without_gradients,
+)
 from neuracore.ml.utils.memory_monitor import MemoryMonitor, OutOfMemoryError
 from neuracore.ml.utils.preprocessing import apply_device_preprocessing
 from neuracore.ml.utils.training_storage_handler import TrainingStorageHandler
@@ -50,10 +54,6 @@ CHECK_MEMORY_INTERVAL = 100
 # single epoch is unusually fast or slow. Higher = more weight on the latest
 # sample.
 SECONDS_PER_EPOCH_EMA_ALPHA = 0.3
-
-# Cap on how many parameter names the unused-parameter check lists, so a model
-# with a large dead submodule does not flood the log.
-MAX_UNUSED_PARAMETERS_SHOWN = 20
 
 
 class NestedModule(nn.Module):
@@ -730,32 +730,19 @@ class DistributedTrainer:
             RuntimeError: If the model is wrapped in DDP and some trainable
                 parameters received no gradient.
         """
-        model = self.get_model_without_ddp()
-        missing = [
-            name
-            for name, param in model.named_parameters()
-            if param.requires_grad and param.grad is None
-        ]
+        missing = find_parameters_without_gradients(self.get_model_without_ddp())
         if not missing:
             return
 
-        shown = missing[:MAX_UNUSED_PARAMETERS_SHOWN]
-        listed = "\n".join(f"  - {name}" for name in shown)
-        if len(missing) > len(shown):
-            listed += f"\n  ... and {len(missing) - len(shown)} more"
         message = (
-            f"{len(missing)} trainable parameter(s) received no gradient on the "
-            f"first training step:\n{listed}\n"
-            "They do not contribute to the loss. Set requires_grad=False on "
-            "them or remove them from the model."
+            "On the first training step, "
+            f"{describe_parameters_without_gradients(missing)}"
         )
         uses_ddp = isinstance(self.model, DDP)
         if uses_ddp:
-            raise RuntimeError(
-                f"{message} Multi-GPU (DDP) training cannot run with them."
-            )
+            raise RuntimeError(message)
         if self.rank == 0:
-            logger.warning(f"{message} Multi-GPU (DDP) training would fail.")
+            logger.warning(message)
 
     def _log_gradients(self, step: int) -> None:
         """Log gradient histograms for model parameters.

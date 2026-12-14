@@ -15,11 +15,8 @@ import torch.distributed as dist
 from torch import nn
 from torch.nn.parallel import DistributedDataParallel as DDP
 
-from neuracore.ml.trainers.distributed_trainer import (
-    MAX_UNUSED_PARAMETERS_SHOWN,
-    DistributedTrainer,
-    NestedModule,
-)
+from neuracore.ml.trainers.distributed_trainer import DistributedTrainer, NestedModule
+from neuracore.ml.utils.gradient_checks import MAX_UNUSED_PARAMETERS_SHOWN
 
 
 class _Model(nn.Module):

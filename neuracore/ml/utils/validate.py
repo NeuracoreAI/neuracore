@@ -30,6 +30,10 @@ from neuracore.ml.logging.json_line_formatter import JsonLineLogFormatter
 from neuracore.ml.preprocessing.base import PreprocessingConfiguration
 from neuracore.ml.preprocessing.methods.resize_pad import ResizePad
 from neuracore.ml.utils.device_utils import get_default_device
+from neuracore.ml.utils.gradient_checks import (
+    describe_parameters_without_gradients,
+    find_parameters_without_gradients,
+)
 
 from ..core.ml_types import BatchedTrainingOutputs, BatchedTrainingSamples
 from ..datasets.pytorch_dummy_dataset import MAX_LEN_PER_DATA_TYPE, PytorchDummyDataset
@@ -244,6 +248,13 @@ def run_validation(
 
         # Backward pass
         loss.backward()
+
+        # Every trainable parameter must take part in the loss, or multi-GPU
+        # training fails on its second step.
+        missing = find_parameters_without_gradients(model)
+        if missing:
+            raise ValueError(describe_parameters_without_gradients(missing))
+
         logger.info("Backward pass successful")
         algo_check.successfully_backward_pass = True
 
