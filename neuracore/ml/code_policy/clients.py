@@ -72,6 +72,7 @@ class PolicyBundle:
 
 
 _CLI_TOOLS = "Read,Write,Edit,Bash,Glob,Grep"
+CLI_EFFORTS = frozenset({"low", "medium", "high", "xhigh", "max"})
 
 
 class ModelClient(Protocol):
@@ -92,17 +93,26 @@ class ModelClient(Protocol):
 class CodingAgentClient:
     """Calls Anthropic or OpenAI with the job's key and model id."""
 
-    def __init__(self, provider: CodePolicyProvider, model: str, api_key: str) -> None:
+    def __init__(
+        self,
+        provider: CodePolicyProvider,
+        model: str,
+        api_key: str,
+        effort: str | None = None,
+    ) -> None:
         """Remember which model and key this client calls.
 
         Args:
             provider: Anthropic or OpenAI.
             model: The provider's model id.
             api_key: The key for that provider. It stays on this client.
+            effort: Claude reasoning effort. Empty keeps the model's default.
+                OpenAI ignores it.
         """
         self._provider = provider
         self._model = model
         self._api_key = api_key
+        self._effort = _usable_effort(effort)
 
     def complete(self, prompt: str) -> PolicyBundle:
         """Ask the configured model to write a policy.
@@ -129,6 +139,8 @@ class CodingAgentClient:
             "max_tokens": 8000,
             "messages": [{"role": "user", "content": prompt}],
         }
+        if self._effort:
+            payload["output_config"] = {"effort": self._effort}
         body = self._post(
             "https://api.anthropic.com/v1/messages",
             payload,
@@ -275,8 +287,30 @@ def _read_bundle(workspace: str) -> PolicyBundle:
     )
 
 
+def _usable_effort(effort: str | None) -> str:
+    """Return a Claude effort level, or an empty string for the model default.
+
+    Args:
+        effort: A level such as ``high``, or empty.
+
+    Returns:
+        The level, or ``""`` when the caller left it unset.
+
+    Raises:
+        RuntimeError: The level is not one Claude Code accepts.
+    """
+    if not effort:
+        return ""
+    if effort not in CLI_EFFORTS:
+        raise RuntimeError("The effort level is not usable.")
+    return effort
+
+
 def run_claude_cli(
-    model: str, prompt: str, workspace: str | None = None
+    model: str,
+    prompt: str,
+    workspace: str | None = None,
+    effort: str | None = None,
 ) -> str | PolicyBundle:
     """Send one prompt to ``claude -p`` and return the program it wrote.
 
@@ -290,6 +324,7 @@ def run_claude_cli(
         model: A Claude model id or alias, such as ``sonnet``.
         prompt: The instruction and the demonstration summary.
         workspace: Directory of demonstrations. Empty answers from the prompt.
+        effort: Claude reasoning effort. Empty keeps the model's default.
 
     Returns:
         The program text, or the bundle when a workspace was given. The call
@@ -325,6 +360,9 @@ def run_claude_cli(
         "--model",
         model,
     ])
+    chosen_effort = _usable_effort(effort)
+    if chosen_effort:
+        command.extend(["--effort", chosen_effort])
     completed = subprocess.run(
         command,
         input=prompt,
@@ -356,7 +394,11 @@ class ClaudeCliClient:
     """
 
     def __init__(
-        self, model: str, bridge_url: str = "", bridge_token: str = ""
+        self,
+        model: str,
+        bridge_url: str = "",
+        bridge_token: str = "",
+        effort: str | None = None,
     ) -> None:
         """Remember which Claude model to use, and where the CLI is.
 
@@ -364,10 +406,12 @@ class ClaudeCliClient:
             model: A Claude model id or alias, such as ``sonnet``.
             bridge_url: The bridge that runs the CLI. Empty runs it here.
             bridge_token: The bearer token that bridge expects.
+            effort: Claude reasoning effort. Empty keeps the model's default.
         """
         self._model = model
         self._bridge_url = bridge_url.rstrip("/")
         self._bridge_token = bridge_token
+        self._effort = _usable_effort(effort)
         self._workspace_id = ""
         self._on_output: Callable[[PolicyBundle], None] | None = None
 
@@ -401,7 +445,7 @@ class ClaudeCliClient:
         """
         if self._bridge_url:
             return self._complete_remote(prompt)
-        result = run_claude_cli(self._model, prompt)
+        result = run_claude_cli(self._model, prompt, effort=self._effort or None)
         if isinstance(result, PolicyBundle):
             return result
         return PolicyBundle(policy_source=result)
@@ -410,6 +454,8 @@ class ClaudeCliClient:
         if not self._bridge_token:
             raise RuntimeError("The Claude bridge token is missing.")
         payload = {"model": self._model, "prompt": prompt}
+        if self._effort:
+            payload["effort"] = self._effort
         if self._workspace_id:
             payload["workspace_id"] = self._workspace_id
         request = urllib.request.Request(

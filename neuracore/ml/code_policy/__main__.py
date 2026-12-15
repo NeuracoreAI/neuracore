@@ -172,10 +172,16 @@ def main() -> None:
     job_url = f"{api_url}/org/{args.org_id}/code-policies/jobs/{args.job_id}"
     job = CodePolicyJob.model_validate(_request("GET", job_url, token))
     client: ModelClient
+    effort = job.effort.value if job.effort is not None else None
     if model_key:
-        client = CodingAgentClient(job.provider, job.model, model_key)
+        client = CodingAgentClient(
+            job.provider,
+            job.model,
+            model_key,
+            effort if job.provider.value == "anthropic" else None,
+        )
     elif job.provider.value == "anthropic":
-        client = ClaudeCliClient(job.model, bridge_url, bridge_token)
+        client = ClaudeCliClient(job.model, bridge_url, bridge_token, effort)
     else:
         raise RuntimeError("OpenAI needs an API key. The Claude CLI is Anthropic only.")
     input_types = [data_type.value for data_type in job.input_data_types]
