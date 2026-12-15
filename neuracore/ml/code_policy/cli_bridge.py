@@ -199,6 +199,8 @@ def build_handler(token: str, upstream: str) -> type[BaseHTTPRequestHandler]:
                     if isinstance(result, PolicyBundle):
                         outcome["text"] = result.policy_source
                         outcome["files"] = json.dumps(result.files())
+                        if result.figures:
+                            outcome["figures"] = json.dumps(result.figures)
                     else:
                         outcome["text"] = result
                 except Exception as error:
@@ -221,6 +223,8 @@ def build_handler(token: str, upstream: str) -> type[BaseHTTPRequestHandler]:
                     payload = {"text": outcome.get("text", "")}
                     if outcome.get("files"):
                         payload["files"] = json.loads(outcome["files"])
+                    if outcome.get("figures"):
+                        payload["figures"] = json.loads(outcome["figures"])
                 self._write_chunk(_json_bytes(payload))
                 self._end_chunks()
             except (BrokenPipeError, ConnectionResetError):

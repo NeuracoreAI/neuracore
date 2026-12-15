@@ -22,6 +22,7 @@ from neuracore_types import (
 from PIL import Image
 
 from neuracore.ml.code_policy.clients import ModelClient, PolicyBundle
+from neuracore.ml.code_policy.figures import attach_figures, clean_check
 from neuracore.ml.code_policy.runtime import (
     PolicyRejected,
     extract_python,
@@ -51,6 +52,8 @@ class GenerationResult:
         parameters: The fitted constants, as JSON text.
         fit_report: The seven checks plus the worker's trajectory numbers.
         readme: The English account of goals, features, and limits.
+        check_figures: Base64 PNG or JPEG bytes keyed by the checks/ path in
+            the report. Empty when the checker saved no image.
         selected_candidate: That program's candidate index.
         candidates: One report per attempt.
         rollouts: Open-loop predictions for each candidate that ran. The epoch
@@ -64,6 +67,7 @@ class GenerationResult:
     parameters: str | None = None
     fit_report: str | None = None
     readme: str | None = None
+    check_figures: dict[str, str] = field(default_factory=dict)
     selected_candidate: int | None = None
     candidates: list[CodePolicyCandidateReport] = field(default_factory=list)
     rollouts: list[PolicyRolloutsResponse] = field(default_factory=list)
@@ -152,6 +156,12 @@ def _prompt(
         "for feature_robustness, feature_updates, motion_accuracy,",
         "controller_stability, execution_continuity, skill_transitions,",
         "and action_interface.",
+        "A check may also include figures and series.",
+        "figures lists paths under checks/, each a PNG or JPEG.",
+        "Save one with PIL when a check draws an image.",
+        "Use matplotlib only if it imports.",
+        "series is {name: [numbers]} when those numbers are short enough to plot.",
+        "Omit figures and series when a check has neither.",
         "Write policy.py, fit.py, parameters.json, fit_report.json, and README.md.",
         "parameters.json holds the fitted constants.",
         "README.md is the English account of goals, features, and limits.",
@@ -516,6 +526,7 @@ def _require_checks(report_text: str) -> dict:
             raise PolicyRejected(f"fit_report.json is missing {name}.")
         if not isinstance(row.get("note"), str):
             raise PolicyRejected(f"fit_report.json is missing the note for {name}.")
+        checks[name] = clean_check(row)
     return payload
 
 
@@ -585,6 +596,7 @@ def _accept(
         )
         rollouts.extend(points)
         seen.extend(pictures)
+    ready.figures = attach_figures(report, bundle.figures)
     ready.fit_report = json.dumps(report)
     return error, rollouts, seen, ready
 
@@ -601,6 +613,7 @@ def _keep(
     result.parameters = bundle.parameters
     result.fit_report = bundle.fit_report
     result.readme = bundle.readme
+    result.check_figures = dict(bundle.figures)
     result.selected_candidate = 1
     result.candidates = [CodePolicyCandidateReport(index=1, held_out_error=error)]
     result.rollouts = [PolicyRolloutsResponse(epoch=1, rollouts=rollouts)]

@@ -1,5 +1,6 @@
 """The demonstration directory keeps every synchronized step and its image."""
 
+import base64
 import json
 from pathlib import Path
 
@@ -7,6 +8,7 @@ import numpy as np
 import pytest
 from neuracore_types import CodePolicyProvider, DataType
 from neuracore_types.code_policy.code_policy_requests import CodePolicyJobRequest
+from PIL import Image
 from pydantic import ValidationError
 
 from neuracore.ml.code_policy.clients import PolicyBundle, run_claude_cli
@@ -129,6 +131,48 @@ def test_workspace_cli_returns_policy_py(tmp_path: Path, monkeypatch):
     assert bundle.policy_source == "class Policy:\n    pass\n"
     assert bundle.fit_source.startswith("from policy import")
     assert bundle.readme == "Goals.\n"
+
+
+def test_workspace_cli_keeps_a_named_figure(tmp_path: Path, monkeypatch):
+    image = Image.new("RGB", (2, 2), (1, 2, 3))
+    (tmp_path / "checks").mkdir()
+    image.save(tmp_path / "checks" / "feature_robustness.png")
+    (tmp_path / "checks" / "notes.png").write_bytes(b"not an image")
+    report = {
+        "checks": {
+            "feature_robustness": {
+                "passed": True,
+                "note": "ok",
+                "figures": [
+                    "checks/feature_robustness.png",
+                    "checks/notes.png",
+                    "../secret.png",
+                    "checks/missing.png",
+                ],
+            }
+        }
+    }
+    (tmp_path / "policy.py").write_text("class Policy:\n    pass\n", encoding="utf-8")
+    (tmp_path / "fit.py").write_text("from policy import Policy\n", encoding="utf-8")
+    (tmp_path / "parameters.json").write_text("{}\n", encoding="utf-8")
+    (tmp_path / "fit_report.json").write_text(json.dumps(report), encoding="utf-8")
+    (tmp_path / "README.md").write_text("Goals.\n", encoding="utf-8")
+
+    def fake_run(command, input, text, capture_output, check, cwd):
+        del command, input, text, capture_output, check, cwd
+        completed = __import__("subprocess").CompletedProcess
+        return completed([], 0, stdout="", stderr="")
+
+    monkeypatch.setattr(
+        "neuracore.ml.code_policy.clients.shutil.which", lambda name: "/usr/bin/claude"
+    )
+    monkeypatch.setattr("neuracore.ml.code_policy.clients.subprocess.run", fake_run)
+
+    bundle = run_claude_cli("sonnet", "write a policy", str(tmp_path))
+    assert isinstance(bundle, PolicyBundle)
+    assert list(bundle.figures) == ["checks/feature_robustness.png"]
+    raw = base64.b64decode(bundle.figures["checks/feature_robustness.png"])
+    assert raw.startswith(b"\x89PNG")
 
 
 def test_one_recording_holds_out_the_last_fifth(tmp_path: Path):
