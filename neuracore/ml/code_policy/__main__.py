@@ -24,6 +24,7 @@ from neuracore.ml.code_policy.clients import (
 )
 from neuracore.ml.code_policy.generate import generate
 from neuracore.ml.code_policy.workspace import (
+    WorkspaceFrames,
     recording_from_synced,
     upload_workspace,
     write_workspace,
@@ -190,12 +191,17 @@ def main() -> None:
     output_types = [data_type.value for data_type in job.output_data_types]
     try:
         synced = _synchronized(job, args.org_id)
+        directory = Path(tempfile.mkdtemp(prefix="code-policy-workspace-"))
         recordings = [
-            recording_from_synced(synced[index], input_types, output_types)
+            recording_from_synced(
+                synced[index],
+                input_types,
+                output_types,
+                image_directory=directory,
+            )
             for index in range(len(synced))
         ]
-        directory = Path(tempfile.mkdtemp(prefix="code-policy-workspace-"))
-        episodes, images = write_workspace(
+        episodes = write_workspace(
             directory,
             recordings,
             input_types,
@@ -218,7 +224,7 @@ def main() -> None:
             job.horizon,
             input_types,
             output_types,
-            images,
+            WorkspaceFrames(directory),
             on_output=save,
         )
     except Exception as error:

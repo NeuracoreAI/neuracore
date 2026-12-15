@@ -19,8 +19,81 @@ from neuracore_types import (
 )
 from PIL import Image
 
-# One camera image passed to predict, keyed by recording id then sync-point index.
-ImageMap = dict[str, dict[int, dict[str, np.ndarray]]]
+
+def _write_frame_jpegs(
+    directory: Path, recording_id: str, index: int, images: dict[str, np.ndarray]
+) -> None:
+    """Write one timestep's camera frames as JPEGs and keep nothing in memory.
+
+    Args:
+        directory: Workspace root.
+        recording_id: Recording the frames belong to.
+        index: Sync-point index, used as the file name.
+        images: Camera name to an HxWx3 uint8 array.
+    """
+    for camera, array in images.items():
+        camera_dir = directory / "recordings" / recording_id / "rgb" / camera
+        camera_dir.mkdir(parents=True, exist_ok=True)
+        Image.fromarray(array).save(
+            camera_dir / f"{index}.jpg", format="JPEG", quality=90
+        )
+
+
+class WorkspaceFrames:
+    """Loads one workspace JPEG when a score asks for that frame."""
+
+    def __init__(self, root: Path) -> None:
+        """Remember the workspace root the JPEGs were written under.
+
+        Args:
+            root: The workspace directory.
+        """
+        self._root = root
+
+    def get(self, recording_id: str, default: Any = None) -> _RecordingFrames:
+        """Return the loader for one recording's frames.
+
+        Args:
+            recording_id: The recording.
+            default: Unused. Present so this matches ``dict.get``.
+
+        Returns:
+            A loader whose ``get`` reads one frame's cameras.
+        """
+        del default
+        return _RecordingFrames(self._root / "recordings" / recording_id / "rgb")
+
+
+class _RecordingFrames:
+    """Reads the JPEGs of one recording."""
+
+    def __init__(self, rgb_root: Path) -> None:
+        self._rgb_root = rgb_root
+
+    def get(self, frame: int, default: Any = None) -> dict[str, np.ndarray]:
+        """Load every camera JPEG for one sync point.
+
+        Args:
+            frame: The sync-point index.
+            default: Unused. Present so this matches ``dict.get``.
+
+        Returns:
+            Camera name to an HxWx3 uint8 array. Empty when the frame was
+            not written.
+        """
+        del default
+        if not self._rgb_root.is_dir():
+            return {}
+        loaded: dict[str, np.ndarray] = {}
+        for camera_dir in sorted(self._rgb_root.iterdir()):
+            if not camera_dir.is_dir():
+                continue
+            path = camera_dir / f"{frame}.jpg"
+            if not path.is_file():
+                continue
+            with Image.open(path) as handle:
+                loaded[camera_dir.name] = np.array(handle.convert("RGB"))
+        return loaded
 
 
 @dataclass
@@ -118,6 +191,7 @@ def recording_from_synced(
     recording: Any,
     input_types: list[str],
     output_types: list[str],
+    image_directory: Path | None = None,
 ) -> WorkspaceRecording:
     """Copy one synchronized recording into the workspace shape.
 
@@ -125,9 +199,13 @@ def recording_from_synced(
         recording: A ``SynchronizedRecording``. Indexing it loads each point.
         input_types: Observation data type values.
         output_types: Action data type values.
+        image_directory: When set, each camera frame is written as a JPEG
+            under this workspace and dropped, so the recording does not keep
+            the decoded frames.
 
     Returns:
-        The recording's selected streams and camera frames.
+        The recording's selected streams. Camera frames are on the steps only
+        when ``image_directory`` is empty.
     """
     steps = []
     for index in range(len(recording)):
@@ -157,6 +235,10 @@ def recording_from_synced(
             values[key] = numeric
             if key in input_types:
                 inputs[key] = numeric
+        if image_directory is not None:
+            if images:
+                _write_frame_jpegs(image_directory, str(recording.id), index, images)
+            images = {}
         steps.append(
             WorkspaceStep(
                 index=index,
@@ -221,8 +303,11 @@ def write_workspace(
     output_types: list[str],
     horizon: int,
     frequency: int,
-) -> tuple[CodePolicyEpisodes, ImageMap]:
+) -> CodePolicyEpisodes:
     """Write the demonstration directory and the frames the scorer replays.
+
+    Camera frames already written by ``recording_from_synced`` are left on
+    disk. Frames still held on a step are written here and then dropped.
 
     Args:
         directory: Empty directory that becomes the workspace root.
@@ -233,7 +318,7 @@ def write_workspace(
         frequency: Synchronization rate in Hz.
 
     Returns:
-        The numeric episodes and the image arrays keyed like those frames.
+        The numeric episodes. Scoring reads camera frames back from ``directory``.
     """
     directory.mkdir(parents=True, exist_ok=True)
     held = set(hold_out_ids([recording.recording_id for recording in recordings]))
@@ -256,23 +341,18 @@ def write_workspace(
         "held_out_frames": {},
     }
     episodes = []
-    images: ImageMap = {}
     held_out_frames: dict[str, list[int]] = {}
     for recording in recordings:
         root = directory / "recordings" / recording.recording_id
         root.mkdir(parents=True, exist_ok=True)
         frames = []
         rows = []
-        images[recording.recording_id] = {}
         for step, outputs in _windows(recording, output_types, horizon):
             if step.images:
-                images[recording.recording_id][step.index] = step.images
-                for camera, array in step.images.items():
-                    camera_dir = root / "rgb" / camera
-                    camera_dir.mkdir(parents=True, exist_ok=True)
-                    Image.fromarray(array).save(
-                        camera_dir / f"{step.index}.jpg", format="JPEG", quality=90
-                    )
+                _write_frame_jpegs(
+                    directory, recording.recording_id, step.index, step.images
+                )
+                step.images = {}
             frames.append(
                 CodePolicyFrame(
                     frame=step.index,
@@ -307,7 +387,7 @@ def write_workspace(
         )
     manifest["held_out_frames"] = held_out_frames
     (directory / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
-    return CodePolicyEpisodes(recordings=episodes), images
+    return CodePolicyEpisodes(recordings=episodes)
 
 
 def pack_workspace(directory: Path, archive: Path) -> None:

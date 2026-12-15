@@ -1,4 +1,4 @@
-"""The demonstration directory keeps every synchronized step and its image."""
+"""The demonstration directory keeps every synchronized step and its JPEG."""
 
 import base64
 import json
@@ -14,8 +14,10 @@ from pydantic import ValidationError
 from neuracore.ml.code_policy.clients import PolicyBundle, run_claude_cli
 from neuracore.ml.code_policy.runtime import PolicyRejected, load_fit, load_policy
 from neuracore.ml.code_policy.workspace import (
+    WorkspaceFrames,
     WorkspaceRecording,
     WorkspaceStep,
+    recording_from_synced,
     write_workspace,
 )
 
@@ -79,7 +81,7 @@ def test_workspace_writes_every_step_and_the_camera_frame(tmp_path: Path):
         ),
     ]
 
-    episodes, images = write_workspace(
+    episodes = write_workspace(
         tmp_path,
         recordings,
         ["JOINT_POSITIONS", "RGB_IMAGES"],
@@ -98,8 +100,50 @@ def test_workspace_writes_every_step_and_the_camera_frame(tmp_path: Path):
     assert json.loads(steps[0])["frame"] == 0
     assert (tmp_path / "recordings" / "fit-rec" / "rgb" / "cam" / "0.jpg").is_file()
     assert episodes.recordings[0].frames[0].frame == 0
-    assert images["fit-rec"][0]["cam"] is image
-    assert "held-rec" not in images or 0 not in images["held-rec"]
+    assert recordings[0].steps[0].images == {}
+    loaded = WorkspaceFrames(tmp_path).get("fit-rec").get(0)
+    assert "cam" in loaded
+    assert loaded["cam"].shape == image.shape
+    assert WorkspaceFrames(tmp_path).get("held-rec").get(0) == {}
+
+
+def test_synced_recording_writes_each_frame_and_drops_it(tmp_path: Path):
+    image = np.zeros((2, 2, 3), dtype=np.uint8)
+    image[0, 0] = (4, 5, 6)
+
+    class _Camera:
+        def __init__(self, frame: np.ndarray) -> None:
+            self.frame = frame
+
+    class _Point:
+        def __init__(self) -> None:
+            self.timestamp = 0.0
+            self.data = {DataType.RGB_IMAGES: {"cam": _Camera(image)}}
+
+    class _Recording:
+        id = "rec"
+        robot_id = "robot"
+
+        def __len__(self) -> int:
+            return 1
+
+        def __getitem__(self, index: int) -> _Point:
+            assert index == 0
+            return _Point()
+
+    recording = recording_from_synced(
+        _Recording(),
+        [DataType.RGB_IMAGES.value],
+        [],
+        image_directory=tmp_path,
+    )
+
+    assert recording.steps[0].images == {}
+    path = tmp_path / "recordings" / "rec" / "rgb" / "cam" / "0.jpg"
+    assert path.is_file()
+    loaded = WorkspaceFrames(tmp_path).get("rec").get(0)["cam"]
+    assert loaded.shape == (2, 2, 3)
+    assert loaded.dtype == np.uint8
 
 
 def test_workspace_cli_returns_policy_py(tmp_path: Path, monkeypatch):
@@ -189,7 +233,7 @@ def test_one_recording_holds_out_the_last_fifth(tmp_path: Path):
             for index in range(6)
         ],
     )
-    episodes, _images = write_workspace(
+    episodes = write_workspace(
         tmp_path,
         [recording],
         ["JOINT_POSITIONS"],
