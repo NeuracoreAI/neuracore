@@ -132,8 +132,8 @@ def test_all_checks_passed_ignores_unused_parameter_names():
     ).all_checks_passed()
 
 
-def test_unused_parameter_names_are_unknown_before_the_backward_pass():
-    assert AlgorithmCheck().unused_parameter_names is None
+def test_unused_parameter_names_are_empty_before_the_backward_pass():
+    assert AlgorithmCheck().unused_parameter_names == []
 
 
 @pytest.fixture

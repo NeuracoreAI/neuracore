@@ -200,7 +200,7 @@ class MainTestSetup:
         self.mock_storage_handler = Mock()
         self.mock_storage_handler.download_algorithm = Mock()
         self.mock_storage_handler.algorithm_metadata = {"unused_parameter_names": []}
-        self.mock_storage_handler.may_have_unused_parameters = Mock(return_value=False)
+        self.mock_storage_handler.has_unused_parameters = Mock(return_value=False)
         self.mock_storage_handler_class = Mock(return_value=self.mock_storage_handler)
         self.mock_training_storage_handler = Mock()
         self.mock_training_storage_handler_class = Mock(
@@ -2895,9 +2895,9 @@ class TestResolveAlgorithmNameAndSupportedDataTypes:
             assert setup.mock_run_training.call_args[0][1] == 1  # world_size
 
     @pytest.mark.parametrize("world_size", [1, 2])
-    @pytest.mark.parametrize("may_have_unused_parameters", [True, False])
+    @pytest.mark.parametrize("has_unused_parameters", [True, False])
     def test_main_passes_unused_parameter_search_from_algorithm_metadata(
-        self, monkeypatch, temp_output_dir, world_size, may_have_unused_parameters
+        self, monkeypatch, temp_output_dir, world_size, has_unused_parameters
     ):
         cfg = OmegaConf.create({
             "algorithm_id": "test-algorithm-id",
@@ -2923,13 +2923,11 @@ class TestResolveAlgorithmNameAndSupportedDataTypes:
         })
 
         setup = MainTestSetup(monkeypatch, cuda_device_count=world_size)
-        setup.mock_storage_handler.may_have_unused_parameters.return_value = (
-            may_have_unused_parameters
+        setup.mock_storage_handler.has_unused_parameters.return_value = (
+            has_unused_parameters
         )
         setup.mock_storage_handler.algorithm_metadata = {
-            "unused_parameter_names": (
-                ["head.weight"] if may_have_unused_parameters else []
-            )
+            "unused_parameter_names": (["head.weight"] if has_unused_parameters else [])
         }
         setup.setup_mocks(include_mp_spawn=True)
 
@@ -2937,12 +2935,11 @@ class TestResolveAlgorithmNameAndSupportedDataTypes:
 
         if world_size > 1:
             spawned_args = setup.mock_mp_spawn.call_args[1]["args"]
-            assert spawned_args[-1] is may_have_unused_parameters
+            assert spawned_args[-1] is has_unused_parameters
         else:
             run_training_kwargs = setup.mock_run_training.call_args[1]
             assert (
-                run_training_kwargs["find_unused_parameters"]
-                is may_have_unused_parameters
+                run_training_kwargs["find_unused_parameters"] is has_unused_parameters
             )
 
     def test_main_calls_setup_logging(self, monkeypatch, temp_output_dir):

@@ -886,23 +886,13 @@ def _main(cfg: DictConfig) -> None:
             extract_dir = Path(cfg.local_output_dir) / "algorithm"
             storage_handler.download_algorithm(extract_dir=extract_dir)
             logger.info(f"Algorithm extracted to {extract_dir}")
-            find_unused_parameters = storage_handler.may_have_unused_parameters()
+            find_unused_parameters = storage_handler.has_unused_parameters()
             if find_unused_parameters and world_size > 1:
-                unused_parameter_names = storage_handler.algorithm_metadata.get(
-                    "unused_parameter_names"
-                )
-                if unused_parameter_names is None:
-                    reason = "validation did not record whether it has any"
-                else:
-                    reason = (
-                        f"validation found {len(unused_parameter_names)} that "
-                        "receive no gradient"
-                    )
                 logger.warning(
                     "Multi-GPU training will search for unused parameters on "
-                    f"every step because {reason}. This is slower. To avoid "
-                    "it, freeze or remove any unused parameters and re-upload "
-                    "the algorithm so it is validated again."
+                    "every step because validation found trainable parameters "
+                    "that receive no gradient. This is slower. To avoid it, "
+                    "freeze or remove them and re-upload the algorithm."
                 )
 
         device = None

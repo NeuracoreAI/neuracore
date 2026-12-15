@@ -43,15 +43,14 @@ def make_handler(session, algorithm_record: dict) -> AlgorithmStorageHandler:
     [
         ({"unused_parameter_names": []}, False),
         ({"unused_parameter_names": ["head.weight"]}, True),
-        ({"unused_parameter_names": None}, True),
-        ({}, True),
+        ({}, False),
     ],
-    ids=["all-used", "some-unused", "unknown", "validated-before-field-existed"],
+    ids=["all-used", "some-unused", "backend-without-the-field"],
 )
-def test_may_have_unused_parameters(session, algorithm_record, expected):
+def test_has_unused_parameters(session, algorithm_record, expected):
     handler = make_handler(session, algorithm_record)
 
-    assert handler.may_have_unused_parameters() is expected
+    assert handler.has_unused_parameters() is expected
 
 
 def test_handler_without_algorithm_id_fetches_nothing(session):
@@ -108,14 +107,14 @@ def test_failed_step_still_fails_validation(session):
     assert payload["validation_message"] == "backward failed"
 
 
-def test_unknown_unused_parameters_are_sent_as_none(session):
+def test_validation_that_stops_before_backward_sends_no_unused_parameters(session):
     handler = make_handler(session, {})
 
     handler.save_algorithm_validation_check(
         checklist=AlgorithmCheck(), error_message="failed to load"
     )
 
-    assert sent_payload(session)["unused_parameter_names"] is None
+    assert sent_payload(session)["unused_parameter_names"] == []
 
 
 def test_stored_unused_parameter_names_are_capped(session):
