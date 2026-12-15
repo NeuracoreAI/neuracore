@@ -326,6 +326,26 @@ def test_policy_may_take_the_first_value():
     assert policy.copied == [1]
 
 
+def test_policy_may_read_parameters_through_globals():
+    source = (
+        "PARAMETERS = globals().get('PARAMETERS', None)\n"
+        "class Policy:\n"
+        "    def __init__(self):\n"
+        "        self.value = PARAMETERS['gain']\n"
+    )
+    policy = load_policy(source, '{"gain": 3}')
+    assert policy.value == 3
+
+
+def test_fit_may_import_io():
+    load_fit(
+        "import io\nfrom policy import Policy\n",
+        "class Policy:\n    pass\n",
+    )
+    with pytest.raises(PolicyRejected, match="io"):
+        load_policy("import io\n\nclass Policy:\n    pass\n")
+
+
 def test_policy_reads_injected_parameters():
     source = (
         "class Policy:\n"
