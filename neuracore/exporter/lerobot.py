@@ -1,8 +1,8 @@
 """Export synchronized Neuracore recordings to LeRobot v3.0 dataset files."""
 
 import json
+import logging
 from collections.abc import Callable
-from functools import partial
 from pathlib import Path
 
 import numpy as np
@@ -17,6 +17,121 @@ LEROBOT_CODEBASE_VERSION = "v3.0"
 DATA_PATH = "data/chunk-000/file-{file_index:03d}.parquet"
 VIDEO_PATH = "videos/{video_key}/chunk-000/file-{file_index:03d}.mp4"
 EPISODES_PATH = "meta/episodes/chunk-000/file-000.parquet"
+
+logger = logging.getLogger(__name__)
+
+
+def _discard(path: Path) -> None:
+    """Delete one leftover file without hiding the export error."""
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        logger.exception("Failed to delete %s during export cleanup", path)
+
+
+class _RunningImageStats:
+    """Per-channel image moments, updated one frame at a time.
+
+    The result matches stacking every frame, dividing by 255 and reducing over
+    frames and pixels. ``count`` stays the number of frames, which is what
+    LeRobot records and what episode aggregation weights by.
+    """
+
+    def __init__(self) -> None:
+        self._frames = 0
+        self._pixels_per_frame = 0
+        self._min: np.ndarray | None = None
+        self._max: np.ndarray | None = None
+        self._sum: np.ndarray | None = None
+        self._sum_of_squares: np.ndarray | None = None
+
+    def update(self, frame: np.ndarray) -> None:
+        """Include one HWC frame."""
+        values = frame.astype(np.float64) / 255.0
+        channel_min = values.min(axis=(0, 1))
+        channel_max = values.max(axis=(0, 1))
+        channel_sum = values.sum(axis=(0, 1))
+        channel_sum_of_squares = np.square(values).sum(axis=(0, 1))
+        if self._sum is None:
+            self._min = channel_min
+            self._max = channel_max
+            self._sum = channel_sum
+            self._sum_of_squares = channel_sum_of_squares
+            self._pixels_per_frame = int(values.shape[0] * values.shape[1])
+        else:
+            assert self._min is not None and self._max is not None
+            assert self._sum_of_squares is not None
+            np.minimum(self._min, channel_min, out=self._min)
+            np.maximum(self._max, channel_max, out=self._max)
+            self._sum += channel_sum
+            self._sum_of_squares += channel_sum_of_squares
+        self._frames += 1
+
+    def to_dict(self) -> dict[str, list]:
+        """Return LeRobot's min/max/mean/std/count layout."""
+        if (
+            self._frames == 0
+            or self._min is None
+            or self._max is None
+            or self._sum is None
+            or self._sum_of_squares is None
+        ):
+            raise RuntimeError("Image statistics need at least one frame.")
+        pixels = self._frames * self._pixels_per_frame
+        mean = self._sum / pixels
+        variance = np.maximum(self._sum_of_squares / pixels - np.square(mean), 0.0)
+        std = np.sqrt(variance)
+        return {
+            "min": self._min.reshape(-1, 1, 1).tolist(),
+            "max": self._max.reshape(-1, 1, 1).tolist(),
+            "mean": mean.reshape(-1, 1, 1).tolist(),
+            "std": std.reshape(-1, 1, 1).tolist(),
+            "count": [self._frames],
+        }
+
+
+class _Mp4Stream:
+    """H.264 writer that muxes one RGB frame at a time."""
+
+    def __init__(self, path: Path, fps: int, height: int, width: int) -> None:
+        import av
+
+        self.path = path
+        self._container = av.open(str(path), mode="w", format="mp4")
+        stream = self._container.add_stream("libx264", rate=fps)
+        stream.width = width
+        stream.height = height
+        stream.pix_fmt = "yuv420p"
+        self._stream = stream
+        self._closed = False
+
+    def write(self, frame: np.ndarray) -> None:
+        """Encode one HWC uint8 RGB frame."""
+        import av
+
+        packet_frame = av.VideoFrame.from_ndarray(
+            np.ascontiguousarray(frame), format="rgb24"
+        )
+        for packet in self._stream.encode(packet_frame):
+            self._container.mux(packet)
+
+    def finish(self) -> None:
+        """Flush delayed frames and close the container."""
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            for packet in self._stream.encode():
+                self._container.mux(packet)
+        finally:
+            self._container.close()
+
+    def abort(self) -> None:
+        """Close the container without flushing a completed file."""
+        if self._closed:
+            return
+        self._closed = True
+        self._container.close()
 
 
 class LeRobotExporter(DatasetExporter):
@@ -60,19 +175,6 @@ class LeRobotExporter(DatasetExporter):
             "mean": np.mean(array, axis=0).tolist(),
             "std": np.std(array, axis=0).tolist(),
             "count": [len(array)],
-        }
-
-    @staticmethod
-    def _image_stats(frames: list[np.ndarray]) -> dict[str, list]:
-        """Compute per-channel statistics for HWC uint8 frames normalized to [0, 1]."""
-        stacked = np.stack(frames).astype(np.float64) / 255.0
-        axes = (0, 1, 2)
-        return {
-            "min": stacked.min(axis=axes).reshape(-1, 1, 1).tolist(),
-            "max": stacked.max(axis=axes).reshape(-1, 1, 1).tolist(),
-            "mean": stacked.mean(axis=axes).reshape(-1, 1, 1).tolist(),
-            "std": stacked.std(axis=axes).reshape(-1, 1, 1).tolist(),
-            "count": [len(frames)],
         }
 
     @staticmethod
@@ -141,27 +243,13 @@ class LeRobotExporter(DatasetExporter):
         self.output = output
         (output / "meta").mkdir(parents=True)
 
-    def _encode_video(self, frames: list[np.ndarray], path: Path) -> None:
-        import av
-
-        height, width = frames[0].shape[:2]
-        container = av.open(str(path), mode="w", format="mp4")
-        try:
-            stream = container.add_stream("libx264", rate=self.fps)
-            stream.width = width
-            stream.height = height
-            stream.pix_fmt = "yuv420p"
-            for frame in frames:
-                packet_frame = av.VideoFrame.from_ndarray(frame, format="rgb24")
-                for packet in stream.encode(packet_frame):
-                    container.mux(packet)
-            for packet in stream.encode():
-                container.mux(packet)
-        finally:
-            container.close()
-
     def write_recording(self, index: int, recording: Recording) -> list[ExportFile]:
-        """Synchronize one recording and publish its parquet and video files."""
+        """Synchronize one recording and publish its parquet and video files.
+
+        Camera frames are encoded as they are read. A recording's decoded frames
+        are much larger than the export container's memory limit, so they are
+        not retained for a later pass.
+        """
         if self.output is None or self._schema is None:
             raise RuntimeError("Prepare the exporter before writing recordings.")
         state_names, action_names, camera_names = self._schema
@@ -183,74 +271,101 @@ class LeRobotExporter(DatasetExporter):
             if action_names
             else None
         )
-        camera_frames: dict[str, list[np.ndarray]] = {name: [] for name in camera_names}
+        image_stats = {name: _RunningImageStats() for name in camera_names}
+        streams: dict[str, _Mp4Stream] = {}
         task_text = recording.name
-
-        for i, point in enumerate(synced):
-            if states is not None:
-                joints = point.data[DataType.JOINT_POSITIONS]
-                states[i] = [joints[name].value for name in state_names]
-            if actions is not None:
-                targets = point.data[DataType.JOINT_TARGET_POSITIONS]
-                actions[i] = [targets[name].value for name in action_names]
-            for name in camera_names:
-                frame = point.data[DataType.RGB_IMAGES][name].frame
-                camera_frames[name].append(np.array(frame))
-            if i == 0:
-                language = point.data.get(DataType.LANGUAGE)
-                if language:
-                    task_text = next(iter(language.values())).text
-
-        task_index = self._tasks.setdefault(task_text, len(self._tasks))
-        frame_index = np.arange(num_frames, dtype=np.int64)
-        episode_index = np.full(num_frames, index, dtype=np.int64)
-        dataset_index = frame_index + self._total_frames
-        timestamp = (frame_index / self.fps).astype(np.float32)
-        task_index_col = np.full(num_frames, task_index, dtype=np.int64)
-
-        import pyarrow as pa
-        import pyarrow.parquet as pq
-
-        float_list = pa.list_(pa.float32())
-        columns: dict[str, pa.Array] = {
-            "timestamp": pa.array(timestamp, type=pa.float32()),
-            "frame_index": pa.array(frame_index, type=pa.int64()),
-            "episode_index": pa.array(episode_index, type=pa.int64()),
-            "index": pa.array(dataset_index, type=pa.int64()),
-            "task_index": pa.array(task_index_col, type=pa.int64()),
-        }
-        if states is not None:
-            columns["observation.state"] = pa.array(states.tolist(), type=float_list)
-        if actions is not None:
-            columns["action"] = pa.array(actions.tolist(), type=float_list)
 
         parquet_path = self.output / DATA_PATH.format(file_index=index)
         video_paths = {
-            name: self.output
-            / VIDEO_PATH.format(
-                video_key=f"observation.images.{to_safe_name(name)}",
-                file_index=index,
+            name: (
+                self.output
+                / VIDEO_PATH.format(
+                    video_key=f"observation.images.{to_safe_name(name)}",
+                    file_index=index,
+                )
             )
             for name in camera_names
         }
         for path in [parquet_path, *video_paths.values()]:
             path.parent.mkdir(parents=True, exist_ok=True)
 
-        written: list[Path] = []
+        published: list[Path] = []
         try:
+            for i, point in enumerate(synced):
+                if states is not None:
+                    joints = point.data[DataType.JOINT_POSITIONS]
+                    states[i] = [joints[name].value for name in state_names]
+                if actions is not None:
+                    targets = point.data[DataType.JOINT_TARGET_POSITIONS]
+                    actions[i] = [targets[name].value for name in action_names]
+                for name in camera_names:
+                    frame = np.array(point.data[DataType.RGB_IMAGES][name].frame)
+                    stream = streams.get(name)
+                    if stream is None:
+                        height, width = int(frame.shape[0]), int(frame.shape[1])
+                        self._camera_sizes.setdefault(name, (width, height))
+                        partial_path = video_paths[name].with_suffix(
+                            video_paths[name].suffix + ".partial"
+                        )
+                        stream = _Mp4Stream(partial_path, self.fps, height, width)
+                        streams[name] = stream
+                    stream.write(frame)
+                    image_stats[name].update(frame)
+                if i == 0:
+                    language = point.data.get(DataType.LANGUAGE)
+                    if language:
+                        task_text = next(iter(language.values())).text
+
+            for name, stream in streams.items():
+                stream.finish()
+                partial_path = video_paths[name].with_suffix(
+                    video_paths[name].suffix + ".partial"
+                )
+                partial_path.rename(video_paths[name])
+                published.append(video_paths[name])
+
+            task_index = self._tasks.setdefault(task_text, len(self._tasks))
+            frame_index = np.arange(num_frames, dtype=np.int64)
+            episode_index = np.full(num_frames, index, dtype=np.int64)
+            dataset_index = frame_index + self._total_frames
+            timestamp = (frame_index / self.fps).astype(np.float32)
+            task_index_col = np.full(num_frames, task_index, dtype=np.int64)
+
+            import pyarrow as pa
+            import pyarrow.parquet as pq
+
+            float_list = pa.list_(pa.float32())
+            columns: dict[str, pa.Array] = {
+                "timestamp": pa.array(timestamp, type=pa.float32()),
+                "frame_index": pa.array(frame_index, type=pa.int64()),
+                "episode_index": pa.array(episode_index, type=pa.int64()),
+                "index": pa.array(dataset_index, type=pa.int64()),
+                "task_index": pa.array(task_index_col, type=pa.int64()),
+            }
+            if states is not None:
+                columns["observation.state"] = pa.array(
+                    states.tolist(), type=float_list
+                )
+            if actions is not None:
+                columns["action"] = pa.array(actions.tolist(), type=float_list)
+
             self._write_atomic(
                 parquet_path, lambda p: pq.write_table(pa.table(columns), p)
             )
-            written.append(parquet_path)
-            for name, video_path in video_paths.items():
-                frames = camera_frames[name]
-                height, width = frames[0].shape[:2]
-                self._camera_sizes.setdefault(name, (width, height))
-                self._write_atomic(video_path, partial(self._encode_video, frames))
-                written.append(video_path)
+            published.append(parquet_path)
         except BaseException:
-            for path in written:
-                path.unlink(missing_ok=True)
+            try:
+                for stream in streams.values():
+                    try:
+                        stream.abort()
+                    except Exception:
+                        logger.exception(
+                            "Failed to close %s during export cleanup", stream.path
+                        )
+            finally:
+                for path in (*published, *video_paths.values(), parquet_path):
+                    _discard(path)
+                    _discard(path.with_suffix(path.suffix + ".partial"))
             raise
 
         episode = {
@@ -287,9 +402,9 @@ class LeRobotExporter(DatasetExporter):
         if actions is not None:
             stats["action"] = self._vector_stats(actions)
         for name in camera_names:
-            stats[f"observation.images.{to_safe_name(name)}"] = self._image_stats(
-                camera_frames[name]
-            )
+            stats[f"observation.images.{to_safe_name(name)}"] = image_stats[
+                name
+            ].to_dict()
         self._episode_stats.append(stats)
         for feature, feature_stats in stats.items():
             for statistic, value in feature_stats.items():
