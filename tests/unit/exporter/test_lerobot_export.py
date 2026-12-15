@@ -275,6 +275,62 @@ def test_failure_does_not_publish_partial_episode(dataset, recording, tmp_path):
     assert json.loads((output / "manifest.json").read_text())["status"] == "incomplete"
 
 
+def test_close_failure_during_rollback_still_deletes_partial_files(
+    dataset, tmp_path, monkeypatch
+):
+    from neuracore.exporter import lerobot as lerobot_module
+
+    points = [
+        SimpleNamespace(
+            data={
+                DataType.JOINT_POSITIONS: _values({"shoulder": 0.0, "elbow": 1.0}),
+                DataType.JOINT_TARGET_POSITIONS: _values(
+                    {"shoulder": 0.1, "elbow": 1.1}
+                ),
+                DataType.RGB_IMAGES: {
+                    "left": SimpleNamespace(frame=_frame(fill)),
+                    "right": SimpleNamespace(frame=_frame(fill)),
+                },
+            }
+        )
+        for fill in (0, 50)
+    ]
+    failed = _make_recording("recording-1", points)
+    failed.sensor_manifest[DataType.RGB_IMAGES] = ["left", "right"]
+
+    writes = 0
+    aborted: list[str] = []
+    real_write = lerobot_module._Mp4Stream.write
+    real_abort = lerobot_module._Mp4Stream.abort
+
+    def write(self, frame):
+        nonlocal writes
+        writes += 1
+        if writes == 3:
+            raise OSError("encode failed")
+        real_write(self, frame)
+
+    def abort(self):
+        aborted.append(self.path.name)
+        if len(aborted) == 1:
+            raise OSError("close failed")
+        real_abort(self)
+
+    monkeypatch.setattr(lerobot_module._Mp4Stream, "write", write)
+    monkeypatch.setattr(lerobot_module._Mp4Stream, "abort", abort)
+
+    output = tmp_path / "export"
+    with pytest.raises(OSError, match="encode failed"):
+        export_recordings(dataset, [failed], output, LeRobotExporter(fps=10))
+    assert aborted == [
+        "file-000.mp4.partial",
+        "file-000.mp4.partial",
+    ]
+    assert not list(output.rglob("*.partial"))
+    assert not list(output.rglob("*.mp4"))
+    assert json.loads((output / "manifest.json").read_text())["status"] == "incomplete"
+
+
 def test_cli_exports_lerobot_dataset(dataset, recording, tmp_path, monkeypatch):
     from neuracore.core.cli.app import app
 
