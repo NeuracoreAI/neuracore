@@ -25,8 +25,9 @@ _ALLOWED_MODULES = frozenset({
     "PIL",
     "scipy",
 })
-# fit.py reads the workspace. policy.py receives those results as PARAMETERS.
-_FIT_MODULES = _ALLOWED_MODULES | {"os"}
+# fit.py reads the workspace, so it may import os and io. policy.py receives
+# those results as PARAMETERS and may not import either.
+_FIT_MODULES = _ALLOWED_MODULES | {"os", "io"}
 _POLICY_IMPORT = re.compile(r"^\s*(?:import policy\b|from policy import\b)", re.M)
 
 _FILE_ACCESS = (
@@ -143,6 +144,7 @@ def _builtins() -> dict[str, Any]:
         "divmod",
         "complex",
         "getattr",
+        "globals",
         "hasattr",
         "setattr",
         "issubclass",
