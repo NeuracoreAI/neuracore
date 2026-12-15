@@ -22,7 +22,7 @@ from neuracore_types import (
     SynchronizedPoint,
 )
 from neuracore_types.timestamps import now_us
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from torch.utils.data import DataLoader
 
 import neuracore as nc
@@ -54,9 +54,9 @@ class AlgorithmCheck(BaseModel):
     successfully_exported_model: bool = False
     successfully_launched_endpoint: bool = False
 
-    # A diagnostic rather than a check: it never fails validation. None means
-    # validation stopped before the backward pass, so nothing is known yet.
-    unused_parameter_names: list[str] | None = None
+    # A diagnostic rather than a check: it never fails validation. Stays empty
+    # when validation stops before the backward pass.
+    unused_parameter_names: list[str] = Field(default_factory=list)
 
     def all_checks_passed(self) -> bool:
         """Return whether every validation step succeeded.

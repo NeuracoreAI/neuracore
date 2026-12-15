@@ -44,17 +44,14 @@ class AlgorithmStorageHandler(UploadStorageMixin):
                 )
             self.algorithm_metadata = response.json()
 
-    def may_have_unused_parameters(self) -> bool:
-        """Return whether multi-GPU training must search for unused parameters.
+    def has_unused_parameters(self) -> bool:
+        """Return whether validation found trainable parameters with no gradient.
 
-        Validation records the trainable parameters that receive no gradient.
-        An empty list means every parameter is used, so the faster setting is
-        safe. A missing value means the algorithm was validated before this
-        was recorded, or the run failed before the check; it is treated as
-        possibly unused so that training does not crash.
+        Multi-GPU training must then search for unused parameters on every
+        step. Algorithms validated before this was recorded, and backends that
+        do not return it, count as having none.
         """
-        unused_parameter_names = self.algorithm_metadata.get("unused_parameter_names")
-        return unused_parameter_names is None or len(unused_parameter_names) > 0
+        return bool(self.algorithm_metadata.get("unused_parameter_names"))
 
     def save_algorithm_validation_error(self, error_message: str) -> None:
         """Save error message from failed algorithm validation.
@@ -112,18 +109,15 @@ class AlgorithmStorageHandler(UploadStorageMixin):
             error_message: Error message if validation failed.
         """
         assert self.algorithm_id is not None, "Algorithm ID not provided"
-        unused_parameter_names = checklist.unused_parameter_names
-        if unused_parameter_names is not None:
-            # Keep the algorithm record small; training only needs to know
-            # whether the list is empty. The full list is in the validation log.
-            unused_parameter_names = unused_parameter_names[
-                :MAX_STORED_UNUSED_PARAMETER_NAMES
-            ]
         dict_to_save = {
             "validation_checklist": checklist.model_dump(
                 mode="json", exclude={"unused_parameter_names"}
             ),
-            "unused_parameter_names": unused_parameter_names,
+            # Keep the algorithm record small; training only needs to know
+            # whether the list is empty. The full list is in the validation log.
+            "unused_parameter_names": checklist.unused_parameter_names[
+                :MAX_STORED_UNUSED_PARAMETER_NAMES
+            ],
         }
         if checklist.all_checks_passed():
             dict_to_save["validation_status"] = "available"
