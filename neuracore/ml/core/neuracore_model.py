@@ -92,6 +92,7 @@ class NeuracoreModel(nn.Module, ABC):
         self.output_prediction_horizon = (
             model_init_description.output_prediction_horizon
         )
+        self.frequency = model_init_description.frequency
 
     @property
     def device(self) -> torch.device:
