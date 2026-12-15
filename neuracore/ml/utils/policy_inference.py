@@ -58,6 +58,22 @@ def _embodiment_name(indexed: object, index: int) -> str | None:
     return None
 
 
+def _custom_1d_traces(
+    outputs: dict[DataType, list[BatchedNCData]],
+    embodiment: EmbodimentDescription,
+) -> dict[str, np.ndarray]:
+    """CUSTOM_1D series keyed by embodiment name, each shape ``(T,)``."""
+    items = outputs.get(DataType.CUSTOM_1D) or []
+    names = embodiment.get(DataType.CUSTOM_1D) or {}
+    traces: dict[str, np.ndarray] = {}
+    for index, name in names.items():
+        slot = int(index)
+        if not name or slot >= len(items):
+            continue
+        traces[name] = items[slot].data[0, :, 0].detach().float().cpu().numpy()
+    return traces
+
+
 def _tensor_from_action_item(item: BatchedNCData, data_type: DataType) -> torch.Tensor:
     """Extract the action tensor from a batched NC item, including EE poses."""
     for attr in ("value", "open_amount", "data", "pose"):
@@ -364,6 +380,7 @@ class PolicyInference:
                 "it has no output_dims."
             )
 
+        self.custom_1d_traces: dict[str, np.ndarray] = {}
         with torch.no_grad(), self._sampler_steps(num_inference_steps):
             if self._takes_chunk_args(getattr(model, "_predict_action", None)):
                 normalized = model._predict_action(batch, self.prediction_horizon)
@@ -375,6 +392,9 @@ class PolicyInference:
                     return chunk[0].detach().cpu().numpy()
 
             outputs = model(batch)
+            self.custom_1d_traces = _custom_1d_traces(
+                outputs, self.output_embodiment_description
+            )
             packed = self._pack_action_outputs(outputs)
         return packed[0].detach().cpu().numpy()
 

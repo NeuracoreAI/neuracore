@@ -39,6 +39,7 @@ DEFAULT_OUTPUT_DATA_TYPE_ORDER: tuple[DataType, ...] = (
     DataType.PARALLEL_GRIPPER_TARGET_OPEN_AMOUNTS,
     DataType.PARALLEL_GRIPPER_OPEN_AMOUNTS,
     DataType.DONE,
+    DataType.CUSTOM_1D,
 )
 
 # Done frames are rare, so BCE up-weights them by (1 - p) / p. The default

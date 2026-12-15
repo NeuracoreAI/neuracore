@@ -300,6 +300,8 @@ class ChunkingController:
         self._lock = threading.Lock()
         self._cond = threading.Condition(self._lock)
         self._chunk: np.ndarray | None = None
+        self._custom_traces: dict[str, np.ndarray] = {}
+        self.custom_1d: dict[str, float] = {}
         self._latest_obs: SynchronizedPoint | None = None
         self._index = 0
         self._tick = 0
@@ -450,6 +452,11 @@ class ChunkingController:
                 index = self._index
 
             action = self._chunk[index].copy()
+            self.custom_1d = {
+                name: float(series[index])
+                for name, series in self._custom_traces.items()
+                if index < len(series)
+            }
             self._index += 1
             self._tick += 1
             self._cond.notify_all()
@@ -502,6 +509,13 @@ class ChunkingController:
             inference_delay=delay,
             execution_horizon=execution_horizon,
         )
+        if (
+            speed := getattr(self._policy, "custom_1d_traces", {}).get("speed_factor")
+        ) is not None:
+            logging.getLogger("policy_rollout").info(
+                "speed_factor %s",
+                np.array2string(np.round(speed, 2)),
+            )
         if self._cuda:
             torch.cuda.synchronize()
         with self._lock:
@@ -526,6 +540,9 @@ class ChunkingController:
             )
             with self._cond:
                 self._chunk = first
+                self._custom_traces = dict(
+                    getattr(self._policy, "custom_1d_traces", None) or {}
+                )
                 self._index = 0
                 self._chunks += 1
                 self._cond.notify_all()
@@ -575,6 +592,9 @@ class ChunkingController:
                             delay,
                         )
                     self._chunk = new_chunk
+                    self._custom_traces = dict(
+                        getattr(self._policy, "custom_1d_traces", None) or {}
+                    )
                     self._index = min(elapsed, self._horizon)
                     self._chunks += 1
                     self._cond.notify_all()
