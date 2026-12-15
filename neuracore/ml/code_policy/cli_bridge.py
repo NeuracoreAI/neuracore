@@ -11,6 +11,7 @@ Both kinds of request must present the bridge token. ``/complete`` uses
 from __future__ import annotations
 
 import argparse
+import base64
 import hmac
 import http.client
 import json
@@ -21,10 +22,18 @@ import sys
 import tarfile
 import tempfile
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import urlsplit
 from urllib.request import urlopen
+
+from neuracore_types.code_policy.check_figures import (
+    MAX_CHECK_FIGURE_BYTES,
+    MAX_CHECK_FIGURES,
+    check_figure_bytes,
+    valid_check_figure_path,
+)
 
 from neuracore.ml.code_policy.clients import (
     CLI_BRIDGE_HEADER,
@@ -40,6 +49,15 @@ _workspace_lock = threading.Lock()
 # ngrok closes an HTTP connection after 5 minutes with no bytes from the
 # upstream. /complete sends a newline at least this often until Claude replies.
 _KEEPALIVE_INTERVAL_S = 60.0
+# How often to look for files the CLI has written into the workspace.
+_OUTPUT_POLL_S = 1.0
+_OUTPUT_FILES = (
+    "policy.py",
+    "fit.py",
+    "parameters.json",
+    "fit_report.json",
+    "README.md",
+)
 _HOP_HEADERS = {
     "connection",
     "keep-alive",
@@ -59,6 +77,111 @@ def _workspace_root() -> str:
     root = os.path.join(tempfile.gettempdir(), "code-policy-workspaces")
     os.makedirs(root, exist_ok=True)
     return root
+
+
+def _snapshot_workspace(workspace: str) -> tuple[dict[str, str], dict[str, str]]:
+    """Read the bundle files and check images currently in a workspace.
+
+    A missing file, an empty file, or bytes that are not a small PNG or JPEG
+    under checks/ are omitted.
+
+    Args:
+        workspace: Directory the CLI is writing.
+
+    Returns:
+        Text files keyed by name, and base64 images keyed by a checks/ path.
+    """
+    files: dict[str, str] = {}
+    for name in _OUTPUT_FILES:
+        path = os.path.join(workspace, name)
+        try:
+            with open(path, encoding="utf-8") as handle:
+                text = handle.read()
+        except (OSError, UnicodeError):
+            continue
+        if text.strip():
+            files[name] = text
+    figures: dict[str, str] = {}
+    checks = os.path.join(workspace, "checks")
+    root = os.path.realpath(workspace)
+    try:
+        names = sorted(os.listdir(checks))
+    except OSError:
+        return files, figures
+    for name in names:
+        if len(figures) >= MAX_CHECK_FIGURES:
+            break
+        relative = f"checks/{name}"
+        if not valid_check_figure_path(relative):
+            continue
+        candidate = os.path.realpath(os.path.join(checks, name))
+        try:
+            if os.path.commonpath([root, candidate]) != root:
+                continue
+        except ValueError:
+            continue
+        if not os.path.isfile(candidate):
+            continue
+        try:
+            with open(candidate, "rb") as handle:
+                raw = handle.read(MAX_CHECK_FIGURE_BYTES + 1)
+        except OSError:
+            continue
+        if not check_figure_bytes(relative, raw):
+            continue
+        figures[relative] = base64.b64encode(raw).decode("ascii")
+    return files, figures
+
+
+class _WorkspaceWatch:
+    """Queues the bundle files that changed since the last look."""
+
+    def __init__(self) -> None:
+        self._files: dict[str, str] = {}
+        self._figures: dict[str, str] = {}
+        self._pending: list[bytes] = []
+        self._lock = threading.Lock()
+
+    def publish(self, workspace: str) -> None:
+        """Queue one JSON object when a file or image changed.
+
+        Args:
+            workspace: Directory the CLI is writing. A missing directory is
+                ignored.
+        """
+        if not workspace:
+            return
+        with self._lock:
+            if not os.path.isdir(workspace):
+                return
+            files, figures = _snapshot_workspace(workspace)
+            changed_files = {
+                name: text
+                for name, text in files.items()
+                if self._files.get(name) != text
+            }
+            changed_figures = {
+                path: encoded
+                for path, encoded in figures.items()
+                if self._figures.get(path) != encoded
+            }
+            if not changed_files and not changed_figures:
+                return
+            self._files = files
+            self._figures = figures
+            payload: dict[str, Any] = {}
+            if changed_files:
+                payload["files"] = changed_files
+            if changed_figures:
+                payload["figures"] = changed_figures
+            self._pending.append(_json_bytes(payload) + b"\n")
+
+    def drain(self) -> list[bytes]:
+        """Return the snapshots queued since the last drain."""
+        with self._lock:
+            batch = self._pending
+            self._pending = []
+        return batch
 
 
 def _extract_workspace(identifier: str) -> str:
@@ -188,12 +311,15 @@ def build_handler(token: str, upstream: str) -> type[BaseHTTPRequestHandler]:
                 self._send(400, {"error": "The model id is not usable."})
                 return
             outcome: dict[str, str] = {}
+            extracted: dict[str, str] = {}
+            watch = _WorkspaceWatch()
 
             def run_cli() -> None:
                 extract = ""
                 try:
                     if isinstance(workspace_id, str) and workspace_id:
                         extract = _extract_workspace(workspace_id)
+                        extracted["path"] = extract
                     with _cli_lock:
                         result = run_claude_cli(model, prompt, extract or None)
                     if isinstance(result, PolicyBundle):
@@ -203,20 +329,41 @@ def build_handler(token: str, upstream: str) -> type[BaseHTTPRequestHandler]:
                             outcome["figures"] = json.dumps(result.figures)
                     else:
                         outcome["text"] = result
+                    if extract:
+                        watch.publish(extract)
                 except Exception as error:
                     outcome["error"] = str(error)[:500]
                 finally:
                     if extract:
                         shutil.rmtree(extract, ignore_errors=True)
+                        extracted.pop("path", None)
+
+            def flush_watch() -> bool:
+                wrote = False
+                path = extracted.get("path", "")
+                if path:
+                    watch.publish(path)
+                for snapshot in watch.drain():
+                    self._write_chunk(snapshot)
+                    wrote = True
+                return wrote
 
             worker = threading.Thread(target=run_cli, daemon=True)
             worker.start()
             try:
                 self._begin_chunked()
+                poll = min(_OUTPUT_POLL_S, _KEEPALIVE_INTERVAL_S)
+                next_keepalive = time.monotonic() + _KEEPALIVE_INTERVAL_S
                 while worker.is_alive():
-                    worker.join(_KEEPALIVE_INTERVAL_S)
-                    if worker.is_alive():
+                    worker.join(poll)
+                    wrote = flush_watch()
+                    now = time.monotonic()
+                    if worker.is_alive() and not wrote and now >= next_keepalive:
                         self._write_chunk(b"\n")
+                        next_keepalive = now + _KEEPALIVE_INTERVAL_S
+                    elif wrote:
+                        next_keepalive = now + _KEEPALIVE_INTERVAL_S
+                flush_watch()
                 if "error" in outcome:
                     payload = {"error": outcome["error"]}
                 else:

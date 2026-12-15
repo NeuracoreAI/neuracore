@@ -370,3 +370,32 @@ def test_a_named_figure_is_kept_and_a_bad_path_is_dropped():
     assert row["series"] == {"error": [0.1, 0.2]}
     assert result.check_figures == {"checks/feature_robustness.png": encoded}
     assert report["checks"]["action_interface"] == {"passed": True, "note": "ok"}
+
+
+def test_each_model_reply_is_reported_before_the_next_starts():
+    seen: list[PolicyBundle] = []
+
+    class TwoReplies:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def complete(self, prompt: str) -> PolicyBundle:
+            del prompt
+            self.calls += 1
+            if self.calls == 2:
+                assert [bundle.readme for bundle in seen] == ["first\n"]
+            bundle = _bundle(STUB)
+            bundle.readme = "first\n" if self.calls == 1 else "second\n"
+            return bundle
+
+    generate(
+        _episodes(),
+        TwoReplies(),
+        candidate_count=1,
+        horizon=2,
+        input_types=["JOINT_POSITIONS"],
+        output_types=["JOINT_POSITIONS"],
+        on_output=seen.append,
+    )
+
+    assert [bundle.readme for bundle in seen] == ["first\n", "second\n"]

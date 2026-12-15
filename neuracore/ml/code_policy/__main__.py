@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import os
 import tempfile
 import urllib.error
@@ -19,6 +20,7 @@ from neuracore.ml.code_policy.clients import (
     ClaudeCliClient,
     CodingAgentClient,
     ModelClient,
+    PolicyBundle,
 )
 from neuracore.ml.code_policy.generate import generate
 from neuracore.ml.code_policy.workspace import (
@@ -26,6 +28,8 @@ from neuracore.ml.code_policy.workspace import (
     upload_workspace,
     write_workspace,
 )
+
+logger = logging.getLogger(__name__)
 
 
 def _request(method: str, url: str, bearer: str, payload: dict | None = None) -> dict:
@@ -110,6 +114,39 @@ def _synchronized(job: CodePolicyJob, org_id: str) -> SynchronizedDataset:
     )
 
 
+def _output_payload(bundle: PolicyBundle) -> dict:
+    """The model files in one bundle that are worth storing."""
+    payload: dict = {}
+    if bundle.policy_source.strip():
+        payload["policy_source"] = bundle.policy_source
+    if bundle.fit_source.strip():
+        payload["fit_source"] = bundle.fit_source
+    if bundle.parameters.strip():
+        payload["parameters"] = bundle.parameters
+    if bundle.fit_report.strip():
+        payload["fit_report"] = bundle.fit_report
+    if bundle.readme.strip():
+        payload["readme"] = bundle.readme
+    if bundle.figures:
+        payload["check_figures"] = bundle.figures
+    return payload
+
+
+def _post_output(url: str, bearer: str, bundle: PolicyBundle) -> None:
+    """Store one bundle without finishing the job.
+
+    A failed post is logged. The final complete call still writes the kept
+    program.
+    """
+    payload = _output_payload(bundle)
+    if not payload:
+        return
+    try:
+        _request("POST", url, bearer, payload)
+    except Exception:
+        logger.warning("Could not store the code policy output yet.", exc_info=True)
+
+
 def _post_complete(url: str, bearer: str, payload: dict) -> None:
     try:
         _request("POST", url, bearer, payload)
@@ -160,6 +197,12 @@ def main() -> None:
         )
         if isinstance(client, ClaudeCliClient) and bridge_url and bridge_token:
             client.bind_workspace(upload_workspace(directory, bridge_url, bridge_token))
+
+        def save(bundle: PolicyBundle) -> None:
+            _post_output(f"{job_url}/output", token, bundle)
+
+        if isinstance(client, ClaudeCliClient):
+            client.watch(save)
         result = generate(
             episodes,
             client,
@@ -168,6 +211,7 @@ def main() -> None:
             input_types,
             output_types,
             images,
+            on_output=save,
         )
     except Exception as error:
         _post_complete(

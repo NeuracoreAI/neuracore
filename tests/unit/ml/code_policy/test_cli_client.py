@@ -18,6 +18,33 @@ from neuracore.ml.code_policy.clients import (
 )
 
 
+def _response(payload: bytes, chunk: int | None = None):
+    """A response whose ``read`` can return the body in pieces."""
+
+    class Response:
+        def __init__(self) -> None:
+            self._pending = payload
+
+        def read(self, amt: int = -1) -> bytes:
+            if not self._pending:
+                return b""
+            if chunk is not None:
+                amt = chunk
+            if amt is None or amt < 0 or amt >= len(self._pending):
+                data, self._pending = self._pending, b""
+                return data
+            data, self._pending = self._pending[:amt], self._pending[amt:]
+            return data
+
+        def __enter__(self) -> "Response":
+            return self
+
+        def __exit__(self, *args: object) -> bool:
+            return False
+
+    return Response()
+
+
 def test_cli_client_returns_stdout(monkeypatch):
     def fake_run(command, input, text, capture_output, check, cwd=None):
         assert command[:2] == ["claude", "-p"]
@@ -61,17 +88,7 @@ def test_cli_client_calls_the_bridge_instead_of_the_local_binary(monkeypatch):
         assert body == {"model": "sonnet", "prompt": "write a policy"}
         assert "sk-" not in request.full_url
 
-        class Response:
-            def read(self):
-                return b'{"text": "class Policy:\\n    pass\\n"}'
-
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *args):
-                return False
-
-        return Response()
+        return _response(b'{"text": "class Policy:\\n    pass\\n"}')
 
     monkeypatch.setattr(
         "neuracore.ml.code_policy.clients.urllib.request.urlopen", fake_urlopen
@@ -93,24 +110,16 @@ def test_cli_client_keeps_a_figure_and_drops_a_bad_path(monkeypatch):
     def fake_urlopen(request, timeout):
         del request, timeout
 
-        class Response:
-            def read(self):
-                return json.dumps({
-                    "text": "class Policy:\n    pass\n",
-                    "figures": {
-                        "checks/feature_robustness.png": png,
-                        "../secret.png": png,
-                        "checks/notes.png": base64.b64encode(b"nope").decode(),
-                    },
-                }).encode()
-
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *args):
-                return False
-
-        return Response()
+        return _response(
+            json.dumps({
+                "text": "class Policy:\n    pass\n",
+                "figures": {
+                    "checks/feature_robustness.png": png,
+                    "../secret.png": png,
+                    "checks/notes.png": base64.b64encode(b"nope").decode(),
+                },
+            }).encode()
+        )
 
     monkeypatch.setattr(
         "neuracore.ml.code_policy.clients.urllib.request.urlopen", fake_urlopen
@@ -119,6 +128,44 @@ def test_cli_client_keeps_a_figure_and_drops_a_bad_path(monkeypatch):
         "sonnet", "https://tunnel.example", "bridge-token"
     ).complete("write a policy")
     assert bundle.figures == {"checks/feature_robustness.png": png}
+
+
+def test_cli_client_saves_a_file_before_the_final_reply(monkeypatch):
+    png = base64.b64encode(b"\x89PNG\r\n\x1a\nrest").decode()
+    partial = json.dumps({
+        "files": {"policy.py": "class Policy:\n    pass\n"},
+        "figures": {
+            "checks/feature_robustness.png": png,
+            "../secret.png": png,
+        },
+    }).encode()
+    final = json.dumps({
+        "text": "class Policy:\n    pass\n",
+        "files": {
+            "policy.py": "class Policy:\n    pass\n",
+            "fit.py": "from policy import Policy\n",
+        },
+    }).encode()
+
+    def fake_urlopen(request, timeout):
+        del request, timeout
+        return _response(b"\n" + partial + b"\n" + final, chunk=24)
+
+    monkeypatch.setattr(
+        "neuracore.ml.code_policy.clients.urllib.request.urlopen", fake_urlopen
+    )
+    saved: list[PolicyBundle] = []
+    client = ClaudeCliClient("sonnet", "https://tunnel.example", "bridge-token")
+    client.watch(saved.append)
+
+    bundle = client.complete("write a policy")
+
+    assert len(saved) == 1
+    assert saved[0].policy_source == "class Policy:\n    pass\n"
+    assert saved[0].fit_source == ""
+    assert saved[0].figures == {"checks/feature_robustness.png": png}
+    assert bundle.fit_source == "from policy import Policy\n"
+    assert bundle.policy_source == "class Policy:\n    pass"
 
 
 class _Upstream(BaseHTTPRequestHandler):
@@ -338,6 +385,102 @@ def test_complete_sends_bytes_while_the_cli_is_still_running(monkeypatch):
                 break
             received += chunk
         assert b"sonnet:write" in received
+    finally:
+        release.set()
+        bridge.shutdown()
+
+
+def test_bridge_sends_a_written_file_before_the_cli_exits(monkeypatch):
+    import io
+    import os
+    import socket
+    import tarfile
+    import time
+
+    started = threading.Event()
+    release = threading.Event()
+
+    def slow_cli(model, prompt, workspace=None):
+        del model, prompt
+        assert workspace is not None
+        with open(
+            os.path.join(workspace, "policy.py"), "w", encoding="utf-8"
+        ) as handle:
+            handle.write("class Policy:\n    pass\n")
+        os.makedirs(os.path.join(workspace, "checks"), exist_ok=True)
+        with open(
+            os.path.join(workspace, "checks", "feature_robustness.png"), "wb"
+        ) as handle:
+            handle.write(b"\x89PNG\r\n\x1a\nrest")
+        started.set()
+        assert release.wait(5)
+        return "class Policy:\n    pass\n"
+
+    monkeypatch.setattr(
+        "neuracore.ml.code_policy.cli_bridge.run_claude_cli",
+        slow_cli,
+    )
+    monkeypatch.setattr(
+        "neuracore.ml.code_policy.cli_bridge._OUTPUT_POLL_S",
+        0.05,
+    )
+    bridge = serve("127.0.0.1", 0, "bridge-token", "http://127.0.0.1:9")
+    bridge_thread = threading.Thread(target=bridge.serve_forever, daemon=True)
+    bridge_thread.start()
+    host, port = bridge.server_address
+    archive = io.BytesIO()
+    with tarfile.open(fileobj=archive, mode="w:gz") as handle:
+        payload = b"{}\n"
+        info = tarfile.TarInfo("manifest.json")
+        info.size = len(payload)
+        handle.addfile(info, io.BytesIO(payload))
+    try:
+        uploaded = urllib.request.Request(
+            f"http://{host}:{port}/workspace",
+            data=archive.getvalue(),
+            method="POST",
+            headers={
+                "Content-Type": "application/gzip",
+                "Authorization": "Bearer bridge-token",
+            },
+        )
+        workspace_id = json.loads(
+            urllib.request.urlopen(uploaded, timeout=5).read().decode()
+        )["id"]
+        body = json.dumps({
+            "model": "sonnet",
+            "prompt": "write",
+            "workspace_id": workspace_id,
+        }).encode()
+        request = (
+            f"POST /complete HTTP/1.1\r\nHost: {host}:{port}\r\n"
+            "Authorization: Bearer bridge-token\r\n"
+            f"Content-Length: {len(body)}\r\n"
+            "Content-Type: application/json\r\n"
+            "Connection: close\r\n\r\n"
+        ).encode() + body
+        sock = socket.create_connection((host, port), timeout=5)
+        sock.sendall(request)
+        received = b""
+        deadline = time.monotonic() + 3
+        assert started.wait(2)
+        while (
+            b"class Policy" not in received or b"feature_robustness.png" not in received
+        ) and time.monotonic() < deadline:
+            chunk = sock.recv(4096)
+            if not chunk:
+                break
+            received += chunk
+        assert b"class Policy" in received
+        assert b"feature_robustness.png" in received
+        assert b'"text"' not in received
+        release.set()
+        while time.monotonic() < deadline + 3:
+            chunk = sock.recv(4096)
+            if not chunk:
+                break
+            received += chunk
+        assert b'"text"' in received
     finally:
         release.set()
         bridge.shutdown()

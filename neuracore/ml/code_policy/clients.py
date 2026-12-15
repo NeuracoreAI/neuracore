@@ -8,8 +8,9 @@ import shutil
 import subprocess
 import urllib.error
 import urllib.request
+from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Protocol
+from typing import Any, Protocol
 
 from neuracore_types import CodePolicyProvider
 
@@ -165,6 +166,93 @@ class CodingAgentClient:
             raise RuntimeError(f"The coding agent request failed: {error}") from error
 
 
+def _bundle_from_maps(text: str, files: dict, figures: Any) -> PolicyBundle:
+    """Build a bundle from a bridge event.
+
+    Args:
+        text: The policy text, when this event is the CLI's final reply.
+        files: Bundle files keyed by name. Missing names are empty.
+        figures: Base64 images keyed by a checks/ path.
+
+    Returns:
+        The files that event carried.
+    """
+
+    def _file(name: str) -> str:
+        value = files.get(name, "")
+        return value if isinstance(value, str) else ""
+
+    policy = text.strip() or _file("policy.py")
+    return PolicyBundle(
+        policy_source=policy,
+        fit_source=_file("fit.py"),
+        parameters=_file("parameters.json"),
+        fit_report=_file("fit_report.json"),
+        readme=_file("README.md"),
+        figures=figures_from_payload(figures),
+    )
+
+
+def _json_object(line: bytes) -> dict | None:
+    """Parse one JSON object, or None for a blank keepalive."""
+    text = line.decode(errors="replace").strip()
+    if not text:
+        return None
+    try:
+        payload = json.loads(text)
+    except json.JSONDecodeError:
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
+def _read_bridge_events(
+    response: Any, on_output: Callable[[PolicyBundle], None] | None
+) -> dict:
+    """Read the bridge body, saving each file snapshot as it arrives.
+
+    Args:
+        response: The HTTP response. ``read`` may return the body in pieces.
+        on_output: Called with each snapshot that is not the final reply.
+
+    Returns:
+        The last object, which carries ``text`` or ``error``.
+
+    Raises:
+        RuntimeError: The body ended without a reply.
+    """
+    pending = b""
+    final: dict | None = None
+
+    def take(event: dict) -> None:
+        nonlocal final
+        if "text" in event or "error" in event:
+            final = event
+            return
+        if on_output is None:
+            return
+        files = event.get("files", {})
+        if not isinstance(files, dict):
+            files = {}
+        on_output(_bundle_from_maps("", files, event.get("figures", {})))
+
+    while True:
+        piece = response.read(65536)
+        if not piece:
+            break
+        pending += piece
+        while b"\n" in pending:
+            line, pending = pending.split(b"\n", 1)
+            event = _json_object(line)
+            if event is not None:
+                take(event)
+    event = _json_object(pending)
+    if event is not None:
+        take(event)
+    if final is None:
+        raise RuntimeError("The Claude bridge returned an empty reply.")
+    return final
+
+
 def _read_bundle(workspace: str) -> PolicyBundle:
     files = {}
     for name in ("policy.py", *_BUNDLE_FILES):
@@ -281,6 +369,15 @@ class ClaudeCliClient:
         self._bridge_url = bridge_url.rstrip("/")
         self._bridge_token = bridge_token
         self._workspace_id = ""
+        self._on_output: Callable[[PolicyBundle], None] | None = None
+
+    def watch(self, on_output: Callable[[PolicyBundle], None]) -> None:
+        """Save each file snapshot the bridge sends before the CLI exits.
+
+        Args:
+            on_output: Called with the files that changed since the last snapshot.
+        """
+        self._on_output = on_output
 
     def bind_workspace(self, workspace_id: str) -> None:
         """Remember the demonstration archive the bridge already stored.
@@ -327,36 +424,23 @@ class ClaudeCliClient:
         )
         try:
             with urllib.request.urlopen(request, timeout=660) as response:
-                body = json.loads(response.read().decode())
+                body = _read_bridge_events(response, self._on_output)
         except urllib.error.HTTPError as error:
             detail = error.read().decode(errors="replace")[:500]
             raise RuntimeError(
                 f"The Claude bridge rejected the request: {detail}"
             ) from error
+        except RuntimeError:
+            raise
         except Exception as error:
             raise RuntimeError(f"The Claude bridge request failed: {error}") from error
-        if isinstance(body, dict):
-            failure = body.get("error")
-            if isinstance(failure, str) and failure:
-                raise RuntimeError(f"The Claude bridge rejected the request: {failure}")
-        text = body.get("text", "") if isinstance(body, dict) else ""
+        failure = body.get("error")
+        if isinstance(failure, str) and failure:
+            raise RuntimeError(f"The Claude bridge rejected the request: {failure}")
+        text = body.get("text", "")
         if not isinstance(text, str) or not text.strip():
             raise RuntimeError("The Claude bridge returned an empty reply.")
-        files = body.get("files", {}) if isinstance(body, dict) else {}
+        files = body.get("files", {})
         if not isinstance(files, dict):
             files = {}
-
-        def _file(name: str) -> str:
-            value = files.get(name, "")
-            return value if isinstance(value, str) else ""
-
-        return PolicyBundle(
-            policy_source=text.strip(),
-            fit_source=_file("fit.py"),
-            parameters=_file("parameters.json"),
-            fit_report=_file("fit_report.json"),
-            readme=_file("README.md"),
-            figures=figures_from_payload(
-                body.get("figures", {}) if isinstance(body, dict) else {}
-            ),
-        )
+        return _bundle_from_maps(text, files, body.get("figures", {}))

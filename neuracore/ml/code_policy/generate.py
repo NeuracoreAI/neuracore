@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import io
 import json
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -601,6 +602,14 @@ def _accept(
     return error, rollouts, seen, ready
 
 
+def _notify(
+    on_output: Callable[[PolicyBundle], None] | None, bundle: PolicyBundle
+) -> None:
+    """Hand a model bundle to the worker as soon as the model returns it."""
+    if on_output is not None:
+        on_output(bundle)
+
+
 def _keep(
     result: GenerationResult,
     error: float,
@@ -628,6 +637,7 @@ def generate(
     input_types: list[str],
     output_types: list[str],
     images: dict | None = None,
+    on_output: Callable[[PolicyBundle], None] | None = None,
 ) -> GenerationResult:
     """Run one agent, then ask it to refit on every recording.
 
@@ -644,6 +654,8 @@ def generate(
         output_types: Action data types.
         images: Camera frames keyed by recording id, then sync-point index,
             then camera name. Empty when the job has no RGB input.
+        on_output: Called with each bundle as soon as the model returns it,
+            before that bundle is scored and before the refit starts.
 
     Returns:
         The program, the rest of the bundle, and the held-out rollouts.
@@ -657,6 +669,7 @@ def generate(
                 _prompt(episodes, fit, held_out, input_types, output_types, horizon)
             )
         )
+        _notify(on_output, bundle)
         error, rollouts, seen, kept = _accept(
             bundle, episodes.recordings, output_types, horizon, images
         )
@@ -678,6 +691,7 @@ def generate(
                 )
             )
         )
+        _notify(on_output, refit)
         refit_error, refit_rollouts, refit_seen, refit_kept = _accept(
             refit, episodes.recordings, output_types, horizon, images
         )
