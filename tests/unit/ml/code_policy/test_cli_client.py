@@ -155,6 +155,132 @@ def test_qwen_client_calls_the_cloud_run_chat_endpoint(monkeypatch):
     assert bundle.policy_source == "class Policy:\n"
 
 
+def _choice(message: dict) -> bytes:
+    return json.dumps({"choices": [{"message": message}]}).encode()
+
+
+def _write_call(name: str, content: str, call_id: str) -> dict:
+    return {
+        "id": call_id,
+        "type": "function",
+        "function": {
+            "name": "write_file",
+            "arguments": json.dumps({"path": name, "content": content}),
+        },
+    }
+
+
+def test_qwen_workspace_writes_the_bundle_and_runs_fit(monkeypatch, tmp_path):
+    files = {
+        "policy.py": "class Policy:\n    pass\n",
+        "fit.py": "print('fit')\n",
+        "parameters.json": "{}\n",
+        "fit_report.json": "{}\n",
+        "README.md": "notes\n",
+    }
+    calls = []
+    saved = []
+
+    def fake_urlopen(request, timeout):
+        assert request.full_url == QWEN_CHAT_URL
+        assert timeout == QWEN_TIMEOUT_SECONDS
+        body = json.loads(request.data.decode())
+        calls.append(body)
+        if len(calls) == 1:
+            assert body["messages"][0]["content"].startswith(
+                "You are in a demonstration"
+            )
+            assert any(
+                tool["function"]["name"] == "write_file" for tool in body["tools"]
+            )
+            return _response(
+                _choice({
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        _write_call(name, text, f"call-{index}")
+                        for index, (name, text) in enumerate(files.items())
+                    ],
+                })
+            )
+        if len(calls) == 2:
+            assert calls[1]["messages"][-1]["role"] == "tool"
+            return _response(
+                _choice({
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [{
+                        "id": "call-run",
+                        "type": "function",
+                        "function": {
+                            "name": "run_python",
+                            "arguments": json.dumps({"path": "fit.py"}),
+                        },
+                    }],
+                })
+            )
+        return _response(_choice({"role": "assistant", "content": "done"}))
+
+    def fake_run(command, cwd, capture_output, text, timeout, env, check):
+        del capture_output, text, timeout, check
+        assert command[0]
+        assert command[1].endswith("fit.py")
+        assert cwd == str(tmp_path)
+        assert "CODE_POLICY_API_KEY" not in env
+        return subprocess.CompletedProcess(command, 0, stdout="fitted\n", stderr="")
+
+    monkeypatch.setenv("CODE_POLICY_API_KEY", "secret")
+    monkeypatch.setattr(
+        "neuracore.ml.code_policy.clients.urllib.request.urlopen", fake_urlopen
+    )
+    monkeypatch.setattr("neuracore.ml.code_policy.clients.subprocess.run", fake_run)
+    client = CodingAgentClient(CodePolicyProvider.QWEN, "qwen4", "sk-qwen")
+    client.bind_workspace(str(tmp_path))
+    client.watch(saved.append)
+
+    bundle = client.complete("write a policy")
+
+    assert bundle.policy_source == files["policy.py"]
+    assert bundle.fit_source == files["fit.py"]
+    assert bundle.parameters == "{}\n"
+    assert bundle.readme == "notes\n"
+    assert saved[-1].policy_source == files["policy.py"]
+    assert (tmp_path / "fit.py").read_text() == files["fit.py"]
+
+
+def test_qwen_workspace_refuses_a_path_outside_it(monkeypatch, tmp_path):
+    calls = []
+
+    def fake_urlopen(request, timeout):
+        del timeout
+        body = json.loads(request.data.decode())
+        calls.append(body)
+        if len(calls) == 1:
+            return _response(
+                _choice({
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        _write_call("../outside.txt", "nope", "call-out"),
+                    ],
+                })
+            )
+        return _response(_choice({"role": "assistant", "content": "done"}))
+
+    monkeypatch.setattr(
+        "neuracore.ml.code_policy.clients.urllib.request.urlopen", fake_urlopen
+    )
+    client = CodingAgentClient(CodePolicyProvider.QWEN, "qwen4", "sk-qwen")
+    client.bind_workspace(str(tmp_path))
+
+    with pytest.raises(RuntimeError, match="did not write policy.py"):
+        client.complete("write a policy")
+
+    result = calls[1]["messages"][-1]["content"]
+    assert "workspace" in result
+    assert not (tmp_path.parent / "outside.txt").exists()
+
+
 def test_bridge_forwards_effort_and_rejects_an_unknown_level(monkeypatch):
     seen = {}
 

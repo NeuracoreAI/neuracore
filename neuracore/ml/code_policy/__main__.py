@@ -11,7 +11,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-from neuracore_types import CodePolicyJob, CodePolicyJobStatus
+from neuracore_types import CodePolicyJob, CodePolicyJobStatus, CodePolicyProvider
 
 from neuracore.core.data.dataset import SynchronizedDataset
 from neuracore.ml.code_policy.clients import (
@@ -211,11 +211,16 @@ def main() -> None:
         )
         if isinstance(client, ClaudeCliClient) and bridge_url and bridge_token:
             client.bind_workspace(upload_workspace(directory, bridge_url, bridge_token))
+        if (
+            isinstance(client, CodingAgentClient)
+            and job.provider.value == CodePolicyProvider.QWEN.value
+        ):
+            client.bind_workspace(str(directory))
 
         def save(bundle: PolicyBundle) -> None:
             _post_output(f"{job_url}/output", token, bundle)
 
-        if isinstance(client, ClaudeCliClient):
+        if isinstance(client, (ClaudeCliClient, CodingAgentClient)):
             client.watch(save)
         result = generate(
             episodes,

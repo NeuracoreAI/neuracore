@@ -6,6 +6,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import urllib.error
 import urllib.request
 from collections.abc import Callable
@@ -93,10 +94,302 @@ class ModelClient(Protocol):
 OPENAI_CHAT_URL = "https://api.openai.com/v1/chat/completions"
 QWEN_CHAT_URL = "https://qwen4-api-m4u4hq7x4a-uc.a.run.app/v1/chat/completions"
 QWEN_TIMEOUT_SECONDS = 1800
+_QWEN_TOOL_TURNS = 24
+_QWEN_READ_CHARS = 60_000
+_QWEN_TOOL_RESULT_CHARS = 12_000
+_QWEN_LIST_LIMIT = 200
+_QWEN_RUN_TIMEOUT_SECONDS = 600
+_QWEN_HIDDEN_ENV = frozenset({
+    "NEURACORE_API_KEY",
+    "CODE_POLICY_API_KEY",
+    "CODE_POLICY_CLI_TOKEN",
+})
+_QWEN_WORKSPACE_PROMPT = (
+    "You are in a demonstration directory. Work only in this directory. "
+    "Use list_dir, read_file, write_file, and run_python. Do not use the network. "
+    "Write policy.py, fit.py, parameters.json, fit_report.json, and README.md. "
+    "policy.py defines class Policy with reset(), predict(observation, horizon), "
+    "and on_action_issued(action). "
+    "policy.py reads fitted constants from the global PARAMETERS and does not "
+    "import os or call open. "
+    "fit.py may import os and open the workspace under "
+    'if __name__ == "__main__". '
+    "Run fit.py with run_python before you finish. "
+    "You may also save PNG or JPEG files under checks/. "
+    "recordings/ is read-only."
+)
+_QWEN_TOOLS = (
+    {
+        "type": "function",
+        "function": {
+            "name": "list_dir",
+            "description": "List one directory inside the workspace.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Relative directory. . is the workspace root.",
+                    }
+                },
+                "required": ["path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "read_file",
+            "description": "Read a text file inside the workspace.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "File relative to the workspace.",
+                    }
+                },
+                "required": ["path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "write_file",
+            "description": "Write a text file. recordings/ is read-only.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "File relative to the workspace.",
+                    },
+                    "content": {"type": "string", "description": "The full file text."},
+                },
+                "required": ["path", "content"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "run_python",
+            "description": "Run a Python file in the workspace, such as fit.py.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Python file relative to the workspace.",
+                    }
+                },
+                "required": ["path"],
+            },
+        },
+    },
+)
+
+
+def _clip(text: str, limit: int) -> str:
+    """Keep the start of a tool result so the next request stays small."""
+    if len(text) <= limit:
+        return text
+    return text[:limit] + "\n... truncated"
+
+
+def _workspace_path(root: str, relative: str) -> str:
+    """Resolve a workspace-relative path, rejecting anything outside it.
+
+    Args:
+        root: The demonstration directory.
+        relative: A path the model asked for.
+
+    Returns:
+        The absolute path inside the workspace.
+
+    Raises:
+        ValueError: The path is missing or leaves the workspace.
+    """
+    if not isinstance(relative, str) or not relative.strip():
+        raise ValueError("The path is missing.")
+    root_real = os.path.realpath(root)
+    candidate = os.path.realpath(os.path.join(root_real, relative))
+    try:
+        inside = os.path.commonpath([root_real, candidate]) == root_real
+    except ValueError:
+        inside = False
+    if not inside:
+        raise ValueError("The path leaves the workspace.")
+    return candidate
+
+
+def _reject_recordings(root: str, path: str) -> None:
+    """Refuse a write or a run under the demonstration recordings.
+
+    Args:
+        root: The demonstration directory.
+        path: An absolute path already inside the workspace.
+
+    Raises:
+        ValueError: The path is the recordings directory or a file inside it.
+    """
+    relative = os.path.relpath(path, os.path.realpath(root))
+    head = relative.split(os.sep, 1)[0]
+    if head == "recordings":
+        raise ValueError("recordings are read-only.")
+
+
+def _tool_arguments(call: dict) -> dict[str, Any]:
+    """The arguments of one tool call, or an empty object when they are absent.
+
+    Args:
+        call: One entry from the model's ``tool_calls`` list.
+
+    Returns:
+        The decoded arguments.
+
+    Raises:
+        TypeError: The arguments are not a JSON object.
+    """
+    function = call.get("function")
+    if not isinstance(function, dict):
+        return {}
+    raw = function.get("arguments", {})
+    if isinstance(raw, dict):
+        return raw
+    if not isinstance(raw, str) or not raw.strip():
+        return {}
+    parsed = json.loads(raw)
+    if not isinstance(parsed, dict):
+        raise TypeError("Tool arguments must be a JSON object.")
+    return parsed
+
+
+def _run_workspace_tool(root: str, name: str, args: dict[str, Any]) -> str:
+    """Run one Qwen tool inside the demonstration directory.
+
+    Args:
+        root: The demonstration directory.
+        name: The tool the model called.
+        args: The tool arguments.
+
+    Returns:
+        Text the model should see, including a refusal when the call is not
+        allowed.
+    """
+    try:
+        if name == "list_dir":
+            return _list_dir(root, args.get("path", "."))
+        if name == "read_file":
+            return _read_text(root, args.get("path", ""))
+        if name == "write_file":
+            return _write_text(root, args.get("path", ""), args.get("content"))
+        if name == "run_python":
+            return _run_python(root, args.get("path", ""))
+    except (OSError, ValueError, TypeError, subprocess.TimeoutExpired) as error:
+        return str(error)
+    return f"{name} is not a workspace tool."
+
+
+def _list_dir(root: str, relative: Any) -> str:
+    """List one directory, capped so a camera folder does not flood the reply."""
+    path = _workspace_path(root, relative if isinstance(relative, str) else "")
+    if not os.path.isdir(path):
+        raise ValueError("That path is not a directory.")
+    names = sorted(os.listdir(path))
+    shown = names[:_QWEN_LIST_LIMIT]
+    lines = "\n".join(shown)
+    if len(names) > _QWEN_LIST_LIMIT:
+        lines += f"\n... {len(names) - _QWEN_LIST_LIMIT} more"
+    return lines or "(empty)"
+
+
+def _read_text(root: str, relative: Any) -> str:
+    """Read one text file, keeping the start when it is long."""
+    path = _workspace_path(root, relative if isinstance(relative, str) else "")
+    if not os.path.isfile(path):
+        raise ValueError("That path is not a file.")
+    with open(path, encoding="utf-8") as handle:
+        return _clip(handle.read(), _QWEN_READ_CHARS)
+
+
+def _write_text(root: str, relative: Any, content: Any) -> str:
+    """Write one text file, leaving the recordings untouched."""
+    if not isinstance(content, str):
+        raise TypeError("content must be text.")
+    path = _workspace_path(root, relative if isinstance(relative, str) else "")
+    _reject_recordings(root, path)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.write(content)
+    return f"Wrote {os.path.relpath(path, os.path.realpath(root))}."
+
+
+def _run_python(root: str, relative: Any) -> str:
+    """Run one Python file in the workspace without the job's API keys."""
+    path = _workspace_path(root, relative if isinstance(relative, str) else "")
+    _reject_recordings(root, path)
+    if not path.endswith(".py") or not os.path.isfile(path):
+        raise ValueError("run_python needs a Python file in the workspace.")
+    env = {
+        key: value for key, value in os.environ.items() if key not in _QWEN_HIDDEN_ENV
+    }
+    completed = subprocess.run(
+        [sys.executable, path],
+        cwd=os.path.realpath(root),
+        capture_output=True,
+        text=True,
+        timeout=_QWEN_RUN_TIMEOUT_SECONDS,
+        env=env,
+        check=False,
+    )
+    output = (completed.stdout or "") + (completed.stderr or "")
+    status = (
+        "exited 0" if completed.returncode == 0 else f"exited {completed.returncode}"
+    )
+    return _clip(f"{status}\n{output}".strip(), _QWEN_TOOL_RESULT_CHARS)
+
+
+def _partial_bundle(workspace: str) -> PolicyBundle | None:
+    """The bundle files written so far, or None when none exist yet.
+
+    Args:
+        workspace: The demonstration directory.
+
+    Returns:
+        A bundle of the non-empty files, including any check images the report
+        names.
+    """
+    files: dict[str, str] = {}
+    for name in ("policy.py", *_BUNDLE_FILES):
+        path = os.path.join(workspace, name)
+        try:
+            with open(path, encoding="utf-8") as handle:
+                text = handle.read()
+        except (OSError, UnicodeError):
+            continue
+        if text.strip():
+            files[name] = text
+    if not files:
+        return None
+    report = files.get("fit_report.json", "")
+    return PolicyBundle(
+        policy_source=files.get("policy.py", ""),
+        fit_source=files.get("fit.py", ""),
+        parameters=files.get("parameters.json", ""),
+        fit_report=report,
+        readme=files.get("README.md", ""),
+        figures=read_check_figures(workspace, report) if report else {},
+    )
 
 
 class CodingAgentClient:
-    """Calls Anthropic, OpenAI, or Qwen with the job's key and model id."""
+    """Calls Anthropic, OpenAI, or Qwen with the job's key and model id.
+
+    Qwen, given the demonstration directory, reads and writes that directory
+    through tools. Anthropic and OpenAI still answer in one chat reply.
+    """
 
     def __init__(
         self,
@@ -119,6 +412,25 @@ class CodingAgentClient:
         self._model = model
         self._api_key = api_key
         self._effort = _usable_effort(effort)
+        self._workspace = ""
+        self._on_output: Callable[[PolicyBundle], None] | None = None
+        self._published: tuple | None = None
+
+    def bind_workspace(self, directory: str) -> None:
+        """Remember the demonstration directory Qwen may read and write.
+
+        Args:
+            directory: The workspace the worker already wrote on this machine.
+        """
+        self._workspace = directory
+
+    def watch(self, on_output: Callable[[PolicyBundle], None]) -> None:
+        """Save bundle files as Qwen writes them, before the session ends.
+
+        Args:
+            on_output: Called when a bundle file changes.
+        """
+        self._on_output = on_output
 
     def complete(self, prompt: str) -> PolicyBundle:
         """Ask the configured model to write a policy.
@@ -127,12 +439,15 @@ class CodingAgentClient:
             prompt: The instruction and the demonstration summary.
 
         Returns:
-            The reply, kept as the policy text. A key-based model has no
-            directory to write the other bundle files.
+            The files Qwen wrote, or the chat reply kept as the policy text
+            when this model has no workspace.
 
         Raises:
-            RuntimeError: The provider rejected the request.
+            RuntimeError: The provider rejected the request, or Qwen finished
+                without the bundle files.
         """
+        if self._provider is CodePolicyProvider.QWEN and self._workspace:
+            return self._complete_in_workspace(prompt)
         if self._provider is CodePolicyProvider.ANTHROPIC:
             text = self._anthropic(prompt)
         elif self._provider is CodePolicyProvider.QWEN:
@@ -191,6 +506,116 @@ class CodingAgentClient:
                 return json.loads(response.read().decode())
         except Exception as error:
             raise RuntimeError(f"The coding agent request failed: {error}") from error
+
+    def _complete_in_workspace(self, prompt: str) -> PolicyBundle:
+        """Let Qwen read and write the demonstration directory, then load it.
+
+        Args:
+            prompt: The instruction and the demonstration summary.
+
+        Returns:
+            The five bundle files on disk.
+
+        Raises:
+            RuntimeError: A request failed, or a bundle file is still missing.
+        """
+        messages: list[dict[str, Any]] = [
+            {"role": "system", "content": _QWEN_WORKSPACE_PROMPT},
+            {"role": "user", "content": prompt},
+        ]
+        for _ in range(_QWEN_TOOL_TURNS):
+            body = self._post(
+                QWEN_CHAT_URL,
+                {
+                    "model": self._model,
+                    "messages": messages,
+                    "tools": list(_QWEN_TOOLS),
+                },
+                {"Authorization": f"Bearer {self._api_key}"},
+                timeout=QWEN_TIMEOUT_SECONDS,
+            )
+            message = body["choices"][0]["message"]
+            if not isinstance(message, dict):
+                break
+            calls = message.get("tool_calls")
+            messages.append(_assistant_turn(message))
+            if not isinstance(calls, list) or not calls:
+                break
+            for index, call in enumerate(calls):
+                if not isinstance(call, dict):
+                    continue
+                messages.append({
+                    "role": "tool",
+                    "tool_call_id": call.get("id") or f"call_{index}",
+                    "content": _tool_result(self._workspace, call),
+                })
+            self._publish()
+        self._publish()
+        return _read_bundle(self._workspace, "Qwen agent")
+
+    def _publish(self) -> None:
+        """Hand the watcher a bundle when a file changed."""
+        if self._on_output is None or not self._workspace:
+            return
+        bundle = _partial_bundle(self._workspace)
+        if bundle is None:
+            return
+        signature = (
+            bundle.policy_source,
+            bundle.fit_source,
+            bundle.parameters,
+            bundle.fit_report,
+            bundle.readme,
+            tuple(sorted(bundle.figures)),
+        )
+        if signature == self._published:
+            return
+        self._published = signature
+        self._on_output(bundle)
+
+
+def _assistant_turn(message: dict) -> dict[str, Any]:
+    """The assistant message to send back, including any tool calls.
+
+    Args:
+        message: The choice message from the chat response.
+
+    Returns:
+        A message the next request can replay.
+    """
+    content = message.get("content")
+    turn: dict[str, Any] = {
+        "role": "assistant",
+        "content": content if isinstance(content, str) else "",
+    }
+    calls = message.get("tool_calls")
+    if isinstance(calls, list) and calls:
+        turn["tool_calls"] = calls
+    return turn
+
+
+def _tool_result(workspace: str, call: dict) -> str:
+    """Run one tool call and return the text result, including a bad call.
+
+    Args:
+        workspace: The demonstration directory.
+        call: One tool call from the model.
+
+    Returns:
+        The tool output, shortened when it is long.
+    """
+    function = call.get("function")
+    name = function.get("name") if isinstance(function, dict) else ""
+    if not isinstance(name, str) or not name:
+        return "The tool call has no name."
+    try:
+        args = _tool_arguments(call)
+    except (json.JSONDecodeError, ValueError, TypeError) as error:
+        return str(error)
+    return _clip(
+        _run_workspace_tool(workspace, name, args),
+        _QWEN_TOOL_RESULT_CHARS,
+    )
 
 
 def _bundle_from_maps(text: str, files: dict, figures: Any) -> PolicyBundle:
@@ -280,7 +705,19 @@ def _read_bridge_events(
     return final
 
 
-def _read_bundle(workspace: str) -> PolicyBundle:
+def _read_bundle(workspace: str, writer: str = "claude CLI") -> PolicyBundle:
+    """Read the five bundle files a workspace agent was required to write.
+
+    Args:
+        workspace: The demonstration directory.
+        writer: Who is blamed when a file is missing.
+
+    Returns:
+        The bundle, including check images named by the report.
+
+    Raises:
+        RuntimeError: A required file is missing or empty.
+    """
     files = {}
     for name in ("policy.py", *_BUNDLE_FILES):
         path = os.path.join(workspace, name)
@@ -288,9 +725,9 @@ def _read_bundle(workspace: str) -> PolicyBundle:
             with open(path, encoding="utf-8") as handle:
                 files[name] = handle.read()
         except OSError as error:
-            raise RuntimeError(f"The claude CLI did not write {name}.") from error
+            raise RuntimeError(f"The {writer} did not write {name}.") from error
         if not files[name].strip():
-            raise RuntimeError(f"The claude CLI did not write {name}.")
+            raise RuntimeError(f"The {writer} did not write {name}.")
     report = files["fit_report.json"]
     return PolicyBundle(
         policy_source=files["policy.py"],
