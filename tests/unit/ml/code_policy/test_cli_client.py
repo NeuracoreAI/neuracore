@@ -1,5 +1,6 @@
 """The Claude CLI client returns the CLI's text and does not pass an API key."""
 
+import base64
 import json
 import subprocess
 import threading
@@ -10,7 +11,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pytest
 
 from neuracore.ml.code_policy.cli_bridge import _tunnel_url, serve
-from neuracore.ml.code_policy.clients import CLI_BRIDGE_HEADER, ClaudeCliClient
+from neuracore.ml.code_policy.clients import (
+    CLI_BRIDGE_HEADER,
+    ClaudeCliClient,
+    PolicyBundle,
+)
 
 
 def test_cli_client_returns_stdout(monkeypatch):
@@ -82,6 +87,40 @@ def test_cli_client_calls_the_bridge_instead_of_the_local_binary(monkeypatch):
     assert bundle.policy_source == "class Policy:\n    pass"
 
 
+def test_cli_client_keeps_a_figure_and_drops_a_bad_path(monkeypatch):
+    png = base64.b64encode(b"\x89PNG\r\n\x1a\nrest").decode()
+
+    def fake_urlopen(request, timeout):
+        del request, timeout
+
+        class Response:
+            def read(self):
+                return json.dumps({
+                    "text": "class Policy:\n    pass\n",
+                    "figures": {
+                        "checks/feature_robustness.png": png,
+                        "../secret.png": png,
+                        "checks/notes.png": base64.b64encode(b"nope").decode(),
+                    },
+                }).encode()
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        return Response()
+
+    monkeypatch.setattr(
+        "neuracore.ml.code_policy.clients.urllib.request.urlopen", fake_urlopen
+    )
+    bundle = ClaudeCliClient(
+        "sonnet", "https://tunnel.example", "bridge-token"
+    ).complete("write a policy")
+    assert bundle.figures == {"checks/feature_robustness.png": png}
+
+
 class _Upstream(BaseHTTPRequestHandler):
     forwarded_bridge_header = None
 
@@ -150,6 +189,40 @@ def test_bridge_runs_the_cli_and_forwards_the_api(monkeypatch):
     finally:
         bridge.shutdown()
         upstream.shutdown()
+
+
+def test_bridge_returns_check_figures(monkeypatch):
+    png = base64.b64encode(b"\x89PNG\r\n\x1a\nrest").decode()
+    bundle = PolicyBundle(
+        policy_source="class Policy:\n    pass\n",
+        fit_source="from policy import Policy\n",
+        parameters="{}",
+        fit_report="{}",
+        readme="Goals.\n",
+        figures={"checks/feature_robustness.png": png},
+    )
+    monkeypatch.setattr(
+        "neuracore.ml.code_policy.cli_bridge.run_claude_cli",
+        lambda model, prompt, workspace=None: bundle,
+    )
+    bridge = serve("127.0.0.1", 0, "bridge-token", "http://127.0.0.1:9")
+    bridge_thread = threading.Thread(target=bridge.serve_forever, daemon=True)
+    bridge_thread.start()
+    base = f"http://127.0.0.1:{bridge.server_address[1]}"
+    try:
+        accepted = urllib.request.Request(
+            f"{base}/complete",
+            data=json.dumps({"model": "sonnet", "prompt": "write"}).encode(),
+            method="POST",
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": "Bearer bridge-token",
+            },
+        )
+        reply = json.loads(urllib.request.urlopen(accepted, timeout=5).read().decode())
+        assert reply["figures"] == {"checks/feature_robustness.png": png}
+    finally:
+        bridge.shutdown()
 
 
 def test_bridge_runs_claude_in_the_uploaded_workspace(monkeypatch):

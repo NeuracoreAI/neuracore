@@ -197,6 +197,7 @@ def main() -> None:
             "parameters": result.parameters,
             "fit_report": result.fit_report,
             "readme": result.readme,
+            "check_figures": result.check_figures,
             "selected_candidate": result.selected_candidate,
             "candidates": [candidate.model_dump() for candidate in result.candidates],
             "rollouts": [

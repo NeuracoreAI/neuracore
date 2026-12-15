@@ -116,6 +116,7 @@ def test_stub_predictions_match_the_rollout_the_console_reads():
         "three_quarter",
     }
     assert report["checks"]["feature_robustness"]["passed"] is True
+    assert result.check_figures == {}
     assert [rollout.epoch for rollout in result.rollouts] == [1]
 
     rollout = PolicyRollout.model_validate(result.rollouts[0].rollouts[0].model_dump())
@@ -316,3 +317,56 @@ def test_prompt_points_at_the_demonstration_directory():
     assert "README.md" in text
     assert "feature_robustness" in text
     assert "Replan only when" in text
+    assert "Omit figures and series" in text
+
+
+def test_a_named_figure_is_kept_and_a_bad_path_is_dropped():
+    png = io.BytesIO()
+    Image.new("RGB", (1, 1), (10, 20, 30)).save(png, format="PNG")
+    encoded = base64.b64encode(png.getvalue()).decode()
+    checks = {name: dict(row) for name, row in _CHECKS.items()}
+    checks["feature_robustness"] = {
+        "passed": True,
+        "note": "edges stay put",
+        "figures": [
+            "checks/feature_robustness.png",
+            "../secret.png",
+            "checks/missing.png",
+        ],
+        "series": {
+            "error": [0.1, 0.2],
+            "bad": ["nope"],
+            "flag": [True],
+            "long": [float(index) for index in range(501)],
+        },
+    }
+    bundle = PolicyBundle(
+        policy_source=STUB,
+        fit_source="from policy import Policy\n",
+        parameters="{}",
+        fit_report=json.dumps({"checks": checks}),
+        readme="The demonstrations show the motion.\n",
+        figures={"checks/feature_robustness.png": encoded},
+    )
+
+    class BundleClient:
+        def complete(self, prompt: str) -> PolicyBundle:
+            del prompt
+            return bundle
+
+    result = generate(
+        _episodes(),
+        BundleClient(),
+        candidate_count=1,
+        horizon=2,
+        input_types=["JOINT_POSITIONS"],
+        output_types=["JOINT_POSITIONS"],
+    )
+
+    report = json.loads(result.fit_report or "{}")
+    row = report["checks"]["feature_robustness"]
+    assert row["passed"] is True
+    assert row["figures"] == ["checks/feature_robustness.png"]
+    assert row["series"] == {"error": [0.1, 0.2]}
+    assert result.check_figures == {"checks/feature_robustness.png": encoded}
+    assert report["checks"]["action_interface"] == {"passed": True, "note": "ok"}

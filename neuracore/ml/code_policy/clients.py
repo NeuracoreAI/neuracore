@@ -8,10 +8,12 @@ import shutil
 import subprocess
 import urllib.error
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Protocol
 
 from neuracore_types import CodePolicyProvider
+
+from neuracore.ml.code_policy.figures import figures_from_payload, read_check_figures
 
 CLI_BRIDGE_HEADER = "X-Code-Policy-Bridge"
 NGROK_SKIP_HEADER = "ngrok-skip-browser-warning"
@@ -31,7 +33,8 @@ _CLI_WORKSPACE_PROMPT = (
     "policy.py reads fitted constants from the global PARAMETERS and does not "
     "import os or call open. "
     "fit.py may import os and open the workspace under "
-    'if __name__ == "__main__".'
+    'if __name__ == "__main__". '
+    "You may also save PNG or JPEG files under checks/."
 )
 _BUNDLE_FILES = ("fit.py", "parameters.json", "fit_report.json", "README.md")
 
@@ -46,6 +49,8 @@ class PolicyBundle:
         parameters: Fitted constants as JSON text.
         fit_report: The seven checks as JSON text.
         readme: The English account of goals, features, and limits.
+        figures: Base64 PNG or JPEG bytes keyed by a checks/ path. Empty when
+            the checker saved no image.
     """
 
     policy_source: str
@@ -53,6 +58,7 @@ class PolicyBundle:
     parameters: str = ""
     fit_report: str = ""
     readme: str = ""
+    figures: dict[str, str] = field(default_factory=dict)
 
     def files(self) -> dict[str, str]:
         """Return the bundle files other than the policy itself."""
@@ -170,12 +176,14 @@ def _read_bundle(workspace: str) -> PolicyBundle:
             raise RuntimeError(f"The claude CLI did not write {name}.") from error
         if not files[name].strip():
             raise RuntimeError(f"The claude CLI did not write {name}.")
+    report = files["fit_report.json"]
     return PolicyBundle(
         policy_source=files["policy.py"],
         fit_source=files["fit.py"],
         parameters=files["parameters.json"],
-        fit_report=files["fit_report.json"],
+        fit_report=report,
         readme=files["README.md"],
+        figures=read_check_figures(workspace, report),
     )
 
 
@@ -348,4 +356,7 @@ class ClaudeCliClient:
             parameters=_file("parameters.json"),
             fit_report=_file("fit_report.json"),
             readme=_file("README.md"),
+            figures=figures_from_payload(
+                body.get("figures", {}) if isinstance(body, dict) else {}
+            ),
         )
