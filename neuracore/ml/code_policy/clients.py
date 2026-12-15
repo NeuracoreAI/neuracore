@@ -90,8 +90,13 @@ class ModelClient(Protocol):
         ...
 
 
+OPENAI_CHAT_URL = "https://api.openai.com/v1/chat/completions"
+QWEN_CHAT_URL = "https://qwen4-api-m4u4hq7x4a-uc.a.run.app/v1/chat/completions"
+QWEN_TIMEOUT_SECONDS = 1800
+
+
 class CodingAgentClient:
-    """Calls Anthropic or OpenAI with the job's key and model id."""
+    """Calls Anthropic, OpenAI, or Qwen with the job's key and model id."""
 
     def __init__(
         self,
@@ -103,11 +108,12 @@ class CodingAgentClient:
         """Remember which model and key this client calls.
 
         Args:
-            provider: Anthropic or OpenAI.
-            model: The provider's model id.
+            provider: Anthropic, OpenAI, or Qwen.
+            model: The provider's model id. Qwen's Cloud Run model id is
+                ``qwen4``.
             api_key: The key for that provider. It stays on this client.
             effort: Claude reasoning effort. Empty keeps the model's default.
-                OpenAI ignores it.
+                OpenAI and Qwen ignore it.
         """
         self._provider = provider
         self._model = model
@@ -129,8 +135,10 @@ class CodingAgentClient:
         """
         if self._provider is CodePolicyProvider.ANTHROPIC:
             text = self._anthropic(prompt)
+        elif self._provider is CodePolicyProvider.QWEN:
+            text = self._chat(QWEN_CHAT_URL, prompt, timeout=QWEN_TIMEOUT_SECONDS)
         else:
-            text = self._openai(prompt)
+            text = self._chat(OPENAI_CHAT_URL, prompt)
         return PolicyBundle(policy_source=text)
 
     def _anthropic(self, prompt: str) -> str:
@@ -152,19 +160,26 @@ class CodingAgentClient:
         parts = body.get("content", [])
         return "".join(part.get("text", "") for part in parts if isinstance(part, dict))
 
-    def _openai(self, prompt: str) -> str:
+    def _chat(self, url: str, prompt: str, timeout: int = 300) -> str:
         payload = {
             "model": self._model,
             "messages": [{"role": "user", "content": prompt}],
         }
         body = self._post(
-            "https://api.openai.com/v1/chat/completions",
+            url,
             payload,
             {"Authorization": f"Bearer {self._api_key}"},
+            timeout=timeout,
         )
         return body["choices"][0]["message"]["content"]
 
-    def _post(self, url: str, payload: dict, headers: dict[str, str]) -> dict:
+    def _post(
+        self,
+        url: str,
+        payload: dict,
+        headers: dict[str, str],
+        timeout: int = 300,
+    ) -> dict:
         request = urllib.request.Request(
             url,
             data=json.dumps(payload).encode(),
@@ -172,7 +187,7 @@ class CodingAgentClient:
             headers={**headers, "content-type": "application/json"},
         )
         try:
-            with urllib.request.urlopen(request, timeout=300) as response:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
                 return json.loads(response.read().decode())
         except Exception as error:
             raise RuntimeError(f"The coding agent request failed: {error}") from error

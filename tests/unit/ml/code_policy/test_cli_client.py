@@ -14,6 +14,8 @@ from neuracore_types import CodePolicyProvider
 from neuracore.ml.code_policy.cli_bridge import _tunnel_url, serve
 from neuracore.ml.code_policy.clients import (
     CLI_BRIDGE_HEADER,
+    QWEN_CHAT_URL,
+    QWEN_TIMEOUT_SECONDS,
     ClaudeCliClient,
     CodingAgentClient,
     PolicyBundle,
@@ -123,6 +125,32 @@ def test_anthropic_client_sends_effort(monkeypatch):
 
     bundle = CodingAgentClient(
         CodePolicyProvider.ANTHROPIC, "claude-sonnet", "sk-test", "max"
+    ).complete("write a policy")
+    assert bundle.policy_source == "class Policy:\n"
+
+
+def test_qwen_client_calls_the_cloud_run_chat_endpoint(monkeypatch):
+    def fake_urlopen(request, timeout):
+        assert request.full_url == QWEN_CHAT_URL
+        assert request.get_header("Authorization") == "Bearer sk-qwen"
+        assert timeout == QWEN_TIMEOUT_SECONDS
+        body = json.loads(request.data.decode())
+        assert body == {
+            "model": "qwen4",
+            "messages": [{"role": "user", "content": "write a policy"}],
+        }
+        return _response(
+            json.dumps(
+                {"choices": [{"message": {"content": "class Policy:\n"}}]}
+            ).encode()
+        )
+
+    monkeypatch.setattr(
+        "neuracore.ml.code_policy.clients.urllib.request.urlopen", fake_urlopen
+    )
+
+    bundle = CodingAgentClient(
+        CodePolicyProvider.QWEN, "qwen4", "sk-qwen", "high"
     ).complete("write a policy")
     assert bundle.policy_source == "class Policy:\n"
 
