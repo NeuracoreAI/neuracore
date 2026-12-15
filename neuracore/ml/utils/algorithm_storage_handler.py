@@ -15,6 +15,10 @@ from neuracore.ml.utils.validate import AlgorithmCheck
 
 logger = logging.getLogger(__name__)
 
+# Most unused parameter names sent to the backend. A model that leaves a large
+# submodule unused could otherwise produce an algorithm record too big to save.
+MAX_STORED_UNUSED_PARAMETER_NAMES = 200
+
 
 class AlgorithmStorageHandler(UploadStorageMixin):
     """Handles storage operations for algorithms."""
@@ -29,6 +33,7 @@ class AlgorithmStorageHandler(UploadStorageMixin):
         self.algorithm_id = algorithm_id
         self.log_to_cloud = self.algorithm_id is not None
         self.org_id = get_current_org()
+        self.algorithm_metadata: dict = {}
         if self.log_to_cloud:
             session = thread_local_session(retry_transient=True)
             url = f"{API_URL}/org/{self.org_id}/algorithms/{self.algorithm_id}"
@@ -37,6 +42,19 @@ class AlgorithmStorageHandler(UploadStorageMixin):
                 raise ValueError(
                     f"Algorithm {self.algorithm_id} not found or access denied."
                 )
+            self.algorithm_metadata = response.json()
+
+    def may_have_unused_parameters(self) -> bool:
+        """Return whether multi-GPU training must search for unused parameters.
+
+        Validation records the trainable parameters that receive no gradient.
+        An empty list means every parameter is used, so the faster setting is
+        safe. A missing value means the algorithm was validated before this
+        was recorded, or the run failed before the check; it is treated as
+        possibly unused so that training does not crash.
+        """
+        unused_parameter_names = self.algorithm_metadata.get("unused_parameter_names")
+        return unused_parameter_names is None or len(unused_parameter_names) > 0
 
     def save_algorithm_validation_error(self, error_message: str) -> None:
         """Save error message from failed algorithm validation.
@@ -94,12 +112,20 @@ class AlgorithmStorageHandler(UploadStorageMixin):
             error_message: Error message if validation failed.
         """
         assert self.algorithm_id is not None, "Algorithm ID not provided"
-        # check if all values in model (checklist) are true
-        success = all(list(checklist.model_dump(mode="json").values()))
+        unused_parameter_names = checklist.unused_parameter_names
+        if unused_parameter_names is not None:
+            # Keep the algorithm record small; training only needs to know
+            # whether the list is empty. The full list is in the validation log.
+            unused_parameter_names = unused_parameter_names[
+                :MAX_STORED_UNUSED_PARAMETER_NAMES
+            ]
         dict_to_save = {
-            "validation_checklist": checklist.model_dump(mode="json"),
+            "validation_checklist": checklist.model_dump(
+                mode="json", exclude={"unused_parameter_names"}
+            ),
+            "unused_parameter_names": unused_parameter_names,
         }
-        if success:
+        if checklist.all_checks_passed():
             dict_to_save["validation_status"] = "available"
         else:
             dict_to_save["validation_status"] = "validation_failed"
