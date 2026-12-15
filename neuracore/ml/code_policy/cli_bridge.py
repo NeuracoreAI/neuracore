@@ -37,6 +37,7 @@ from neuracore_types.code_policy.check_figures import (
 
 from neuracore.ml.code_policy.clients import (
     CLI_BRIDGE_HEADER,
+    CLI_EFFORTS,
     PolicyBundle,
     run_claude_cli,
 )
@@ -290,6 +291,12 @@ def build_handler(token: str, upstream: str) -> type[BaseHTTPRequestHandler]:
                 return
             model = payload.get("model") if isinstance(payload, dict) else None
             prompt = payload.get("prompt") if isinstance(payload, dict) else None
+            effort = payload.get("effort") if isinstance(payload, dict) else None
+            if effort is None or effort == "":
+                effort = None
+            elif not isinstance(effort, str) or effort not in CLI_EFFORTS:
+                self._send(400, {"error": "The effort level is not usable."})
+                return
             workspace_id = (
                 payload.get("workspace_id") if isinstance(payload, dict) else None
             )
@@ -321,7 +328,12 @@ def build_handler(token: str, upstream: str) -> type[BaseHTTPRequestHandler]:
                         extract = _extract_workspace(workspace_id)
                         extracted["path"] = extract
                     with _cli_lock:
-                        result = run_claude_cli(model, prompt, extract or None)
+                        result = run_claude_cli(
+                            model,
+                            prompt,
+                            extract or None,
+                            effort=effort if isinstance(effort, str) else None,
+                        )
                     if isinstance(result, PolicyBundle):
                         outcome["text"] = result.policy_source
                         outcome["files"] = json.dumps(result.files())

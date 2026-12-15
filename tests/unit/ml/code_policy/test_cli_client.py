@@ -9,11 +9,13 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
+from neuracore_types import CodePolicyProvider
 
 from neuracore.ml.code_policy.cli_bridge import _tunnel_url, serve
 from neuracore.ml.code_policy.clients import (
     CLI_BRIDGE_HEADER,
     ClaudeCliClient,
+    CodingAgentClient,
     PolicyBundle,
 )
 
@@ -48,6 +50,7 @@ def _response(payload: bytes, chunk: int | None = None):
 def test_cli_client_returns_stdout(monkeypatch):
     def fake_run(command, input, text, capture_output, check, cwd=None):
         assert command[:2] == ["claude", "-p"]
+        assert "--effort" not in command
         assert command[command.index("--tools") + 1] == ""
         assert "--permission-mode" not in command
         system_prompt = command[command.index("--system-prompt") + 1]
@@ -67,6 +70,114 @@ def test_cli_client_returns_stdout(monkeypatch):
 
     bundle = ClaudeCliClient("sonnet").complete("write a policy")
     assert bundle.policy_source == "class Policy:\n    pass"
+
+
+def test_cli_client_passes_the_effort_level(monkeypatch):
+    def fake_run(command, input, text, capture_output, check, cwd=None):
+        del input, text, capture_output, check, cwd
+        assert command[command.index("--effort") + 1] == "xhigh"
+        return subprocess.CompletedProcess(
+            command, 0, stdout="class Policy:\n", stderr=""
+        )
+
+    monkeypatch.setattr(
+        "neuracore.ml.code_policy.clients.shutil.which", lambda name: "/usr/bin/claude"
+    )
+    monkeypatch.setattr("neuracore.ml.code_policy.clients.subprocess.run", fake_run)
+
+    bundle = ClaudeCliClient("sonnet", effort="xhigh").complete("write a policy")
+    assert bundle.policy_source == "class Policy:"
+
+
+def test_cli_client_sends_effort_to_the_bridge(monkeypatch):
+    def fake_urlopen(request, timeout):
+        del timeout
+        body = json.loads(request.data.decode())
+        assert body["effort"] == "high"
+        return _response(b'{"text": "class Policy:\\n    pass\\n"}')
+
+    monkeypatch.setattr(
+        "neuracore.ml.code_policy.clients.urllib.request.urlopen", fake_urlopen
+    )
+
+    bundle = ClaudeCliClient(
+        "sonnet", "https://tunnel.example", "bridge-token", "high"
+    ).complete("write a policy")
+    assert "class Policy" in bundle.policy_source
+
+
+def test_anthropic_client_sends_effort(monkeypatch):
+    def fake_urlopen(request, timeout):
+        del timeout
+        body = json.loads(request.data.decode())
+        assert body["output_config"] == {"effort": "max"}
+        return _response(
+            json.dumps(
+                {"content": [{"type": "text", "text": "class Policy:\n"}]}
+            ).encode()
+        )
+
+    monkeypatch.setattr(
+        "neuracore.ml.code_policy.clients.urllib.request.urlopen", fake_urlopen
+    )
+
+    bundle = CodingAgentClient(
+        CodePolicyProvider.ANTHROPIC, "claude-sonnet", "sk-test", "max"
+    ).complete("write a policy")
+    assert bundle.policy_source == "class Policy:\n"
+
+
+def test_bridge_forwards_effort_and_rejects_an_unknown_level(monkeypatch):
+    seen = {}
+
+    def fake_cli(model, prompt, workspace=None, effort=None):
+        del model, prompt, workspace
+        seen["effort"] = effort
+        return "class Policy:\n    pass\n"
+
+    monkeypatch.setattr(
+        "neuracore.ml.code_policy.cli_bridge.run_claude_cli",
+        fake_cli,
+    )
+    bridge = serve("127.0.0.1", 0, "bridge-token", "http://127.0.0.1:9")
+    bridge_thread = threading.Thread(target=bridge.serve_forever, daemon=True)
+    bridge_thread.start()
+    base = f"http://127.0.0.1:{bridge.server_address[1]}"
+    try:
+        accepted = urllib.request.Request(
+            f"{base}/complete",
+            data=json.dumps({
+                "model": "sonnet",
+                "prompt": "write",
+                "effort": "medium",
+            }).encode(),
+            method="POST",
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": "Bearer bridge-token",
+            },
+        )
+        urllib.request.urlopen(accepted, timeout=5).read()
+        assert seen["effort"] == "medium"
+
+        rejected = urllib.request.Request(
+            f"{base}/complete",
+            data=json.dumps({
+                "model": "sonnet",
+                "prompt": "write",
+                "effort": "ultra",
+            }).encode(),
+            method="POST",
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": "Bearer bridge-token",
+            },
+        )
+        with pytest.raises(urllib.error.HTTPError) as error:
+            urllib.request.urlopen(rejected, timeout=5)
+        assert error.value.code == 400
+    finally:
+        bridge.shutdown()
 
 
 def test_cli_client_reports_a_missing_binary(monkeypatch):
@@ -187,7 +298,7 @@ class _Upstream(BaseHTTPRequestHandler):
 def test_bridge_runs_the_cli_and_forwards_the_api(monkeypatch):
     monkeypatch.setattr(
         "neuracore.ml.code_policy.cli_bridge.run_claude_cli",
-        lambda model, prompt, workspace=None: f"{model}:{prompt}",
+        lambda model, prompt, workspace=None, effort=None: f"{model}:{prompt}",
     )
     upstream = ThreadingHTTPServer(("127.0.0.1", 0), _Upstream)
     upstream_thread = threading.Thread(target=upstream.serve_forever, daemon=True)
@@ -250,7 +361,7 @@ def test_bridge_returns_check_figures(monkeypatch):
     )
     monkeypatch.setattr(
         "neuracore.ml.code_policy.cli_bridge.run_claude_cli",
-        lambda model, prompt, workspace=None: bundle,
+        lambda model, prompt, workspace=None, effort=None: bundle,
     )
     bridge = serve("127.0.0.1", 0, "bridge-token", "http://127.0.0.1:9")
     bridge_thread = threading.Thread(target=bridge.serve_forever, daemon=True)
@@ -277,7 +388,8 @@ def test_bridge_runs_claude_in_the_uploaded_workspace(monkeypatch):
     import tarfile
     from pathlib import Path
 
-    def fake_cli(model, prompt, workspace=None):
+    def fake_cli(model, prompt, workspace=None, effort=None):
+        del prompt, effort
         assert model == "sonnet"
         assert workspace is not None
         assert (Path(workspace) / "manifest.json").is_file()
@@ -337,7 +449,8 @@ def test_complete_sends_bytes_while_the_cli_is_still_running(monkeypatch):
     started = threading.Event()
     release = threading.Event()
 
-    def slow_cli(model, prompt, workspace=None):
+    def slow_cli(model, prompt, workspace=None, effort=None):
+        del workspace, effort
         started.set()
         assert release.wait(5)
         return f"{model}:{prompt}"
@@ -400,8 +513,8 @@ def test_bridge_sends_a_written_file_before_the_cli_exits(monkeypatch):
     started = threading.Event()
     release = threading.Event()
 
-    def slow_cli(model, prompt, workspace=None):
-        del model, prompt
+    def slow_cli(model, prompt, workspace=None, effort=None):
+        del model, prompt, effort
         assert workspace is not None
         with open(
             os.path.join(workspace, "policy.py"), "w", encoding="utf-8"
