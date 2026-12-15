@@ -536,6 +536,7 @@ def mock_cfg_training(temp_output_dir) -> DictConfig:
         "input_cross_embodiment_description": INPUT_CROSS_EMBODIMENT_SPEC,
         "output_cross_embodiment_description": OUTPUT_CROSS_EMBODIMENT_SPEC,
         "output_prediction_horizon": 5,
+        "frequency": 30,
         "num_train_workers": 0,
         "num_val_workers": 0,
         "epochs": 1,
