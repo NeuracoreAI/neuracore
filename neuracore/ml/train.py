@@ -77,6 +77,7 @@ from neuracore.ml.utils.dataset_utils import split_train_val_datasets
 from neuracore.ml.utils.device_utils import cpu_count, get_default_device
 from neuracore.ml.utils.preprocessing import resolve_input_output_preprocessing
 from neuracore.ml.utils.training_config import (
+    hydra_algorithm_name,
     resolve_to_complete_config,
     resolve_user_input_config,
     validate_complete_config,
@@ -158,12 +159,13 @@ def _local_training_job_request(
     synchronization_details: SynchronizationDetails,
     input_cross_embodiment_description: CrossEmbodimentDescription,
     output_cross_embodiment_description: CrossEmbodimentDescription,
+    algorithm_id: str,
 ) -> LocalTrainingJobRequest:
     """Build the request that records a local run as a training job."""
     return LocalTrainingJobRequest(
         dataset_id=cfg.dataset_id,
         name=Path(cfg.local_output_dir).name,
-        algorithm_id=cfg.algorithm_id,
+        algorithm_id=algorithm_id,
         # A local run uploads no rollouts, so the web app shows them as off.
         algorithm_config={
             **algorithm_config,
@@ -669,13 +671,20 @@ def run_training(
                     log_dir=Path(cfg.local_output_dir) / "tensorboard",
                 ),
                 client=LocalTrainingRunClient(
-                    _local_training_job_request(
+                    algorithm_id=cfg.get("algorithm_id"),
+                    algorithm_name=(
+                        hydra_algorithm_name(cfg.algorithm)
+                        if "algorithm" in cfg
+                        else None
+                    ),
+                    create_request=partial(
+                        _local_training_job_request,
                         cfg,
                         algorithm_config,
                         dataset.synchronized_dataset.synchronization_details,
                         input_cross_embodiment_description,
                         output_cross_embodiment_description,
-                    )
+                    ),
                 ),
             )
         else:

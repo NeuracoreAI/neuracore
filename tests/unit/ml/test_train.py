@@ -1725,7 +1725,9 @@ class TestRunTraining:
         training_logger = setup.mock_trainer_class.call_args.kwargs["training_logger"]
         assert isinstance(training_logger, LocalTrainingRunLogger)
         setup.mock_tensorboard_logger.assert_called_once()
-        request = local_training_run_client.call_args.args[0]
+        client_arguments = local_training_run_client.call_args.kwargs
+        assert client_arguments["algorithm_id"] == "test-algorithm-id"
+        request = client_arguments["create_request"]("test-algorithm-id")
         assert request.dataset_id == "test-dataset-id"
         assert request.algorithm_id == "test-algorithm-id"
         assert request.name == Path(mock_cfg_training.local_output_dir).name
@@ -1734,6 +1736,33 @@ class TestRunTraining:
         assert request.synchronization_details == (
             mock_dataset.synchronized_dataset.synchronization_details
         )
+
+    def test_run_training_names_a_hydra_algorithm_by_its_class(
+        self,
+        mock_cfg_training,
+        mock_dataset,
+        model_init_description,
+        mock_model_class,
+        monkeypatch,
+    ):
+        mock_cfg_training.algorithm_id = None
+        mock_cfg_training.algorithm = {"_target_": "neuracore.ml.algorithms.act.ACT"}
+        local_training_run_client = Mock()
+        monkeypatch.setattr(
+            "neuracore.ml.train.LocalTrainingRunClient", local_training_run_client
+        )
+        setup = RunTrainingTestSetup(
+            monkeypatch,
+            model_init_description,
+            mock_model_class,
+        )
+        setup.setup_mocks()
+
+        setup.call_run_training(mock_cfg_training, mock_dataset)
+
+        client_arguments = local_training_run_client.call_args.kwargs
+        assert client_arguments["algorithm_id"] is None
+        assert client_arguments["algorithm_name"] == "ACT"
 
     def test_run_training_resumes_from_checkpoint_with_correct_epoch(
         self,

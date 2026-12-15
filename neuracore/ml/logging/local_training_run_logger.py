@@ -13,7 +13,7 @@ import sys
 import threading
 import time
 import traceback
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Any
 
@@ -34,6 +34,7 @@ from neuracore.core.exceptions import (
 )
 from neuracore.core.utils.http_errors import extract_error_detail, extract_error_type
 from neuracore.core.utils.http_session import thread_local_session
+from neuracore.core.utils.training_input_args_validation import get_algorithm_id
 from neuracore.ml.logging.cloud_training_logger import (
     METRICS_SYNC_INTERVAL_SECONDS,
     metrics_body,
@@ -96,23 +97,65 @@ class LocalTrainingRunClient:
     raises ServerUnreachableError.
     """
 
-    def __init__(self, request: LocalTrainingJobRequest):
-        """Keep the request that creates the training job of the run."""
-        self._local_job_request = request
+    def __init__(
+        self,
+        algorithm_id: str | None,
+        algorithm_name: str | None,
+        create_request: Callable[[str], LocalTrainingJobRequest],
+    ):
+        """Initialize the client.
+
+        Args:
+            algorithm_id: ID of the run's algorithm, or None to find it by name.
+            algorithm_name: Name of the run's algorithm on Neuracore.
+            create_request: Builds the request that creates the training job of
+                the run, from the ID of its algorithm.
+        """
+        self._algorithm_id = algorithm_id
+        self._algorithm_name = algorithm_name
+        self._create_request = create_request
         self._training_job_url: str | None = None
 
     def register(self) -> None:
         """Create the training job of the run."""
         org_id = get_current_org()
+        algorithm_id = self._algorithm_id or self._find_algorithm_id(org_id)
         response = self._call_backend(
             "POST",
             f"{API_URL}/org/{org_id}/training/local-jobs",
-            self._local_job_request.model_dump(mode="json"),
+            self._create_request(algorithm_id).model_dump(mode="json"),
         )
         training_job_id = response.json()["id"]
         self._training_job_url = (
             f"{API_URL}/org/{org_id}/training/jobs/{training_job_id}"
         )
+
+    # Not api.training._get_algorithms: that raises plain requests errors, while
+    # this goes through _call_backend, so the run pauses while the backend is down.
+    # Shared first: a Hydra run trains the packaged algorithm, whatever the
+    # organization uploaded under the same name.
+    def _find_algorithm_id(self, org_id: str) -> str:
+        """Find the ID of the uploaded algorithm that has the run's algorithm name.
+
+        Raises:
+            TrainingRunError: No algorithm with that name is uploaded to Neuracore.
+        """
+        algorithms = [
+            algorithm
+            for shared in ("true", "false")
+            for algorithm in self._call_backend(
+                "GET", f"{API_URL}/org/{org_id}/algorithms?shared={shared}"
+            ).json()
+        ]
+        assert self._algorithm_name is not None, "a run without an ID has a name"
+        algorithm_id = get_algorithm_id(self._algorithm_name, algorithms)
+        if algorithm_id is None:
+            raise TrainingRunError(
+                f"No algorithm named {self._algorithm_name} is uploaded to "
+                "Neuracore, so this local run cannot be recorded. Upload the "
+                "algorithm to train it locally."
+            )
+        return algorithm_id
 
     def send_heartbeat(self, scalars: dict[str, dict[int, float]]) -> None:
         """Tell the backend the run is alive and hand it the new scalars."""
@@ -135,7 +178,7 @@ class LocalTrainingRunClient:
         self._call_backend("PUT", f"{self._training_job_url}/update", body)
 
     def _call_backend(
-        self, method: str, url: str, body: dict[str, Any]
+        self, method: str, url: str, body: dict[str, Any] | None = None
     ) -> requests.Response:
         """Send one request, logging in again when needed, and check its reply."""
         if not get_auth().is_authenticated:
@@ -148,7 +191,7 @@ class LocalTrainingRunClient:
         return response
 
     def _request(
-        self, method: str, url: str, body: dict[str, Any]
+        self, method: str, url: str, body: dict[str, Any] | None
     ) -> requests.Response:
         """Send one request, raising ServerUnreachableError on a network error."""
         headers = get_auth().get_headers()

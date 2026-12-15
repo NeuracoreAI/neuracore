@@ -40,15 +40,23 @@ def _response(status_code: int, payload: object = None) -> requests.Response:
     return response
 
 
-def _local_job_request() -> LocalTrainingJobRequest:
+def _local_job_request(algorithm_id: str) -> LocalTrainingJobRequest:
     return LocalTrainingJobRequest(
         dataset_id="dataset123",
         name="run-1",
-        algorithm_id="algorithm123",
+        algorithm_id=algorithm_id,
         algorithm_config={"epochs": 5},
         synchronization_details=SynchronizationDetails(frequency=10),
         input_cross_embodiment_description={},
         output_cross_embodiment_description={},
+    )
+
+
+def _client(algorithm_id: str | None = "algorithm123") -> LocalTrainingRunClient:
+    return LocalTrainingRunClient(
+        algorithm_id=algorithm_id,
+        algorithm_name="ACT",
+        create_request=_local_job_request,
     )
 
 
@@ -177,22 +185,45 @@ class TestLocalTrainingRunClient:
     @pytest.fixture
     def registered_client(self, session) -> LocalTrainingRunClient:
         session.request.return_value = _response(200, {"id": "job123"})
-        client = LocalTrainingRunClient(_local_job_request())
+        client = _client()
         client.register()
         session.reset_mock()
         return client
 
     def test_register_creates_a_local_training_job(self, session) -> None:
         session.request.return_value = _response(200, {"id": "job123"})
-        client = LocalTrainingRunClient(_local_job_request())
 
-        client.register()
+        _client().register()
 
         method, url = session.request.call_args.args
         assert (method, url) == ("POST", f"{API_URL}/org/org123/training/local-jobs")
         assert session.request.call_args.kwargs["json"] == (
-            _local_job_request().model_dump(mode="json")
+            _local_job_request("algorithm123").model_dump(mode="json")
         )
+
+    def test_register_finds_the_algorithm_id_by_name_shared_first(
+        self, session
+    ) -> None:
+        session.request.side_effect = [
+            _response(200, [{"id": "shared-act", "name": "ACT"}]),
+            _response(200, [{"id": "org-act", "name": "ACT"}]),
+            _response(200, {"id": "job123"}),
+        ]
+
+        _client(algorithm_id=None).register()
+
+        urls = [call.args[1] for call in session.request.call_args_list]
+        assert urls[:2] == [
+            f"{API_URL}/org/org123/algorithms?shared=true",
+            f"{API_URL}/org/org123/algorithms?shared=false",
+        ]
+        assert session.request.call_args.kwargs["json"]["algorithm_id"] == "shared-act"
+
+    def test_algorithm_not_on_neuracore_stops_the_run(self, session) -> None:
+        session.request.return_value = _response(200, [])
+
+        with pytest.raises(TrainingRunError, match="No algorithm named ACT"):
+            _client(algorithm_id=None).register()
 
     def test_heartbeat_sends_the_scalars_json_can_carry(
         self, session, registered_client
@@ -265,7 +296,7 @@ class TestLocalTrainingRunClient:
     ) -> None:
         auth = MagicMock(is_authenticated=False, get_headers=get_headers)
         session.request.return_value = _response(200, {"id": "job123"})
-        client = LocalTrainingRunClient(_local_job_request())
+        client = _client()
 
         with patch(f"{MODULE}.get_auth", return_value=auth), outcome:
             with patch("neuracore.login") as login:
