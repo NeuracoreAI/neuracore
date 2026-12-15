@@ -259,9 +259,7 @@ def _window_starts(
     return list(frames[:: max(1, horizon)])
 
 
-def _observation(
-    frame: CodePolicyFrame, images: dict | None, recording_id: str
-) -> dict:
+def _observation(frame: CodePolicyFrame, images: Any, recording_id: str) -> dict:
     return {
         "inputs": frame.inputs,
         "images": _frame_images(images, recording_id, frame.frame),
@@ -329,7 +327,7 @@ def _scored_frames(
     return [(recording, list(recording.frames)) for recording in recordings[-held:]]
 
 
-def _frame_images(images: dict | None, recording_id: str, frame: int) -> dict:
+def _frame_images(images: Any, recording_id: str, frame: int) -> dict:
     if not images:
         return {}
     return dict(images.get(recording_id, {}).get(frame, {}))
@@ -340,7 +338,7 @@ def _score_recording(
     recording: CodePolicyRecording,
     output_types: list[str],
     horizon: int,
-    images: dict | None = None,
+    images: Any = None,
     frames: list[CodePolicyFrame] | None = None,
 ) -> float:
     if hasattr(policy, "reset"):
@@ -369,7 +367,7 @@ def _continuity(
     frames: list[CodePolicyFrame],
     output_types: list[str],
     horizon: int,
-    images: dict | None,
+    images: Any,
 ) -> dict[str, float]:
     """Score a prediction after replaying earlier action windows."""
     labels = ("quarter", "half", "three_quarter")
@@ -400,7 +398,7 @@ def _score(
     recordings: list[CodePolicyRecording],
     output_types: list[str],
     horizon: int,
-    images: dict | None = None,
+    images: Any = None,
 ) -> float:
     scored = _scored_frames(recordings)
     if not scored:
@@ -457,7 +455,7 @@ def _rollout(
     recording: CodePolicyRecording,
     output_types: list[str],
     horizon: int,
-    images: dict | None = None,
+    images: Any = None,
     frames: list[CodePolicyFrame] | None = None,
 ) -> tuple[list[PolicyRollout], list[CodePolicyRolloutImage]]:
     if hasattr(policy, "reset"):
@@ -564,7 +562,7 @@ def _accept(
     recordings: list[CodePolicyRecording],
     output_types: list[str],
     horizon: int,
-    images: dict | None,
+    images: Any,
 ) -> tuple[float, list[PolicyRollout], list[CodePolicyRolloutImage], PolicyBundle]:
     ready = _require_bundle(bundle)
     load_fit(ready.fit_source, ready.policy_source, ready.parameters)
@@ -636,7 +634,7 @@ def generate(
     horizon: int,
     input_types: list[str],
     output_types: list[str],
-    images: dict | None = None,
+    images: Any = None,
     on_output: Callable[[PolicyBundle], None] | None = None,
 ) -> GenerationResult:
     """Run one agent, then ask it to refit on every recording.
@@ -653,7 +651,8 @@ def generate(
         input_types: Observation data types.
         output_types: Action data types.
         images: Camera frames keyed by recording id, then sync-point index,
-            then camera name. Empty when the job has no RGB input.
+            then camera name, or a loader with the same ``get`` shape.
+            Empty when the job has no RGB input.
         on_output: Called with each bundle as soon as the model returns it,
             before that bundle is scored and before the refit starts.
 
