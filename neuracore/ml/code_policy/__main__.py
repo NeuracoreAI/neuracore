@@ -183,7 +183,9 @@ def main() -> None:
     elif job.provider.value == "anthropic":
         client = ClaudeCliClient(job.model, bridge_url, bridge_token, effort)
     else:
-        raise RuntimeError("OpenAI needs an API key. The Claude CLI is Anthropic only.")
+        raise RuntimeError(
+            "OpenAI and Qwen need an API key. The Claude CLI is Anthropic only."
+        )
     input_types = [data_type.value for data_type in job.input_data_types]
     output_types = [data_type.value for data_type in job.output_data_types]
     try:
