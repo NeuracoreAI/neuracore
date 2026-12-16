@@ -48,6 +48,12 @@ from neuracore.ml import (
 )
 from neuracore.ml.algorithm_utils.normalizer import QuantileNormalizer
 from neuracore.ml.core.neuracore_model import MAX_DONE_POS_WEIGHT
+from neuracore.ml.utils.observation_history import (
+    broadcast_observation_mask,
+    collapse_singleton_time,
+    current_views,
+    latest_frame,
+)
 
 from .modules import PI05Policy
 from .utils import PI05Config, _load_tokenizer, build_lr_lambda, pad_vector
@@ -86,6 +92,9 @@ class Pi05(NeuracoreModel):
 
     The architecture supports flexible finetuning strategies including
     action-expert-only, vision+action, or full model training.
+
+    The done head reads the current frame of each camera and the current
+    proprioceptive state. The action expert keeps the full window.
     """
 
     def __init__(
@@ -520,8 +529,10 @@ class Pi05(NeuracoreModel):
             batch: Input batch containing joint state data
 
         Returns:
-            Combined and normalized state tensor [B, max_state_dim], or None
-            if no proprioceptive data is available.
+            Combined and normalized state. ``[B, max_state_dim]`` for a
+            one-frame window and ``[B, T, max_state_dim]`` otherwise, oldest
+            frame first. None if no proprioceptive data is available and
+            discrete state input is off.
         """
         proprio_list = []
         for data_type in [
@@ -554,13 +565,18 @@ class Pi05(NeuracoreModel):
                         [bjd.value for bjd in batched_joint_data], dim=-1
                     )
 
-                last_proprio = proprio_data[:, -1, :]  # (B, horizon, num_features)
-                masked_proprio = last_proprio * mask
+                time_steps = proprio_data.shape[1]
+                if time_steps != self.input_observation_horizon:
+                    raise ValueError(
+                        f"Expected {self.input_observation_horizon} proprio frames "
+                        f"(input_observation_horizon), got {time_steps}."
+                    )
+                masked_proprio = broadcast_observation_mask(mask, proprio_data)
             else:
                 start_idx, end_idx = self.proprio_dims[data_type]
                 dim = end_idx - start_idx
                 masked_proprio = torch.zeros(
-                    (len(batch), dim),
+                    (len(batch), self.input_observation_horizon, dim),
                     dtype=torch.float32,
                     device=self.device,
                 )
@@ -577,7 +593,7 @@ class Pi05(NeuracoreModel):
                 )
             return None
 
-        # Concatenate all proprio together: (B, total_proprio_dim)
+        # (B, T, total_proprio_dim), oldest frame first.
         all_proprio = torch.cat(proprio_list, dim=-1)
 
         # Normalize once on all proprio
@@ -592,8 +608,7 @@ class Pi05(NeuracoreModel):
         normalized_proprio = pad_vector(normalized_proprio, self.max_state_dim).to(
             self.device
         )
-
-        return normalized_proprio
+        return collapse_singleton_time(normalized_proprio)
 
     def _prepare_rgb_images(
         self, batch: BatchedInferenceInputs
@@ -607,8 +622,10 @@ class Pi05(NeuracoreModel):
             batch: Batch of inference samples
 
         Returns:
-            Tuple of (images, masks) where images is a list of tensors
-            [B, C, H, W] per camera and masks is a list of [B] tensors.
+            Tuple of (images, masks). Each image is ``[B, C, H, W]`` and each
+            mask is ``[B]``. Entries are camera-major and time-minor, so the
+            current frame of a camera is the last entry of that camera's
+            block. A one-frame window is one entry per camera.
         """
         if DataType.RGB_IMAGES not in self.input_data_types:
             return [], []
@@ -620,7 +637,9 @@ class Pi05(NeuracoreModel):
                 dtype=torch.float32,
                 device=self.device,
             )
-            num_cameras = len(self.rgb_input_statistics)
+            num_cameras = (
+                len(self.rgb_input_statistics) * self.input_observation_horizon
+            )
             return [black] * num_cameras, [
                 torch.zeros(batch_size, device=self.device)
             ] * num_cameras
@@ -631,11 +650,12 @@ class Pi05(NeuracoreModel):
         images = []
         image_masks = []
         for cam_id, input_rgb in enumerate(batched_rgb_data):
-            last_frame = input_rgb.frame[:, -1, :, :, :]  # (B, 3, H, W)
-            # Normalize from range [0,1] to [-1,1] as expected by siglip
-            image = last_frame * 2.0 - 1.0
-            images.append(image)
-            image_masks.append(camera_mask[:, cam_id])
+            frames = input_rgb.frame  # (B, T, 3, H, W)
+            for step in range(frames.shape[1]):
+                # Normalize from range [0,1] to [-1,1] as expected by siglip
+                image = frames[:, step] * 2.0 - 1.0
+                images.append(image)
+                image_masks.append(camera_mask[:, cam_id])
 
         return images, image_masks
 
@@ -651,7 +671,8 @@ class Pi05(NeuracoreModel):
 
         Args:
             batch: Batch of inference samples
-            proprio: Normalized proprio state [B, max_state_dim] when enabled
+            proprio: Normalized proprio state ``[B, max_state_dim]`` or
+                ``[B, T, max_state_dim]``, oldest frame first, when enabled.
 
         Returns:
             Tuple of (tokens, mask) where tokens is [B, L] token IDs
@@ -676,24 +697,32 @@ class Pi05(NeuracoreModel):
             batched_language_data = cast(
                 list[BatchedLanguageData], batch.inputs[DataType.LANGUAGE]
             )
-            # Grab the last language group and last timestep.
+            # One language stream. Every frame is decoded, oldest first.
+            # A one-frame window is the text the last-step slice used to return.
             language_data = batched_language_data[-1]
-            language_tokens = language_data.input_ids[:, -1, :]  # (B, L)
-            language_mask = language_data.attention_mask[:, -1, :].to(dtype=torch.bool)
+            language_tokens = language_data.input_ids
+            language_mask = language_data.attention_mask.to(dtype=torch.bool)
+            if language_tokens.dim() == 2:
+                language_tokens = language_tokens.unsqueeze(1)
+                language_mask = language_mask.unsqueeze(1)
 
             task_texts = []
             for i in range(batch_size):
-                valid_token_ids = language_tokens[i][language_mask[i]].detach().cpu()
-                if valid_token_ids.numel() == 0:
-                    task_texts.append("")
-                    continue
-                task_texts.append(
-                    self.language_decode_tokenizer.decode(
-                        valid_token_ids.tolist(),
-                        skip_special_tokens=True,
-                        clean_up_tokenization_spaces=True,
+                frame_texts = []
+                for step in range(language_tokens.shape[1]):
+                    valid_token_ids = (
+                        language_tokens[i, step][language_mask[i, step]].detach().cpu()
                     )
-                )
+                    if valid_token_ids.numel() == 0:
+                        continue
+                    frame_texts.append(
+                        self.language_decode_tokenizer.decode(
+                            valid_token_ids.tolist(),
+                            skip_special_tokens=True,
+                            clean_up_tokenization_spaces=True,
+                        )
+                    )
+                task_texts.append(" ".join(frame_texts))
 
         cleaned_texts = [
             text.strip().replace("_", " ").replace("\n", " ") for text in task_texts
@@ -705,16 +734,21 @@ class Pi05(NeuracoreModel):
                     "State is required when discrete_state_input is enabled."
                 )
             state_np = proprio.detach().to(dtype=torch.float32).cpu().numpy()
+            if state_np.ndim == 2:
+                state_np = state_np[:, None, :]
             state_np = np.clip(state_np, -1.0, 1.0)
             # Map normalized state into 256 bins [0, 255]. Using interior edges
             # avoids producing -1 for slightly out-of-range values.
             discretized_states = np.digitize(
                 state_np, bins=np.linspace(-1.0, 1.0, 256 + 1)[1:-1]
             )
-            for cleaned_text, discretized_state in zip(
+            for cleaned_text, frames in zip(
                 cleaned_texts, discretized_states, strict=True
             ):
-                state_str = " ".join(map(str, discretized_state))
+                parts = [" ".join(map(str, frame.tolist())) for frame in frames]
+                # One frame keeps the original "State: <bins>" text. Further
+                # frames are appended in time order.
+                state_str = parts[0] if len(parts) == 1 else "; ".join(parts)
                 prompts.append(f"Task: {cleaned_text}, State: {state_str};\nAction: ")
         else:
             prompts = [f"{cleaned_text}\n" for cleaned_text in cleaned_texts]
@@ -811,23 +845,31 @@ class Pi05(NeuracoreModel):
     ) -> torch.Tensor:
         """Predict the current-step done flag from observation features.
 
-        Each camera's SigLIP image tokens are cast to float32, attention-pooled
-        and zeroed when the camera is masked out, then concatenated across
-        cameras and passed through the MLP. When ``done_use_proprio`` is set,
-        a linear map adds the current joint positions and gripper opening onto
-        those logits. ``detach_done_encoder`` detaches every input. Nothing
-        here depends on the noisy actions or the flow-matching time.
+        Each camera's current-frame SigLIP tokens are cast to float32,
+        attention-pooled and zeroed when the camera is masked out, then
+        concatenated across cameras and passed through the MLP. Earlier frames
+        stay on the action path. When ``done_use_proprio`` is set, a linear
+        map adds the current joint positions and gripper opening onto those
+        logits. ``detach_done_encoder`` detaches every input. Nothing here
+        depends on the noisy actions or the flow-matching time.
 
         Args:
-            image_embs: Image tokens [B, N, C] per camera from the vision tower.
-            image_masks: Camera masks [B] per camera.
-            proprio: Normalized proprioception [B, max_state_dim], or None when
-                the model has no proprioception.
+            image_embs: Image tokens [B, N, C] per view from the vision tower.
+                Camera-major and time-minor.
+            image_masks: Masks [B] per view, in the same order.
+            proprio: Normalized proprioception ``[B, max_state_dim]`` or
+                ``[B, T, max_state_dim]``, or None when the model has no
+                proprioception. Only the current frame is read.
 
         Returns:
             torch.Tensor: Done logits with shape (B, 1, 1).
         """
         assert self.done_head is not None
+        if proprio is not None:
+            proprio = latest_frame(proprio)
+        num_cameras = len(self.rgb_input_statistics)
+        image_embs = current_views(image_embs, num_cameras)
+        image_masks = current_views(image_masks, num_cameras)
         pooled = []
         for tokens, mask in zip(image_embs, image_masks, strict=True):
             tokens = tokens.to(dtype=torch.float32)

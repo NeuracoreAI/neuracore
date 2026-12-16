@@ -5,12 +5,14 @@ this test. Action encoders read that history. Done heads read the current
 frame only.
 """
 
+import os
 from copy import deepcopy
 from pathlib import Path
 from typing import Any, cast
 
 import pytest
 import torch
+from huggingface_hub import get_token
 from neuracore_types import (
     BatchedNCData,
     BatchedRGBData,
@@ -36,6 +38,11 @@ HISTORY_INPUTS = (
     DataType.JOINT_POSITIONS,
     DataType.PARALLEL_GRIPPER_OPEN_AMOUNTS,
     DataType.RGB_IMAGES,
+)
+
+requires_hf_auth = pytest.mark.skipif(
+    os.environ.get("CI", "false").lower() == "true" and get_token() is None,
+    reason="CI without Hugging Face auth cannot access gated paligemma tokenizer",
 )
 
 
@@ -66,6 +73,13 @@ def _pi0() -> type:
     return Pi0
 
 
+def _pi05() -> type:
+    AlgorithmLoader(ALGORITHMS_DIR / "pi05").install_requirements()
+    from neuracore.ml.algorithms.pi05.pi05 import Pi05
+
+    return Pi05
+
+
 GEMMA_TINY: dict[str, Any] = {
     "paligemma_variant": "gemma_tiny",
     "action_expert_variant": "gemma_tiny",
@@ -92,6 +106,12 @@ ALGORITHMS = [
         id="diffusion_policy",
     ),
     pytest.param(_pi0, GEMMA_TINY, id="pi0", marks=pytest.mark.slow),
+    pytest.param(
+        _pi05,
+        {**GEMMA_TINY, "discrete_state_input": True},
+        id="pi05",
+        marks=[pytest.mark.slow, requires_hf_auth],
+    ),
 ]
 
 
