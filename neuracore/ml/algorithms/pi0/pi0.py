@@ -48,7 +48,9 @@ from neuracore.ml.core.neuracore_model import MAX_DONE_POS_WEIGHT
 from neuracore.ml.utils.observation_history import (
     broadcast_observation_mask,
     collapse_singleton_time,
+    current_views,
     flatten_token_time,
+    latest_frame,
 )
 
 from .modules import PI0Policy
@@ -89,8 +91,8 @@ class Pi0(NeuracoreModel):
     The architecture supports flexible finetuning strategies including
     action-expert-only, vision+action, or full model training.
 
-    TODO: When the Pi0 done head lands, it must read only the current frame
-    of every observation. The action path keeps the full window.
+    The done head reads the current frame of each camera and the current
+    proprioceptive state. The action expert keeps the full window.
     """
 
     def __init__(
@@ -572,8 +574,10 @@ class Pi0(NeuracoreModel):
             batch: Batch of inference samples
 
         Returns:
-            Tuple of (images, masks) where images is a list of tensors
-            [B, C, H, W] per camera and masks is a list of [B] tensors.
+            Tuple of (images, masks). Each image is ``[B, C, H, W]`` and each
+            mask is ``[B]``. Entries are camera-major and time-minor, so the
+            current frame of a camera is the last entry of that camera's
+            block. A one-frame window is one entry per camera.
         """
         # self.input_data_types: types this model was configured to accept (set at
         # init). batch.inputs: types actually present in this specific inference
@@ -830,23 +834,32 @@ class Pi0(NeuracoreModel):
     ) -> torch.Tensor:
         """Predict the current-step done flag from observation features.
 
-        Each camera's image embeddings are attention-pooled and concatenated;
-        a masked camera contributes a zero vector. When ``done_use_proprio``
-        is set, a linear map adds the current joint positions and gripper
+        Each camera's current-frame embeddings are attention-pooled and
+        concatenated; a masked camera contributes a zero vector. Earlier
+        frames stay in the action expert only. When ``done_use_proprio`` is
+        set, a linear map adds the current joint positions and gripper
         opening onto the logits. ``detach_done_encoder`` detaches the image
         embeddings and that state.
 
         Args:
-            image_embs: Image token embeddings (B, N, width) per camera, as
-                they enter the language model prefix.
-            image_masks: Camera masks (B,) per camera.
-            proprio_state: Normalized, padded proprioception (B, max_state_dim),
-                or None when the model has no proprioception.
+            image_embs: Image token embeddings (B, N, width) per view, as
+                they enter the language model prefix. Camera-major and
+                time-minor.
+            image_masks: Masks (B,) per view, in the same order.
+            proprio_state: Normalized, padded proprioception ``(B,
+                max_state_dim)`` or ``(B, T, max_state_dim)``, or None when
+                the model has no proprioception. Only the current frame is
+                read.
 
         Returns:
             torch.Tensor: Done logits with shape (B, 1, 1).
         """
         assert self.done_head is not None
+        if proprio_state is not None:
+            proprio_state = latest_frame(proprio_state)
+        num_cameras = len(self.rgb_input_statistics)
+        image_embs = current_views(image_embs, num_cameras)
+        image_masks = current_views(image_masks, num_cameras)
         head_dtype = self.done_token_score.weight.dtype
         pooled = []
         for tokens, mask in zip(image_embs, image_masks, strict=True):

@@ -67,9 +67,15 @@ from neuracore.ml.core.neuracore_model import MAX_DONE_POS_WEIGHT
 from neuracore.ml.utils.observation_history import (
     broadcast_observation_mask,
     collapse_singleton_time,
+    current_frame_token_mask,
+    latest_frame,
 )
 
-from .image_processor import SIGLIP2_IMAGE_SIZE, GrootImageProcessor
+from .image_processor import (
+    NUM_IMAGE_TOKENS_PER_IMAGE,
+    SIGLIP2_IMAGE_SIZE,
+    GrootImageProcessor,
+)
 from .modules import (
     DiTActionHead,
     MLPConnector,
@@ -113,11 +119,10 @@ class Groot(NeuracoreModel):
     ``finetune_top_llm_layer``. By default only the projector MLPs and DiT are
     trained; VLM components are frozen.
 
-    TODO: When the Groot done head lands, it must read only the current frame
-    of every observation. Image features are camera-major and time-minor, so
-    the current frame of each camera is the last step of that camera's block,
-    not a suffix of the flattened token span. The action path keeps the full
-    window.
+    The done head reads the current frame of each camera and the current
+    proprioceptive state. Image tokens are camera-major and time-minor, so
+    that frame is the last step of each camera's block, not a suffix of the
+    flattened token span. The action path keeps the full window.
     """
 
     def __init__(
@@ -804,7 +809,22 @@ class Groot(NeuracoreModel):
         Returns:
             torch.Tensor: ``(B, T, input_embedding_dim)``.
         """
-        tokens = self.proprio_mlp(self._combine_proprio(batch))
+        return self._embed_proprio_tokens(self._combine_proprio(batch), augment=augment)
+
+    def _embed_proprio_tokens(
+        self, proprio: torch.Tensor, *, augment: bool
+    ) -> torch.Tensor:
+        """Project each proprio frame to one DiT token.
+
+        Args:
+            proprio: Normalized state ``(B, max_state_dim)`` or
+                ``(B, T, max_state_dim)``, oldest frame first.
+            augment: Apply training-time state dropout and noise.
+
+        Returns:
+            torch.Tensor: ``(B, T, input_embedding_dim)``.
+        """
+        tokens = self.proprio_mlp(proprio)
         if tokens.dim() == 2:
             tokens = tokens.unsqueeze(1)
         if self.state_temporal_pos_embed is not None:
@@ -818,22 +838,24 @@ class Groot(NeuracoreModel):
 
     def _prepare_vlm_inputs(
         self, batch: BatchedInferenceInputs
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int, int]:
         """Prepare pixel_values, input_ids, and attention_mask for the VLM.
 
         Args:
             batch: Input batch containing RGB_IMAGES and optionally LANGUAGE.
 
         Returns:
-            Tuple of (pixel_values, input_ids, attention_mask).
+            Tuple of (pixel_values, input_ids, attention_mask, num_cameras,
+            time_steps). ``num_cameras`` counts cameras, not frames.
+            ``time_steps`` is 1 when the batch has no cameras.
         """
         if (
             DataType.RGB_IMAGES in self.input_data_types
             and DataType.RGB_IMAGES in batch.inputs
         ):
             rgb_data = cast(list[BatchedRGBData], batch.inputs[DataType.RGB_IMAGES])
+            num_cameras = len(rgb_data)
             time_steps = rgb_data[0].frame.shape[1]
-            num_cameras = len(rgb_data) * time_steps
             pixel_values = self.image_processor.preprocess_images(rgb_data)
         else:
             # No camera input: substitute a single black image so the VLM/DiT
@@ -841,6 +863,7 @@ class Groot(NeuracoreModel):
             # from language + proprio. Value -1.0 matches SigLip2 normalization
             # of a zero pixel: (0 - 0.5) / 0.5 = -1.
             num_cameras = 1
+            time_steps = 1
             pixel_values = torch.full(
                 (len(batch) * num_cameras, 3, SIGLIP2_IMAGE_SIZE, SIGLIP2_IMAGE_SIZE),
                 -1.0,
@@ -856,15 +879,17 @@ class Groot(NeuracoreModel):
                 list[BatchedLanguageData], batch.inputs[DataType.LANGUAGE]
             )
 
+        # The processor's count is one block per view, camera-major and
+        # time-minor. The done head later picks the last step of each camera.
         pixel_values, input_ids, attn_mask = self.image_processor.construct_vlm_inputs(
             pixel_values=pixel_values,
             language_data=language_data,
             batch_size=len(batch),
-            num_cameras=num_cameras,
+            num_cameras=num_cameras * time_steps,
             device=self.device,
         )
 
-        return pixel_values, input_ids, attn_mask
+        return pixel_values, input_ids, attn_mask, num_cameras, time_steps
 
     def _build_current_output_state(
         self, batch: BatchedInferenceInputs
@@ -953,7 +978,8 @@ class Groot(NeuracoreModel):
         B = len(batch)
 
         # -- 1. Proprio state, one token per observation frame --
-        proprio_tokens = self._proprio_token_sequence(batch, augment=False)
+        proprio = self._combine_proprio(batch)
+        proprio_tokens = self._embed_proprio_tokens(proprio, augment=False)
 
         # Current output state for delta -> absolute conversion
         if self.use_relative_deltas:
@@ -962,7 +988,9 @@ class Groot(NeuracoreModel):
             )  # (B, actual_action_dim)
 
         # -- 2. VLM inputs --
-        pixel_values, input_ids, attn_mask = self._prepare_vlm_inputs(batch)
+        pixel_values, input_ids, attn_mask, num_cameras, time_steps = (
+            self._prepare_vlm_inputs(batch)
+        )
 
         # -- 3. VLM forward (run once, reuse for all denoising steps) --
         vl_hidden, vl_attn_mask, image_mask = self.vlm_backbone(
@@ -977,7 +1005,12 @@ class Groot(NeuracoreModel):
         if self.done_head is not None:
             done_probs = torch.sigmoid(
                 self._predict_done_logits(
-                    vl_context, vl_attn_mask, image_mask, proprio_padded
+                    vl_context,
+                    vl_attn_mask,
+                    image_mask,
+                    proprio,
+                    num_cameras=num_cameras,
+                    time_steps=time_steps,
                 )
             )
 
@@ -1106,7 +1139,8 @@ class Groot(NeuracoreModel):
         )
 
         # -- 1. Proprio state --
-        proprio_tokens = self._proprio_token_sequence(inference_sample, augment=True)
+        proprio = self._combine_proprio(inference_sample)
+        proprio_tokens = self._embed_proprio_tokens(proprio, augment=True)
 
         # Current output state for delta conversion (only needed for relative deltas)
         if self.use_relative_deltas:
@@ -1115,7 +1149,9 @@ class Groot(NeuracoreModel):
             )  # (B, actual_action_dim)
 
         # -- 2. VLM forward --
-        pixel_values, input_ids, attn_mask = self._prepare_vlm_inputs(inference_sample)
+        pixel_values, input_ids, attn_mask, num_cameras, time_steps = (
+            self._prepare_vlm_inputs(inference_sample)
+        )
         vl_hidden, vl_attn_mask, image_mask = self.vlm_backbone(
             pixel_values, input_ids, attn_mask
         )
@@ -1235,7 +1271,12 @@ class Groot(NeuracoreModel):
         # -- 7. Done flag from the VLM context only (no noisy actions) --
         if self.done_head is not None:
             done_logits = self._predict_done_logits(
-                vl_context, vl_attn_mask, image_mask, proprio_padded
+                vl_context,
+                vl_attn_mask,
+                image_mask,
+                proprio,
+                num_cameras=num_cameras,
+                time_steps=time_steps,
             )  # (B, 1, 1)
             done_bce_loss, done_metrics = self._done_loss_and_metrics(
                 batch, done_logits, self.done_pos_weight
@@ -1251,11 +1292,11 @@ class Groot(NeuracoreModel):
         vl_attn_mask: torch.Tensor,
         image_mask: torch.Tensor,
     ) -> torch.Tensor:
-        """Attention-pool the VLM image tokens into one vector per sample.
+        """Attention-pool the marked VLM tokens into one vector per sample.
 
-        The pool runs over every valid image token of every camera. A row
-        without image tokens falls back to all valid tokens. A zero score
-        layer is a uniform average, which is where training starts.
+        The caller marks the current frame of each camera. A row without
+        marked tokens falls back to all valid tokens. A zero score layer is a
+        uniform average, which is where training starts.
 
         Args:
             vl_context: Connector output (B, L, D), the DiT's cross-attention
@@ -1283,24 +1324,54 @@ class Groot(NeuracoreModel):
         vl_attn_mask: torch.Tensor,
         image_mask: torch.Tensor,
         proprio_state: torch.Tensor,
+        *,
+        num_cameras: int,
+        time_steps: int,
     ) -> torch.Tensor:
         """Predict the current-step done flag from the observation.
 
-        The MLP reads attention-pooled image tokens of the VLM context. When
-        ``done_use_proprio`` is set, a linear map adds the current joint
-        positions and gripper opening onto those logits.
+        The MLP reads attention-pooled image tokens of the current frame of
+        each camera. Those tokens are the last step of each camera's block,
+        not a suffix of the flattened image span. Earlier frames stay in the
+        action path. When ``done_use_proprio`` is set, a linear map adds the
+        current joint positions and gripper opening onto those logits.
         ``detach_done_encoder`` detaches the context and that state.
 
         Args:
             vl_context: Connector output (B, L, D).
             vl_attn_mask: Boolean mask of valid tokens (B, L).
-            image_mask: Boolean mask of image tokens (B, L).
-            proprio_state: Normalized, padded proprioception (B, max_state_dim).
+            image_mask: Boolean mask of every image token (B, L), including
+                earlier frames.
+            proprio_state: Normalized, padded proprioception ``(B,
+                max_state_dim)`` or ``(B, T, max_state_dim)``. Only the current
+                frame is read.
+            num_cameras: Cameras packed into ``image_mask``, not cameras times
+                frames. One when the batch has no cameras.
+            time_steps: Frames packed into ``image_mask``.
 
         Returns:
             torch.Tensor: Done logits with shape (B, 1, 1).
+
+        Raises:
+            ValueError: If a longer window does not hold one current-frame
+                token block per camera.
         """
         assert self.done_head is not None
+        proprio_state = latest_frame(proprio_state)
+        image_mask = current_frame_token_mask(
+            image_mask,
+            num_cameras=num_cameras,
+            time_steps=time_steps,
+            tokens_per_frame=NUM_IMAGE_TOKENS_PER_IMAGE,
+        )
+        if time_steps > 1:
+            expected = num_cameras * NUM_IMAGE_TOKENS_PER_IMAGE
+            counts = image_mask.sum(dim=-1)
+            if not torch.equal(counts, torch.full_like(counts, expected)):
+                raise ValueError(
+                    f"Expected {expected} current-frame image tokens per sample, "
+                    f"got {counts.tolist()}."
+                )
         if self.detach_done_encoder:
             vl_context = vl_context.detach()
         pooled = self._pool_done_tokens(vl_context, vl_attn_mask, image_mask)

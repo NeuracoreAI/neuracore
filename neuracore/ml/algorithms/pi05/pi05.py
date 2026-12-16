@@ -51,6 +51,8 @@ from neuracore.ml.core.neuracore_model import MAX_DONE_POS_WEIGHT
 from neuracore.ml.utils.observation_history import (
     broadcast_observation_mask,
     collapse_singleton_time,
+    current_views,
+    latest_frame,
 )
 
 from .modules import PI05Policy
@@ -91,8 +93,8 @@ class Pi05(NeuracoreModel):
     The architecture supports flexible finetuning strategies including
     action-expert-only, vision+action, or full model training.
 
-    TODO: When the Pi05 done head lands, it must read only the current frame
-    of every observation. The action path keeps the full window.
+    The done head reads the current frame of each camera and the current
+    proprioceptive state. The action expert keeps the full window.
     """
 
     def __init__(
@@ -620,8 +622,10 @@ class Pi05(NeuracoreModel):
             batch: Batch of inference samples
 
         Returns:
-            Tuple of (images, masks) where images is a list of tensors
-            [B, C, H, W] per camera and masks is a list of [B] tensors.
+            Tuple of (images, masks). Each image is ``[B, C, H, W]`` and each
+            mask is ``[B]``. Entries are camera-major and time-minor, so the
+            current frame of a camera is the last entry of that camera's
+            block. A one-frame window is one entry per camera.
         """
         if DataType.RGB_IMAGES not in self.input_data_types:
             return [], []
@@ -841,23 +845,31 @@ class Pi05(NeuracoreModel):
     ) -> torch.Tensor:
         """Predict the current-step done flag from observation features.
 
-        Each camera's SigLIP image tokens are cast to float32, attention-pooled
-        and zeroed when the camera is masked out, then concatenated across
-        cameras and passed through the MLP. When ``done_use_proprio`` is set,
-        a linear map adds the current joint positions and gripper opening onto
-        those logits. ``detach_done_encoder`` detaches every input. Nothing
-        here depends on the noisy actions or the flow-matching time.
+        Each camera's current-frame SigLIP tokens are cast to float32,
+        attention-pooled and zeroed when the camera is masked out, then
+        concatenated across cameras and passed through the MLP. Earlier frames
+        stay on the action path. When ``done_use_proprio`` is set, a linear
+        map adds the current joint positions and gripper opening onto those
+        logits. ``detach_done_encoder`` detaches every input. Nothing here
+        depends on the noisy actions or the flow-matching time.
 
         Args:
-            image_embs: Image tokens [B, N, C] per camera from the vision tower.
-            image_masks: Camera masks [B] per camera.
-            proprio: Normalized proprioception [B, max_state_dim], or None when
-                the model has no proprioception.
+            image_embs: Image tokens [B, N, C] per view from the vision tower.
+                Camera-major and time-minor.
+            image_masks: Masks [B] per view, in the same order.
+            proprio: Normalized proprioception ``[B, max_state_dim]`` or
+                ``[B, T, max_state_dim]``, or None when the model has no
+                proprioception. Only the current frame is read.
 
         Returns:
             torch.Tensor: Done logits with shape (B, 1, 1).
         """
         assert self.done_head is not None
+        if proprio is not None:
+            proprio = latest_frame(proprio)
+        num_cameras = len(self.rgb_input_statistics)
+        image_embs = current_views(image_embs, num_cameras)
+        image_masks = current_views(image_masks, num_cameras)
         pooled = []
         for tokens, mask in zip(image_embs, image_masks, strict=True):
             tokens = tokens.to(dtype=torch.float32)

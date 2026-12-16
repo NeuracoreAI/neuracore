@@ -280,12 +280,170 @@ def _assert_early_frame_reaches_the_action_encoder(
         assert tokens.shape[1] == H_OBS
 
 
-FAST_DONE_ALGORITHMS = [
-    param for param in ALGORITHMS if param.id in {"act", "cnnmlp", "diffusion_policy"}
-]
+def _sensitize_done_head(model: torch.nn.Module) -> None:
+    """Give the done head a nonzero response to every input it reads."""
+    torch.nn.init.zeros_(model.done_token_score.weight)
+    torch.nn.init.zeros_(model.done_token_score.bias)
+    for module in model.done_head:
+        if isinstance(module, torch.nn.Linear):
+            torch.nn.init.constant_(module.weight, 0.01)
+            torch.nn.init.zeros_(module.bias)
+    torch.nn.init.constant_(model.done_proprio_to_logits.weight, 0.1)
+    torch.nn.init.zeros_(model.done_proprio_to_logits.bias)
 
 
-@pytest.mark.parametrize("model_factory, model_config", FAST_DONE_ALGORITHMS)
+def _views_with(
+    num_cameras: int,
+    time_steps: int,
+    width: int,
+    camera: int,
+    step: int,
+    value: float,
+) -> list[torch.Tensor]:
+    """One embedding per view, with a single camera frame set to ``value``."""
+    views = [torch.zeros(BS, 2, width) for _ in range(num_cameras * time_steps)]
+    views[camera * time_steps + step] = torch.full((BS, 2, width), value)
+    return views
+
+
+def _assert_pi_done_head_ignores_earlier_frames(model: torch.nn.Module) -> None:
+    """Pi0 and Pi05 pool the last step of each camera, not a suffix of views."""
+    num_cameras = len(model.rgb_input_statistics)
+    time_steps = model.input_observation_horizon
+    assert num_cameras >= 2
+    assert time_steps >= 2
+    width = model.done_token_score.in_features
+    _sensitize_done_head(model)
+    masks = [torch.ones(BS) for _ in range(num_cameras * time_steps)]
+    proprio = torch.zeros(BS, time_steps, model.max_state_dim)
+    proprio[:, -1] = 0.25
+    zeros = [torch.zeros(BS, 2, width) for _ in range(num_cameras * time_steps)]
+
+    def predict(views: list[torch.Tensor], state: torch.Tensor) -> torch.Tensor:
+        return model._predict_done_logits(views, masks, state)
+
+    model.eval()
+    with torch.no_grad():
+        base = predict(zeros, proprio)
+        early_image = predict(
+            _views_with(num_cameras, time_steps, width, 0, 0, 5.0), proprio
+        )
+        # The last camera's previous frame sits in a suffix of one view per
+        # camera. The current frame of camera 0 does not.
+        suffix_image = predict(
+            _views_with(
+                num_cameras, time_steps, width, num_cameras - 1, time_steps - 2, 5.0
+            ),
+            proprio,
+        )
+        current_image = predict(
+            _views_with(num_cameras, time_steps, width, 0, time_steps - 1, 5.0),
+            proprio,
+        )
+        early_state = proprio.clone()
+        early_state[:, 0] = 1.0
+        current_state = proprio.clone()
+        current_state[:, -1] = 0.9
+        early_proprio = predict(zeros, early_state)
+        current_proprio = predict(zeros, current_state)
+
+    assert torch.allclose(base, early_image)
+    assert torch.allclose(base, suffix_image)
+    assert not torch.allclose(base, current_image)
+    assert torch.allclose(base, early_proprio)
+    assert not torch.allclose(base, current_proprio)
+
+
+def _assert_groot_done_head_ignores_earlier_frames(model: torch.nn.Module) -> None:
+    """Groot's current frame is the last step of each camera's token block."""
+    from neuracore.ml.algorithms.groot.image_processor import NUM_IMAGE_TOKENS_PER_IMAGE
+
+    num_cameras = len(model.input_dataset_statistics[DataType.RGB_IMAGES])
+    time_steps = model.input_observation_horizon
+    assert num_cameras >= 2
+    assert time_steps >= 2
+    width = model.done_token_score.in_features
+    tokens = NUM_IMAGE_TOKENS_PER_IMAGE
+    length = num_cameras * time_steps * tokens + 4
+    image_mask = torch.zeros(BS, length, dtype=torch.bool)
+    image_mask[:, : num_cameras * time_steps * tokens] = True
+    attention = torch.ones(BS, length, dtype=torch.bool)
+    _sensitize_done_head(model)
+    proprio = torch.zeros(BS, time_steps, model.max_state_dim)
+    proprio[:, -1] = 0.25
+
+    def context(camera: int, step: int, value: float) -> torch.Tensor:
+        hidden = torch.zeros(BS, length, width)
+        start = (camera * time_steps + step) * tokens
+        hidden[:, start : start + tokens] = value
+        hidden[:, num_cameras * time_steps * tokens :] = 3.0
+        return hidden
+
+    def predict(hidden: torch.Tensor, state: torch.Tensor) -> torch.Tensor:
+        return model._predict_done_logits(
+            hidden,
+            attention,
+            image_mask,
+            state,
+            num_cameras=num_cameras,
+            time_steps=time_steps,
+        )
+
+    model.eval()
+    with torch.no_grad():
+        base = predict(context(0, 0, 0.0), proprio)
+        early_image = predict(context(0, 0, 5.0), proprio)
+        suffix_image = predict(context(num_cameras - 1, time_steps - 2, 5.0), proprio)
+        current_image = predict(context(0, time_steps - 1, 5.0), proprio)
+        early_state = proprio.clone()
+        early_state[:, 0] = 1.0
+        current_state = proprio.clone()
+        current_state[:, -1] = 0.9
+        early_proprio = predict(context(0, 0, 0.0), early_state)
+        current_proprio = predict(context(0, 0, 0.0), current_state)
+
+    assert torch.allclose(base, early_image)
+    assert torch.allclose(base, suffix_image)
+    assert not torch.allclose(base, current_image)
+    assert torch.allclose(base, early_proprio)
+    assert not torch.allclose(base, current_proprio)
+
+
+def _record_done_inputs(model: torch.nn.Module) -> list[dict[str, int | None]]:
+    """Record the observation window each done-head call receives."""
+    recorded: list[dict[str, int | None]] = []
+    original = model._predict_done_logits
+    if type(model).__name__ == "Groot":
+
+        def wrapped(*args: object, **kwargs: object) -> torch.Tensor:
+            image_mask = cast(torch.Tensor, args[2])
+            proprio_state = cast(torch.Tensor, args[3])
+            recorded.append({
+                "num_cameras": cast(int, kwargs["num_cameras"]),
+                "time_steps": cast(int, kwargs["time_steps"]),
+                "image_tokens": int(image_mask[0].sum()),
+                "proprio_dim": proprio_state.dim(),
+            })
+            return original(*args, **kwargs)
+
+    else:
+
+        def wrapped(
+            image_embs: list[torch.Tensor],
+            image_masks: list[torch.Tensor],
+            proprio_state: torch.Tensor | None = None,
+        ) -> torch.Tensor:
+            recorded.append({
+                "n_views": len(image_embs),
+                "proprio_dim": (None if proprio_state is None else proprio_state.dim()),
+            })
+            return original(image_embs, image_masks, proprio_state)
+
+    model._predict_done_logits = wrapped
+    return recorded
+
+
+@pytest.mark.parametrize("model_factory, model_config", ALGORITHMS)
 def test_done_head_uses_the_current_frame_of_the_window(
     model_factory, model_config: dict
 ) -> None:
@@ -296,6 +454,13 @@ def test_done_head_uses_the_current_frame_of_the_window(
     )
     assert model.done_head is not None
     assert model.done_proprio_to_logits is not None
+
+    name = type(model).__name__
+    if name in {"Pi0", "Pi05"}:
+        _assert_pi_done_head_ignores_earlier_frames(model)
+    elif name == "Groot":
+        _assert_groot_done_head_ignores_earlier_frames(model)
+    recorded = _record_done_inputs(model) if name in {"Pi0", "Pi05", "Groot"} else None
 
     model.eval()
     with torch.no_grad():
@@ -308,6 +473,29 @@ def test_done_head_uses_the_current_frame_of_the_window(
     output = model.training_step(batch)
     assert torch.isfinite(sum(output.losses.values()))
     sum(output.losses.values()).backward()
+
+    if recorded is None:
+        return
+    assert len(recorded) == 2
+    num_cameras = len(batch.inputs[DataType.RGB_IMAGES])
+    if name == "Groot":
+        from neuracore.ml.algorithms.groot.image_processor import (
+            NUM_IMAGE_TOKENS_PER_IMAGE,
+        )
+
+        expected_tokens = num_cameras * H_OBS * NUM_IMAGE_TOKENS_PER_IMAGE
+        assert all(
+            call["num_cameras"] == num_cameras
+            and call["time_steps"] == H_OBS
+            and call["image_tokens"] == expected_tokens
+            and call["proprio_dim"] == 3
+            for call in recorded
+        )
+    else:
+        assert all(
+            call["n_views"] == num_cameras * H_OBS and call["proprio_dim"] == 3
+            for call in recorded
+        )
 
 
 def test_act_distinguishes_frame_order() -> None:
