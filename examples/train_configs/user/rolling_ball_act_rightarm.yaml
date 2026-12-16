@@ -1,0 +1,37 @@
+# @package _global_
+
+training_name: rolling_ball_act_right_arm_hobs3_100ep_20261126
+dataset_name: Rolling Ball Lossy 20261126
+epochs: 100
+output_prediction_horizon: 100
+frequency: 50
+validation_rollout_episodes: 0
+validation_rollout_frequency: 0
+checkpoint_saving_frequency: 10
+num_train_workers: 2
+num_val_workers: 1
+
+# Right arm + RGB only. Left arm is scripted at rollout, not learned.
+input_cross_embodiment_description:
+  f7e3248a-9e05-48b1-8b22-d6ccdcba2a67:
+    JOINT_POSITIONS:
+      0: vx300s_right/waist
+      1: vx300s_right/shoulder
+      2: vx300s_right/elbow
+      3: vx300s_right/forearm_roll
+      4: vx300s_right/wrist_angle
+      5: vx300s_right/wrist_rotate
+      6: vx300s_right/left_finger
+      7: vx300s_right/right_finger
+    RGB_IMAGES:
+      0: angle
+output_cross_embodiment_description:
+  f7e3248a-9e05-48b1-8b22-d6ccdcba2a67:
+    JOINT_TARGET_POSITIONS:
+      0: vx300s_right/waist
+      1: vx300s_right/shoulder
+      2: vx300s_right/elbow
+      3: vx300s_right/forearm_roll
+      4: vx300s_right/wrist_angle
+      5: vx300s_right/wrist_rotate
+      6: vx300s_right/gripper_open

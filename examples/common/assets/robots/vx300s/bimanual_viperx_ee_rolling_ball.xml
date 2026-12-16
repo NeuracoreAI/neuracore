@@ -1,0 +1,41 @@
+<mujoco>
+    <include file="scene.xml"/>
+    <include file="vx300s_dependencies.xml"/>
+
+    <equality>
+        <weld body1="mocap_left" body2="vx300s_left/gripper_link" solref="0.01 1" solimp=".25 .25 0.001" torquescale="20" />
+        <weld body1="mocap_right" body2="vx300s_right/gripper_link" solref="0.01 1" solimp=".25 .25 0.001" torquescale="20" />
+    </equality>
+
+    <worldbody>
+        <include file="vx300s_left.xml" />
+        <include file="vx300s_right.xml" />
+
+        <body mocap="true" name="mocap_left" pos="0.095 0.50 0.425" />
+        <body mocap="true" name="mocap_right" pos="-0.095 0.50 0.425" />
+
+        <body name="ball" pos="-0.29 0.5 0.025">
+            <joint name="red_ball_joint" type="free" frictionloss="0" damping="0" />
+            <inertial pos="0 0 0" mass="0.05" diaginertia="1.25e-5 1.25e-5 1.25e-5" />
+            <geom condim="6" solimp="2 1 0.01" solref="0.01 1" friction="1 0.005 0.0001" pos="0 0 0" size="0.025" type="sphere" name="red_ball" rgba="1 0 0 1" />
+        </body>
+    </worldbody>
+
+    <contact>
+        <!-- Low rolling resistance so the ball keeps rolling across the table -->
+        <pair geom1="red_ball" geom2="table" condim="6" friction="1 1 0.005 4e-5 4e-5" solimp="2 1 0.01" solref="0.01 1"/>
+    </contact>
+
+    <actuator>
+        <position ctrllimited="true" ctrlrange="0.021 0.057" joint="vx300s_left/left_finger" kp="200"  user="1"/>
+        <position ctrllimited="true" ctrlrange="-0.057 -0.021" joint="vx300s_left/right_finger" kp="200"  user="1"/>
+
+        <position ctrllimited="true" ctrlrange="0.021 0.057" joint="vx300s_right/left_finger" kp="200"  user="1"/>
+        <position ctrllimited="true" ctrlrange="-0.057 -0.021" joint="vx300s_right/right_finger" kp="200"  user="1"/>
+
+    </actuator>
+
+    <keyframe>
+        <key qpos="0 -0.96 1.16 0 -0.3 0 0.024 -0.024  0 -0.96 1.16 0 -0.3 0 0.024 -0.024  -0.29 0.5 0.025 1 0 0 0"/>
+    </keyframe>
+</mujoco>
