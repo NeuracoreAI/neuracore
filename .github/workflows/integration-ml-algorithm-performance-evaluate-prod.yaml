@@ -82,7 +82,9 @@ jobs:
         )
 
         configured_algorithm_names = [
-            algorithm["name"] for algorithm in production_config["algorithms"]
+            algorithm.get("case", algorithm["name"])
+            for algorithm in production_config["algorithms"]
+            + production_config.get("horizon_algorithms", [])
         ]
 
         dispatch_inputs = json.loads(os.environ.get("DISPATCH_INPUTS_JSON") or "{}") or {}

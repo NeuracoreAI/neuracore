@@ -87,8 +87,13 @@ jobs:
               verify_test = "test_wait_for_training_terminal_status"
           else:
               with open("tests/integration/ml/algorithm_configs.yaml") as f:
-                  algorithms = yaml.safe_load(f)["algorithms"]
-              case_ids = [algorithm["name"] for algorithm in algorithms]
+                  performance_config = yaml.safe_load(f)
+              cases = performance_config["algorithms"] + performance_config.get(
+                  "horizon_algorithms", []
+              )
+              case_ids = [
+                  algorithm.get("case", algorithm["name"]) for algorithm in cases
+              ]
               test_class = "TestAlgorithmPerformance"
               verify_test = "test_evaluate"
 

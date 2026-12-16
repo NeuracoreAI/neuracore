@@ -10,6 +10,12 @@ The suite is split into two phases so CI runners are not held idle during traini
 Algorithm names, hyperparameters, and thresholds all live in algorithm_configs.yaml.
 To add or remove an algorithm, edit only that file.
 
+Baseline cases train each algorithm with the default single-frame observation.
+``horizon_algorithms`` repeats those hyperparameters with input horizon 3 and
+stride 5. Open-loop eval for a horizon case records every env tick and predicts
+with that strided window. Select one with its case id, for example
+``ALGORITHM_NAME=ACT-horizon-3``.
+
 Running locally
 ---------------
     # Phase 1 — kick off training (job ID is printed in the log output)
@@ -41,6 +47,7 @@ from neuracore_types.training.training import GPUType
 
 import neuracore as nc
 from neuracore.core.endpoint import Policy
+from neuracore.ml.utils.observation_history import ObservationHistory
 from tests.integration.ml.shared.training import (
     get_training_failure_context,
     wait_for_training,
@@ -49,6 +56,7 @@ from tests.integration.ml.shared.training import (
 THIS_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.append(os.path.join(THIS_DIR, "..", "..", "..", "examples"))
 # ruff: noqa: E402
+from common.base_env import Observation
 from common.transfer_cube import (
     BOX_POSE,
     BimanualViperXTask,
@@ -93,6 +101,25 @@ INPUT_EMBODIMENT_DESCRIPTION = {
 OUTPUT_EMBODIMENT_DESCRIPTION = {
     DataType.JOINT_TARGET_POSITIONS: _indexed_names(BimanualViperXTask.ACTION_KEYS),
 }
+
+
+def _sync_point_from_observation(obs: Observation) -> SynchronizedPoint:
+    """Build the policy observation for one env tick."""
+    return SynchronizedPoint(
+        data={
+            DataType.JOINT_POSITIONS: {
+                name: JointData(value=obs.qpos[name]) for name in JOINT_NAMES
+            },
+            DataType.RGB_IMAGES: {
+                NC_CAM_NAME: RGBCameraData(frame=obs.cameras[MJ_CAM_NAME].rgb),
+            },
+        },
+    )
+
+
+def _case_id(algorithm_config_entry: dict) -> str:
+    """Label used in logs and training names. Baseline cases use the algorithm."""
+    return str(algorithm_config_entry.get("case") or algorithm_config_entry["name"])
 
 
 def eval_model(
@@ -163,7 +190,93 @@ def eval_model(
             a = actions[idx_in_horizon]
             # To save on rendering time during action sequences,
             # we do an explicit get_observation() every prediction step
-            obs, reward, done = env.step(a, no_obs=True)
+            obs, reward, _done = env.step(a, no_obs=True)
+            episode_max = max(episode_max, reward)
+
+        if episode_max >= MAX_REWARD:
+            success += 1
+
+    return success / num_rollouts
+
+
+def eval_model_with_observation_window(
+    policy: Policy,
+    env: TransferCubeTask,
+    num_rollouts: int,
+    observation_horizon: int,
+    observation_stride: int,
+) -> float:
+    """Run open-loop rollouts and return the success rate.
+
+    Each prediction receives ``observation_horizon`` frames sampled
+    ``observation_stride`` env ticks apart, ending at the current tick.
+    Until the buffer is full, the oldest frame is repeated. Episodes do not
+    share frames.
+
+    Args:
+        policy: Deployed policy. Its observation horizon must match
+            ``observation_horizon``.
+        env: Transfer Cube simulation.
+        num_rollouts: Episodes to run.
+        observation_horizon: Frames passed to each predict.
+        observation_stride: Env ticks between neighboring frames.
+
+    Returns:
+        Fraction of episodes that reach the maximum reward.
+    """
+    success = 0
+    history = ObservationHistory(observation_horizon, observation_stride)
+    for episode_idx in range(num_rollouts):
+        logger.info(f"Starting rollout {episode_idx + 1} / {num_rollouts}")
+        BOX_POSE[0] = env.sample_box_pose()
+        obs = env.reset()
+        history.reset()
+        episode_max = 0
+        horizon = 1
+        actions = []
+        for i in range(EPISODE_LENGTH):
+            # Record this tick before deciding whether to replan, so a predict
+            # at a chunk boundary can see frames from inside the previous chunk.
+            history.append(_sync_point_from_observation(obs))
+            idx_in_horizon = i % horizon
+            if idx_in_horizon == 0:
+                predictions = policy.predict(sync_points=history.window(), timeout=10)
+                joint_target_positions = cast(
+                    dict[str, BatchedJointData],
+                    predictions[DataType.JOINT_TARGET_POSITIONS],
+                )
+
+                left_arm = torch.cat(
+                    [
+                        joint_target_positions[n].value
+                        for n in BimanualViperXTask.LEFT_ARM_JOINT_NAMES
+                    ],
+                    dim=2,
+                )
+                right_arm = torch.cat(
+                    [
+                        joint_target_positions[n].value
+                        for n in BimanualViperXTask.RIGHT_ARM_JOINT_NAMES
+                    ],
+                    dim=2,
+                )
+                left_gripper = joint_target_positions[
+                    BimanualViperXTask.LEFT_GRIPPER_OPEN
+                ].value
+                right_gripper = joint_target_positions[
+                    BimanualViperXTask.RIGHT_GRIPPER_OPEN
+                ].value
+
+                batched_actions = (
+                    torch.cat([left_arm, left_gripper, right_arm, right_gripper], dim=2)
+                    .cpu()
+                    .numpy()
+                )
+                actions = batched_actions[0]
+                horizon = len(actions)
+
+            a = actions[idx_in_horizon]
+            obs, reward, _done = env.step(a)
             episode_max = max(episode_max, reward)
 
         if episode_max >= MAX_REWARD:
@@ -180,6 +293,7 @@ class TestAlgorithmPerformance:
         can cache and forward it. Locally the ID is logged at INFO level.
         """
         algorithm_name = algorithm_config_entry["name"]
+        case_id = _case_id(algorithm_config_entry)
 
         nc.login()
 
@@ -190,9 +304,9 @@ class TestAlgorithmPerformance:
 
         timestamp = int(time.time())
         gpu_type = algorithm_config_entry.get("gpu_type", DEFAULT_GPU_TYPE)
-        logger.info(f"[{algorithm_name}] Starting training job...")
+        logger.info(f"[{case_id}] Starting training job...")
         job_data = nc.start_training_run(
-            name=f"{TRAINING_NAME} - {algorithm_name} - {timestamp}",
+            name=f"{TRAINING_NAME} - {case_id} - {timestamp}",
             gpu_type=gpu_type,
             num_gpus=NUM_GPUS,
             frequency=FREQUENCY,
@@ -205,7 +319,7 @@ class TestAlgorithmPerformance:
             },
         )
         training_job_id = job_data["id"]
-        logger.info(f"[{algorithm_name}] Training job started: {training_job_id}")
+        logger.info(f"[{case_id}] Training job started: {training_job_id}")
 
         github_output = os.environ.get("GITHUB_OUTPUT")
         if github_output:
@@ -227,7 +341,7 @@ class TestAlgorithmPerformance:
                 "then re-run with TRAINING_JOB_ID=<id>"
             )
 
-        algorithm_name = algorithm_config_entry["name"]
+        case_id = _case_id(algorithm_config_entry)
         min_success_rate = algorithm_config_entry["min_success_rate"]
 
         nc.login()
@@ -241,12 +355,12 @@ class TestAlgorithmPerformance:
         if training_job_status != "COMPLETED":
             failure_context = get_training_failure_context(training_job_id)
             raise ValueError(
-                f"[{algorithm_name}] Training job did not complete, "
+                f"[{case_id}] Training job did not complete, "
                 f"status: {training_job_status}\n\n{failure_context}"
             )
 
         timestamp = int(time.time())
-        endpoint_name = f"{ENDPOINT_NAME} - {algorithm_name} - {timestamp}"
+        endpoint_name = f"{ENDPOINT_NAME} - {case_id} - {timestamp}"
         endpoint_id = None
         try:
             endpoint_data = nc.deploy_model(
@@ -264,32 +378,46 @@ class TestAlgorithmPerformance:
             endpoint_status = nc.get_endpoint_status(endpoint_id=endpoint_id)
             while endpoint_status == "creating":
                 logger.info(
-                    f"[{algorithm_name}] Waiting for endpoint: "
-                    f"status={endpoint_status}"
+                    f"[{case_id}] Waiting for endpoint: status={endpoint_status}"
                 )
                 time.sleep(60)
                 endpoint_status = nc.get_endpoint_status(endpoint_id=endpoint_id)
 
             if endpoint_status != "active":
                 raise ValueError(
-                    f"[{algorithm_name}] Endpoint did not become active: "
-                    f"{endpoint_status}"
+                    f"[{case_id}] Endpoint did not become active: {endpoint_status}"
                 )
 
             policy = nc.policy_remote_server(endpoint_name)
             env = make_sim_env(seed=42)
-            success_rate = eval_model(
-                policy=policy,
-                env=env,
-                num_rollouts=NUM_ROLLOUTS,
+            algorithm_config = algorithm_config_entry["algorithm_config"]
+            observation_horizon = int(
+                algorithm_config.get("input_observation_horizon", 1)
             )
+            observation_stride = int(
+                algorithm_config.get("input_observation_stride", 1)
+            )
+            if observation_horizon == 1 and observation_stride == 1:
+                success_rate = eval_model(
+                    policy=policy,
+                    env=env,
+                    num_rollouts=NUM_ROLLOUTS,
+                )
+            else:
+                success_rate = eval_model_with_observation_window(
+                    policy=policy,
+                    env=env,
+                    num_rollouts=NUM_ROLLOUTS,
+                    observation_horizon=observation_horizon,
+                    observation_stride=observation_stride,
+                )
             policy.disconnect()
         except Exception:
             if endpoint_id is not None:
                 nc.delete_endpoint(endpoint_id)
             raise
 
-        logger.info(f"[{algorithm_name}] success_rate={success_rate:.2%}")
+        logger.info(f"[{case_id}] success_rate={success_rate:.2%}")
 
         # Written before the threshold check below so a run that fails its
         # threshold still reports the rate it achieved. The CI dashboard reads
@@ -304,6 +432,6 @@ class TestAlgorithmPerformance:
 
         if success_rate < min_success_rate:
             raise ValueError(
-                f"[{algorithm_name}] success rate {success_rate:.2%} is below "
+                f"[{case_id}] success rate {success_rate:.2%} is below "
                 f"the minimum threshold of {min_success_rate:.2%}"
             )
