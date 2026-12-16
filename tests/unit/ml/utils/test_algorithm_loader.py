@@ -149,3 +149,25 @@ def test_packaged_install_runs_once_per_algorithm(loader_class):
     install_packaged_algorithm_requirements(target)
 
     loader_class.return_value.install_requirements.assert_called_once_with()
+
+
+def test_select_leaf_model_prefers_the_subclass():
+    class Base:
+        pass
+
+    class Child(Base):
+        pass
+
+    assert algorithm_loader.select_leaf_model([Base, Child]) is Child
+    assert algorithm_loader.select_leaf_model([Child]) is Child
+
+
+def test_select_leaf_model_rejects_two_unrelated_classes():
+    class Left:
+        pass
+
+    class Right:
+        pass
+
+    with pytest.raises(algorithm_loader.ModelNotFoundError, match="Found 2"):
+        algorithm_loader.select_leaf_model([Left, Right])

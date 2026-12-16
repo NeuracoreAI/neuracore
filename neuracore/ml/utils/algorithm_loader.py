@@ -63,6 +63,34 @@ class ModelNotFoundError(AlgorithmLoaderError):
     pass
 
 
+def select_leaf_model(classes: list[type[NeuracoreModel]]) -> type[NeuracoreModel]:
+    """Return the one model class that no other candidate subclasses.
+
+    An archive can contain a base model and a subclass, as ACT and ACTSpeed do.
+    The subclass is the model that was trained.
+    """
+    unique: list[type[NeuracoreModel]] = []
+    seen: set[tuple[str, str]] = set()
+    for cls in classes:
+        key = (cls.__module__, cls.__qualname__)
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(cls)
+    leaves = [
+        cls
+        for cls in unique
+        if not any(issubclass(other, cls) and other is not cls for other in unique)
+    ]
+    if len(leaves) == 1:
+        return leaves[0]
+    names = ", ".join(sorted(cls.__name__ for cls in leaves))
+    raise ModelNotFoundError(
+        "The algorithm directory must contain one model class. "
+        f"Found {len(leaves)}: {names}."
+    )
+
+
 class AlgorithmLoader:
     """Dynamic loader for Neuracore machine learning algorithms.
 
@@ -384,7 +412,7 @@ class AlgorithmLoader:
 
     def _find_model_in_module(
         self, module: types.ModuleType, module_name: str
-    ) -> type[NeuracoreModel] | None:
+    ) -> list[type[NeuracoreModel]]:
         """Search for NeuracoreModel subclasses within an imported module.
 
         Inspects all attributes of a module to find classes that inherit from
@@ -395,9 +423,11 @@ class AlgorithmLoader:
             module_name: Name of the module for logging purposes.
 
         Returns:
-            The first NeuracoreModel subclass found, or None if no valid
-            model classes are discovered.
+            Model classes defined in this module. Imported base classes are
+            left out so a subclass module is not reported as its parent.
         """
+        del module_name
+        found: list[type[NeuracoreModel]] = []
         try:
             for attr_name in dir(module):
                 try:
@@ -405,24 +435,23 @@ class AlgorithmLoader:
                     if (
                         isinstance(module_attr, type)
                         and issubclass(module_attr, NeuracoreModel)
-                        and module_attr != NeuracoreModel
+                        and module_attr is not NeuracoreModel
+                        and module_attr.__module__ == module.__name__
                     ):
-                        logger.info(
-                            f"Found model in {module_name}: {module_attr.__name__}"
-                        )
-                        return module_attr
+                        found.append(module_attr)
                 except (TypeError, AttributeError) as e:
                     # Some attributes might not be inspectable
                     logger.debug(
-                        f"Could not inspect attribute {attr_name} in {module_name}: {e}"
+                        f"Could not inspect attribute "
+                        f"{attr_name} in {module.__name__}: {e}"
                     )
                     continue
-            return None
+            return found
         except Exception as e:
-            logger.warning(f"Error searching for models in {module_name}: {e}")
-            return None
+            logger.warning(f"Error searching for models in {module.__name__}: {e}")
+            return found
 
-    def _try_import_package(self, package_name: str) -> type[NeuracoreModel] | None:
+    def _try_import_package(self, package_name: str) -> list[type[NeuracoreModel]]:
         """Attempt to import the entire algorithm directory as a package.
 
         Tries to import the algorithm directory as a Python package and search
@@ -433,8 +462,7 @@ class AlgorithmLoader:
             package_name: Name of the package to import.
 
         Returns:
-            The first NeuracoreModel subclass found, or None if import fails
-            or no models are found.
+            Model classes defined on the package itself.
 
         Raises:
             ModuleImportError: If package import fails with detailed error information.
@@ -460,7 +488,7 @@ class AlgorithmLoader:
 
     def _try_import_module_by_path(
         self, file_path: Path, package_name: str
-    ) -> type[NeuracoreModel] | None:
+    ) -> list[type[NeuracoreModel]]:
         """Import a specific Python file using multiple import strategies.
 
         Attempts to import a Python file first as a package-relative module,
@@ -472,8 +500,8 @@ class AlgorithmLoader:
             package_name: Base package name for module naming.
 
         Returns:
-            The first NeuracoreModel subclass found in the module, or None
-            if import fails or no models are found.
+            Model classes defined in the file. Empty when the import fails or
+            the file defines none.
         """
         # First try package-relative import
         try:
@@ -484,9 +512,9 @@ class AlgorithmLoader:
 
             logger.info(f"Attempting package import: {module_path}")
             module = importlib.import_module(module_path)
-            found_model = self._find_model_in_module(module, module_path)
-            if found_model:
-                return found_model
+            found = self._find_model_in_module(module, module_path)
+            if found:
+                return found
 
         except ImportError:
             logger.error(f"Package import failed for {file_path.name}.", exc_info=True)
@@ -503,16 +531,19 @@ class AlgorithmLoader:
             spec = importlib.util.spec_from_file_location(module_name, file_path)
             if spec is None or spec.loader is None:
                 logger.info(f"Could not create spec for {file_path}")
-                return None
+                return []
 
             module = importlib.util.module_from_spec(spec)
             sys.modules[module_name] = module
             spec.loader.exec_module(module)
 
-            found_model = self._find_model_in_module(module, module_name)
-            if found_model:
-                logger.info(f"Found model via spec import: {found_model.__name__}")
-                return found_model
+            found = self._find_model_in_module(module, module_name)
+            if found:
+                logger.info(
+                    "Found model via spec import: %s",
+                    ", ".join(cls.__name__ for cls in found),
+                )
+                return found
 
         except ImportError as e:
             logger.info(f"Spec-based import failed for {file_path.name}: {e}")
@@ -521,7 +552,7 @@ class AlgorithmLoader:
                 f"Unexpected error in spec-based import for {file_path.name}: {e}"
             )
 
-        return None
+        return []
 
     def _get_python_files(self) -> list[Path]:
         """Get all Python files in the algorithm directory for processing.
@@ -550,14 +581,16 @@ class AlgorithmLoader:
         return python_files
 
     def load_model(self) -> type[NeuracoreModel]:
-        """Find and load the first NeuracoreModel subclass in the algorithm directory.
+        """Find and load the model class in the algorithm directory.
 
         This is the main entry point for algorithm loading. It handles the complete
         workflow of dependency installation, package setup, and model discovery
-        using multiple import strategies to maximize compatibility.
+        using multiple import strategies to maximize compatibility. When the
+        directory contains a model and a subclass of that model, the subclass
+        is the one that was trained.
 
         Returns:
-            The first NeuracoreModel subclass found in the algorithm directory.
+            The model class to instantiate.
 
         Raises:
             DependencyInstallError: If dependency installation fails.
@@ -573,30 +606,33 @@ class AlgorithmLoader:
         # Set up package environment
         package_name = self._setup_package_environment()
 
+        found: list[type[NeuracoreModel]] = []
+
         # Try importing the entire package first
         try:
-            found_model = self._try_import_package(package_name)
-            if found_model:
-                return found_model
+            found.extend(self._try_import_package(package_name))
         except ModuleImportError as e:
             import_errors.append(str(e))
 
         # Get all Python files to process
         python_files = self._get_python_files()
-        if not python_files:
+        if not python_files and not found:
             raise ModelNotFoundError(f"No Python files found in {self.algorithm_dir}")
 
-        # Try importing individual modules to find NeuracoreModel subclasses
+        # Import every module. A base class and its subclass can share a folder.
         for file_path in python_files:
             try:
-                found_model = self._try_import_module_by_path(file_path, package_name)
-                if found_model:
-                    return found_model
+                found.extend(self._try_import_module_by_path(file_path, package_name))
             except Exception as e:
                 import_errors.append(
                     f"Failed to import {file_path.name}: {e}\n{traceback.format_exc()}"
                 )
                 continue
+
+        if found:
+            model_class = select_leaf_model(found)
+            logger.info("Loading model class %s", model_class.__name__)
+            return model_class
 
         error_details = ""
         if import_errors:

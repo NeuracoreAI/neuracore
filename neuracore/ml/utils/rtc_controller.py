@@ -509,13 +509,6 @@ class ChunkingController:
             inference_delay=delay,
             execution_horizon=execution_horizon,
         )
-        if (
-            speed := getattr(self._policy, "custom_1d_traces", {}).get("speed_factor")
-        ) is not None:
-            logging.getLogger("policy_rollout").info(
-                "speed_factor %s",
-                np.array2string(np.round(speed, 2)),
-            )
         if self._cuda:
             torch.cuda.synchronize()
         with self._lock:
