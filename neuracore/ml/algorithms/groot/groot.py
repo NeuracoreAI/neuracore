@@ -856,12 +856,15 @@ class Groot(NeuracoreModel):
         ):
             rgb_data = cast(list[BatchedRGBData], batch.inputs[DataType.RGB_IMAGES])
             num_cameras = len(rgb_data)
-            time_steps = rgb_data[0].frame.shape[1]
-            if time_steps != self.input_observation_horizon:
-                raise ValueError(
-                    f"Expected {self.input_observation_horizon} RGB frames per "
-                    f"camera (input_observation_horizon), got {time_steps}."
-                )
+            time_steps = self.input_observation_horizon
+            for camera_index, camera in enumerate(rgb_data):
+                got = camera.frame.shape[1]
+                if got != self.input_observation_horizon:
+                    raise ValueError(
+                        f"Expected {self.input_observation_horizon} RGB frames "
+                        f"per camera (input_observation_horizon), got {got} "
+                        f"for camera {camera_index}."
+                    )
             pixel_values = self.image_processor.preprocess_images(rgb_data)
         else:
             # No camera input: substitute a single black image so the VLM/DiT
