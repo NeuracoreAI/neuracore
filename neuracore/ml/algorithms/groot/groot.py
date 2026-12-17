@@ -122,7 +122,8 @@ class Groot(NeuracoreModel):
     The done head reads the current frame of each camera and the current
     proprioceptive state. Image tokens are camera-major and time-minor, so
     that frame is the last step of each camera's block, not a suffix of the
-    flattened token span. The action path keeps the full window.
+    flattened token span. The action path keeps the full window. Language
+    tokens are the current frame only.
     """
 
     def __init__(

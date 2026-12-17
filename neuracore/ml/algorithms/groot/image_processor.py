@@ -21,7 +21,7 @@ import torch
 import torch.nn.functional as F
 from neuracore_types import BatchedLanguageData, BatchedRGBData
 
-from neuracore.ml.utils.observation_history import flatten_token_time
+from neuracore.ml.utils.observation_history import latest_frame
 
 logger = logging.getLogger(__name__)
 
@@ -174,10 +174,9 @@ class GrootImageProcessor:
         # Extract language tokens if available
         if language_data is not None and len(language_data) > 0:
             lang_data = cast(BatchedLanguageData, language_data[-1])
-            # Every frame, oldest first. One frame matches the last-step slice.
-            lang_tokens, lang_mask = flatten_token_time(
-                lang_data.input_ids, lang_data.attention_mask
-            )
+            # Current frame only, as before the observation window.
+            lang_tokens = latest_frame(lang_data.input_ids)
+            lang_mask = latest_frame(lang_data.attention_mask)
             text_len = lang_tokens.shape[1]
         else:
             # No language input - create empty placeholder
@@ -216,7 +215,7 @@ class GrootImageProcessor:
         """Extract pre-tokenized language data from the batch.
 
         Neuracore's data pipeline provides pre-tokenized language. This
-        method extracts every frame and lays the tokens out in time order.
+        method returns the current frame.
 
         Args:
             language_data: Pre-tokenized language data, or None.
@@ -234,4 +233,7 @@ class GrootImageProcessor:
             )
 
         lang_data = cast(BatchedLanguageData, language_data[-1])
-        return flatten_token_time(lang_data.input_ids, lang_data.attention_mask)
+        return (
+            latest_frame(lang_data.input_ids),
+            latest_frame(lang_data.attention_mask),
+        )
