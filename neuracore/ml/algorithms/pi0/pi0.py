@@ -49,7 +49,6 @@ from neuracore.ml.utils.observation_history import (
     broadcast_observation_mask,
     collapse_singleton_time,
     current_views,
-    flatten_token_time,
     latest_frame,
 )
 
@@ -92,7 +91,8 @@ class Pi0(NeuracoreModel):
     action-expert-only, vision+action, or full model training.
 
     The done head reads the current frame of each camera and the current
-    proprioceptive state. The action expert keeps the full window.
+    proprioceptive state. The action expert keeps the full window. Language
+    tokens are the current frame only.
     """
 
     def __init__(
@@ -648,12 +648,11 @@ class Pi0(NeuracoreModel):
             batched_language_data = cast(
                 list[BatchedLanguageData], batch.inputs[DataType.LANGUAGE]
             )
-            # One language stream. Every frame is laid out in time order.
-            # A one-frame window is the same sequence as the last-step slice.
+            # One language stream. Only the current frame, as before the
+            # observation window. A one-frame window is that same sequence.
             language_data = batched_language_data[-1]
-            language_tokens, language_mask = flatten_token_time(
-                language_data.input_ids, language_data.attention_mask
-            )
+            language_tokens = latest_frame(language_data.input_ids)
+            language_mask = latest_frame(language_data.attention_mask)
 
         return language_tokens, language_mask
 
