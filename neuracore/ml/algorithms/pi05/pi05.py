@@ -95,8 +95,9 @@ class Pi05(NeuracoreModel):
 
     The done head reads the current frame of each camera and the current
     proprioceptive state. The action expert keeps the full window. Language
-    text is the current frame only. Discretized state in the prompt still
-    uses the full window.
+    text is the current frame only. A multi-frame state prompt drops the
+    padding bins and is tokenized in full, so the newest state is not cut
+    off at ``vlm_max_text_tokens``. One frame keeps the previous prompt.
     """
 
     def __init__(
@@ -274,6 +275,8 @@ class Pi05(NeuracoreModel):
             dim = len(combined_stats.mean)
             self.proprio_dims[data_type] = (current_dim, current_dim + dim)
             current_dim += dim
+        # Bins actually observed. The remaining columns are pad to max_state_dim.
+        self.proprio_feature_dim = current_dim
 
         # Continuous action outputs only (DONE is handled by the done head).
         self.action_output_data_types = [
@@ -653,6 +656,11 @@ class Pi05(NeuracoreModel):
         image_masks = []
         for cam_id, input_rgb in enumerate(batched_rgb_data):
             frames = input_rgb.frame  # (B, T, 3, H, W)
+            if frames.shape[1] != self.input_observation_horizon:
+                raise ValueError(
+                    f"Expected {self.input_observation_horizon} RGB frames per "
+                    f"camera (input_observation_horizon), got {frames.shape[1]}."
+                )
             for step in range(frames.shape[1]):
                 # Normalize from range [0,1] to [-1,1] as expected by siglip
                 image = frames[:, step] * 2.0 - 1.0
@@ -660,6 +668,45 @@ class Pi05(NeuracoreModel):
                 image_masks.append(camera_mask[:, cam_id])
 
         return images, image_masks
+
+    def _tokenize_prompts(
+        self, prompts: list[str], *, keep_full_prompt: bool
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Tokenize prompts, padding to at least ``vlm_max_text_tokens``.
+
+        Args:
+            prompts: One prompt string per batch row.
+            keep_full_prompt: When true, grow the padded length so no prompt
+                is truncated. One-frame prompts leave this false and keep the
+                previous fixed length.
+
+        Returns:
+            Tuple of token ids and attention mask, each ``[B, L]``.
+
+        Raises:
+            ValueError: If a full prompt exceeds the Gemma context length.
+        """
+        max_length = self.vlm_max_text_tokens
+        if keep_full_prompt:
+            unpadded = self.prompt_tokenizer(prompts, padding=False, truncation=False)
+            needed = max(len(ids) for ids in unpadded["input_ids"])
+            max_length = max(max_length, needed)
+            if max_length > 8192:
+                raise ValueError(
+                    f"Pi05 prompt is {needed} tokens, above the 8192-token "
+                    "context. Reduce input_observation_horizon or the state "
+                    "dimension."
+                )
+        tokenized = self.prompt_tokenizer(
+            prompts,
+            max_length=max_length,
+            padding="max_length",
+            truncation=True,
+            return_tensors="pt",
+        )
+        return tokenized["input_ids"].to(self.device), tokenized["attention_mask"].to(
+            self.device
+        )
 
     def _process_language_proprio_tokens(
         self,
@@ -726,6 +773,7 @@ class Pi05(NeuracoreModel):
             text.strip().replace("_", " ").replace("\n", " ") for text in task_texts
         ]
         prompts: list[str] = []
+        multi_frame_state = False
         if self.discrete_state_input:
             if proprio is None:
                 raise ValueError(
@@ -743,24 +791,25 @@ class Pi05(NeuracoreModel):
             for cleaned_text, frames in zip(
                 cleaned_texts, discretized_states, strict=True
             ):
-                parts = [" ".join(map(str, frame.tolist())) for frame in frames]
-                # One frame keeps the original "State: <bins>" text. Further
-                # frames are appended in time order.
-                state_str = parts[0] if len(parts) == 1 else "; ".join(parts)
+                # One frame keeps every padded bin, matching the previous
+                # prompt. Further frames drop that padding and stay in time
+                # order, oldest first.
+                if frames.shape[0] == 1:
+                    state_str = " ".join(map(str, frames[0].tolist()))
+                else:
+                    multi_frame_state = True
+                    width = self.proprio_feature_dim or frames.shape[-1]
+                    state_str = "; ".join(
+                        " ".join(map(str, frame[:width].tolist())) for frame in frames
+                    )
                 prompts.append(f"Task: {cleaned_text}, State: {state_str};\nAction: ")
         else:
             prompts = [f"{cleaned_text}\n" for cleaned_text in cleaned_texts]
 
-        tokenized = self.prompt_tokenizer(
-            prompts,
-            max_length=self.vlm_max_text_tokens,
-            padding="max_length",
-            truncation=True,
-            return_tensors="pt",
-        )
-        return tokenized["input_ids"].to(self.device), tokenized["attention_mask"].to(
-            self.device
-        )
+        # A single frame stays padded to the configured length. A longer
+        # window is tokenized in full so truncation cannot drop the newest
+        # state or the Action marker.
+        return self._tokenize_prompts(prompts, keep_full_prompt=multi_frame_state)
 
     def _build_inputs_from_batch(self, batch: BatchedInferenceInputs) -> tuple[
         list[torch.Tensor],
