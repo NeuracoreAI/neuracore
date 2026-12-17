@@ -309,6 +309,10 @@ class SynchronizedDataset:
             input_cross_embodiment_description=input_cross_embodiment_description,
             output_cross_embodiment_description=output_cross_embodiment_description,
         )
+        logger.debug(
+            f"[cache] dataset_statistics: {job.status.value.lower()} "
+            f"completed={job.num_completed_recordings} total={job.num_recordings}"
+        )
         job = self._await_statistics_job(job)
         return self._fetch_statistics_result(job.job_id)
 
@@ -404,7 +408,6 @@ class SynchronizedDataset:
             DatasetError: If the calculation fails or exceeds the deadline.
         """
         if job.status is DatasetStatisticsJobStatus.COMPLETE:
-            logger.debug(f"Dataset statistics already calculated (job {job.job_id}).")
             return job
 
         deadline = time.monotonic() + DATASET_STATISTICS_TIMEOUT_S
