@@ -459,15 +459,27 @@ class ServerPolicy(Policy):
             raise EndpointError(f"Failed to set checkpoint: {str(e)}")
 
     def _ensure_observation_horizon(self) -> None:
-        """Read ``H_obs`` from the server once and record it for this client."""
+        """Read ``H_obs`` from the server once and record it for this client.
+
+        A missing ``/model_info`` route means one observation. Any other
+        failure is left uncached so the next predict tries again.
+        """
         if self._horizon_loaded:
             return
-        horizon, stride = self._fetch_observation_window()
+        window = self._fetch_observation_window()
+        if window is None:
+            return
+        horizon, stride = window
         self._configure_observation_horizon(horizon, stride)
         self._horizon_loaded = True
 
-    def _fetch_observation_window(self) -> tuple[int, int]:
-        """Read ``(H_obs, stride)`` from the server, or ``(1, 1)`` on failure."""
+    def _fetch_observation_window(self) -> tuple[int, int] | None:
+        """Read ``(H_obs, stride)`` from the server.
+
+        Returns:
+            The server's horizon and stride. ``(1, 1)`` when ``/model_info``
+            is missing. ``None`` when the lookup failed and should be retried.
+        """
         try:
             session = thread_local_session()
             response = session.get(
@@ -475,6 +487,12 @@ class ServerPolicy(Policy):
                 headers=self._headers,
                 timeout=10,
             )
+            if response.status_code == 404:
+                logger.warning(
+                    "model_info is missing at %s; assuming H_obs=1 and stride 1.",
+                    self._base_url,
+                )
+                return 1, 1
             response.raise_for_status()
             info = response.json()
             horizon = max(int(info.get("input_observation_horizon", 1) or 1), 1)
@@ -482,10 +500,10 @@ class ServerPolicy(Policy):
             return horizon, stride
         except (requests.exceptions.RequestException, TypeError, ValueError):
             logger.warning(
-                "Could not load model_info from %s; assuming H_obs=1 and stride 1.",
+                "Could not load model_info from %s; will retry on the next predict.",
                 self._base_url,
             )
-            return 1, 1
+            return None
 
     def _predict(
         self,
