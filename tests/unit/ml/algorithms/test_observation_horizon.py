@@ -42,8 +42,15 @@ def _act() -> type:
     return ACT
 
 
+def _cnnmlp() -> type:
+    from neuracore.ml.algorithms.cnnmlp.cnnmlp import CNNMLP
+
+    return CNNMLP
+
+
 ALGORITHMS = [
     pytest.param(_act, {}, id="act"),
+    pytest.param(_cnnmlp, {}, id="cnnmlp"),
 ]
 
 
