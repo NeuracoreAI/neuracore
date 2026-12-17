@@ -420,7 +420,7 @@ def test_predict_filters_to_input_embodiment_description_only(
     assert mock_policy.call_count == 1
 
     # Get the sync point that was passed to PolicyInference
-    called_sync_point = mock_policy.call_args[0][0]
+    [called_sync_point] = mock_policy.call_args[0][0]
 
     # Verify only expected data types are present
     assert DataType.JOINT_POSITIONS in called_sync_point.data
@@ -445,11 +445,11 @@ def test_predict_filters_to_input_embodiment_description_only(
             "joint1"
         ]
     )
-    assert (
-        called_sync_point.data[DataType.RGB_IMAGES]["camera1"]
-        == sample_sync_point_with_multiple_data_types.data[DataType.RGB_IMAGES][
+    np.testing.assert_array_equal(
+        called_sync_point.data[DataType.RGB_IMAGES]["camera1"].frame,
+        sample_sync_point_with_multiple_data_types.data[DataType.RGB_IMAGES][
             "camera1"
-        ]
+        ].frame,
     )
 
 
@@ -499,7 +499,7 @@ def test_predict_filters_when_sync_point_is_none(
     assert mock_policy.call_count == 1
 
     # Get the sync point that was passed to PolicyInference
-    called_sync_point = mock_policy.call_args[0][0]
+    [called_sync_point] = mock_policy.call_args[0][0]
 
     # Verify only expected data types are present
     assert DataType.JOINT_POSITIONS in called_sync_point.data
@@ -554,7 +554,7 @@ def test_predict_filters_when_sync_point_missing_expected_data_types(
     policy._predict(sync_point)
 
     # Get the sync point that was passed to PolicyInference
-    called_sync_point = mock_policy.call_args[0][0]
+    [called_sync_point] = mock_policy.call_args[0][0]
 
     # Verify only available data type is present
     assert DataType.JOINT_POSITIONS in called_sync_point.data
@@ -593,7 +593,7 @@ def test_predict_filters_with_empty_input_embodiment_description(
     policy._predict(sample_sync_point_with_multiple_data_types)
 
     # Get the sync point that was passed to PolicyInference
-    called_sync_point = mock_policy.call_args[0][0]
+    [called_sync_point] = mock_policy.call_args[0][0]
 
     # Verify sync point has no data (all filtered out)
     assert len(called_sync_point.data) == 0
@@ -662,7 +662,7 @@ def test_predict_filters_preserves_all_sensors_for_selected_data_types(
     policy._predict(sync_point)
 
     # Get the sync point that was passed to PolicyInference
-    called_sync_point = mock_policy.call_args[0][0]
+    [called_sync_point] = mock_policy.call_args[0][0]
 
     # Verify all sensors for selected data types are preserved
     assert len(called_sync_point.data[DataType.JOINT_POSITIONS]) == 3
@@ -732,9 +732,9 @@ def test_predict_filters_multiple_streams_logged_scenario(
                 ),
             },
             DataType.DEPTH_IMAGES: {
-                "top_camera": DATA_TYPE_TO_NC_DATA_CLASS[
-                    DataType.DEPTH_IMAGES
-                ].sample(),
+                "top_camera": (
+                    DATA_TYPE_TO_NC_DATA_CLASS[DataType.DEPTH_IMAGES].sample()
+                ),
             },
         },
     )
@@ -766,7 +766,7 @@ def test_predict_filters_multiple_streams_logged_scenario(
     assert mock_policy.call_count == 1
 
     # Get the sync point that was passed to PolicyInference
-    called_sync_point = mock_policy.call_args[0][0]
+    [called_sync_point] = mock_policy.call_args[0][0]
 
     # Verify only expected data types are present
     assert DataType.JOINT_POSITIONS in called_sync_point.data
@@ -830,7 +830,7 @@ def test_predict_filters_with_single_data_type(
     policy._predict(sample_sync_point_with_multiple_data_types)
 
     # Get the sync point that was passed to PolicyInference
-    called_sync_point = mock_policy.call_args[0][0]
+    [called_sync_point] = mock_policy.call_args[0][0]
 
     # Verify only RGB_IMAGES is present
     assert DataType.RGB_IMAGES in called_sync_point.data
@@ -951,7 +951,7 @@ def test_connect_direct_policy_with_model_file(
         }
     }
 
-    called_sync_point = mock_policy.call_args[0][0]
+    [called_sync_point] = mock_policy.call_args[0][0]
     assert set(called_sync_point.data.keys()) == {DataType.JOINT_POSITIONS}
 
 
@@ -975,7 +975,7 @@ def test_predict_merges_remote_node_data_into_sync_point(
     nc.log_joint_positions(positions={name: 0.5 for name in REMOTE_JOINT_NAMES})
     policy.predict()
 
-    called_sync_point = mock_policy.call_args[0][0]
+    [called_sync_point] = mock_policy.call_args[0][0]
     assert set(called_sync_point.data) == {
         DataType.JOINT_POSITIONS,
         DataType.RGB_IMAGES,
@@ -1010,7 +1010,7 @@ def test_predict_uses_only_remote_node_data_when_nothing_logged_locally(
 
     policy.predict()
 
-    called_sync_point = mock_policy.call_args[0][0]
+    [called_sync_point] = mock_policy.call_args[0][0]
     assert set(called_sync_point.data) == set(
         MULTI_NODE_INPUT_EMBODIMENT_DESCRIPTION.keys()
     )
@@ -1055,7 +1055,7 @@ def test_predict_retries_until_remote_node_data_arrives(
     assert DataType.JOINT_TARGET_POSITIONS in predictions
     assert attempts["count"] == 3
     mock_policy.assert_called_once()
-    called_sync_point = mock_policy.call_args[0][0]
+    [called_sync_point] = mock_policy.call_args[0][0]
     assert REMOTE_CAMERA_NAME in called_sync_point.data[DataType.RGB_IMAGES]
 
 
@@ -1203,7 +1203,7 @@ def test_predict_ignores_remote_node_data_when_include_remote_is_false(
     policy.predict(timeout=0)
 
     assert consumer.calls == 0
-    called_sync_point = mock_policy.call_args[0][0]
+    [called_sync_point] = mock_policy.call_args[0][0]
     assert set(called_sync_point.data) == {DataType.JOINT_POSITIONS}
 
 
@@ -1233,3 +1233,127 @@ def test_predict_ignores_remote_node_data_when_consume_live_data_disabled(
 
     assert consumer.calls == 0
     mock_policy.assert_not_called()
+
+
+def _joint_sync_point(timestamp: float, value: float = 0.0) -> SynchronizedPoint:
+    return SynchronizedPoint(
+        timestamp=timestamp,
+        data={
+            DataType.JOINT_POSITIONS: {
+                "joint1": JointData(timestamp=timestamp, value=value),
+            }
+        },
+    )
+
+
+def _direct_policy_with_horizon(
+    mock_policy_inference_class,
+    mock_model_path,
+    *,
+    horizon: int,
+    cache_observation_history: bool,
+):
+    input_embodiment_description = {
+        DataType.JOINT_POSITIONS: _indexed_names("joint1"),
+    }
+    output_embodiment_description = {
+        DataType.JOINT_TARGET_POSITIONS: _indexed_names("joint1"),
+    }
+    mock_policy = MagicMock()
+    mock_policy.input_embodiment_description = input_embodiment_description
+    mock_policy.output_embodiment_description = output_embodiment_description
+    mock_policy.input_observation_horizon = horizon
+    mock_policy.return_value = _mock_policy_output(output_embodiment_description)
+    mock_policy_inference_class.return_value = mock_policy
+    policy = DirectPolicy(
+        input_embodiment_description=input_embodiment_description,
+        output_embodiment_description=output_embodiment_description,
+        model_path=mock_model_path,
+        org_id="test_org",
+        cache_observation_history=cache_observation_history,
+    )
+    return policy, mock_policy
+
+
+@patch("neuracore.ml.utils.policy_inference.PolicyInference")
+def test_predict_errors_on_single_point_when_horizon_requires_buffer(
+    mock_policy_inference_class,
+    mock_model_path,
+):
+    policy, mock_policy = _direct_policy_with_horizon(
+        mock_policy_inference_class,
+        mock_model_path,
+        horizon=3,
+        cache_observation_history=False,
+    )
+
+    with pytest.raises(ValueError, match="input_observation_horizon"):
+        policy.predict(sync_point=_joint_sync_point(0.0))
+    mock_policy.assert_not_called()
+
+
+@patch("neuracore.ml.utils.policy_inference.PolicyInference")
+def test_predict_rejects_explicit_list_of_wrong_length(
+    mock_policy_inference_class,
+    mock_model_path,
+):
+    policy, mock_policy = _direct_policy_with_horizon(
+        mock_policy_inference_class,
+        mock_model_path,
+        horizon=3,
+        cache_observation_history=False,
+    )
+
+    with pytest.raises(ValueError, match="input_observation_horizon"):
+        policy.predict(sync_points=[_joint_sync_point(0.0), _joint_sync_point(0.1)])
+    mock_policy.assert_not_called()
+
+
+@patch("neuracore.ml.utils.policy_inference.PolicyInference")
+def test_predict_positional_list_is_sync_points_not_sync_point(
+    mock_policy_inference_class,
+    mock_model_path,
+):
+    policy, mock_policy = _direct_policy_with_horizon(
+        mock_policy_inference_class,
+        mock_model_path,
+        horizon=3,
+        cache_observation_history=False,
+    )
+    points = [_joint_sync_point(0.1 * index) for index in range(3)]
+
+    policy.predict(points)
+
+    called = mock_policy.call_args[0][0]
+    assert isinstance(called, list)
+    assert len(called) == 3
+
+
+@patch("neuracore.ml.utils.policy_inference.PolicyInference")
+def test_cache_observation_history_stacks_window_and_reset_clears_it(
+    mock_policy_inference_class,
+    mock_model_path,
+):
+    policy, mock_policy = _direct_policy_with_horizon(
+        mock_policy_inference_class,
+        mock_model_path,
+        horizon=3,
+        cache_observation_history=True,
+    )
+    original = _joint_sync_point(0.2, 7.0)
+
+    policy.predict(sync_point=_joint_sync_point(0.0, 1.0))
+    policy.predict(sync_point=_joint_sync_point(0.1, 2.0))
+    policy.predict(sync_point=original)
+
+    called = mock_policy.call_args[0][0]
+    assert len(called) == 3
+    assert [float(point.timestamp) for point in called] == [0.0, 0.1, 0.2]
+    original.data[DataType.JOINT_POSITIONS]["joint1"].value = 99.0
+    assert float(called[-1].data[DataType.JOINT_POSITIONS]["joint1"].value) == 7.0
+
+    policy.reset()
+    policy.predict(sync_point=_joint_sync_point(1.0, 4.0))
+    after_reset = mock_policy.call_args[0][0]
+    assert len(after_reset) == 3
+    assert all(float(point.timestamp) == 1.0 for point in after_reset)
