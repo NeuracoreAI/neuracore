@@ -131,15 +131,16 @@ def eval_model(
 ) -> float:
     """Run open-loop rollouts and return the success rate.
 
-    Each prediction receives ``observation_horizon`` frames sampled
-    ``observation_stride`` env ticks apart, ending at the current tick.
-    Until the buffer is full, the oldest frame is repeated. Episodes do not
-    share frames.
+    Horizon 1 and stride 1 pass one ``SynchronizedPoint`` and render only on
+    the ticks that predict. The rest of the action chunk steps without an
+    observation.
 
-    Horizon 1 and stride 1 render only on the ticks that predict, then step
-    the rest of the action chunk without an observation. A longer window
-    records every env tick, so a prediction at a chunk boundary can see frames
-    from inside the previous chunk.
+    A longer window records every env tick in an ``ObservationHistory`` and
+    predicts with ``observation_horizon`` frames sampled
+    ``observation_stride`` ticks apart, ending at the current tick. Until the
+    buffer is full, the oldest frame is repeated. A prediction at a chunk
+    boundary can see frames from inside the previous chunk. Episodes do not
+    share frames.
 
     Args:
         policy: Deployed policy. Its observation horizon must match
@@ -152,26 +153,36 @@ def eval_model(
     Returns:
         Fraction of episodes that reach the maximum reward.
     """
-    records_every_tick = observation_horizon > 1 or observation_stride > 1
-    history = ObservationHistory(observation_horizon, observation_stride)
+    history = (
+        ObservationHistory(observation_horizon, observation_stride)
+        if observation_horizon > 1 or observation_stride > 1
+        else None
+    )
     success = 0
     for episode_idx in range(num_rollouts):
         logger.info(f"Starting rollout {episode_idx + 1} / {num_rollouts}")
         BOX_POSE[0] = env.sample_box_pose()
         obs = env.reset()
-        history.reset()
+        if history is not None:
+            history.reset()
         episode_max = 0
         action_horizon = 1
         actions = []
         for i in range(EPISODE_LENGTH):
-            if records_every_tick:
+            if history is not None:
                 history.append(_sync_point_from_observation(obs))
             idx_in_horizon = i % action_horizon
             if idx_in_horizon == 0:
-                if not records_every_tick:
+                if history is None:
                     obs = env.get_observation()
-                    history.append(_sync_point_from_observation(obs))
-                predictions = policy.predict(sync_points=history.window(), timeout=10)
+                    predictions = policy.predict(
+                        sync_point=_sync_point_from_observation(obs),
+                        timeout=10,
+                    )
+                else:
+                    predictions = policy.predict(
+                        sync_points=history.window(), timeout=10
+                    )
                 joint_target_positions = cast(
                     dict[str, BatchedJointData],
                     predictions[DataType.JOINT_TARGET_POSITIONS],
@@ -207,8 +218,8 @@ def eval_model(
                 action_horizon = len(actions)
 
             a = actions[idx_in_horizon]
-            stepped, reward, _done = env.step(a, no_obs=not records_every_tick)
-            if records_every_tick:
+            stepped, reward, _done = env.step(a, no_obs=history is None)
+            if history is not None:
                 obs = stepped
             episode_max = max(episode_max, reward)
 
