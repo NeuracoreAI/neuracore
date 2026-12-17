@@ -857,6 +857,11 @@ class Groot(NeuracoreModel):
             rgb_data = cast(list[BatchedRGBData], batch.inputs[DataType.RGB_IMAGES])
             num_cameras = len(rgb_data)
             time_steps = rgb_data[0].frame.shape[1]
+            if time_steps != self.input_observation_horizon:
+                raise ValueError(
+                    f"Expected {self.input_observation_horizon} RGB frames per "
+                    f"camera (input_observation_horizon), got {time_steps}."
+                )
             pixel_values = self.image_processor.preprocess_images(rgb_data)
         else:
             # No camera input: substitute a single black image so the VLM/DiT
@@ -1433,6 +1438,15 @@ class Groot(NeuracoreModel):
                     "params": list(self.action_position_embedding.parameters()),
                     "lr": self.lr,
                 })
+            # These are nn.Parameters, so they are not inside the MLPs above.
+            # Without this they stay frozen at their random init.
+            projector_params: list[nn.Parameter] = []
+            if self.state_temporal_pos_embed is not None:
+                projector_params.append(self.state_temporal_pos_embed)
+            if self.state_mask_token is not None:
+                projector_params.append(self.state_mask_token)
+            if projector_params:
+                trainable_params.append({"params": projector_params, "lr": self.lr})
 
         if self.finetune_action_expert:
             trainable_params.append({
