@@ -63,6 +63,11 @@ logger = logging.getLogger(__name__)
 proprio_normalizer = QuantileNormalizer
 action_normalizer = QuantileNormalizer
 IMAGE_RESIZE_SHAPE = (224, 224)
+# SigLIP patch grid for the 224px PaliGemma vision tower: (224 / 14) ** 2.
+_SIGLIP_TOKENS_PER_VIEW = (IMAGE_RESIZE_SHAPE[0] // 14) ** 2
+# Gemma text config default. The prefix is image tokens plus text, and the
+# action chunk is attended in the same position range.
+_GEMMA_MAX_POSITIONS = 8192
 
 
 class GemmaVariant(str, Enum):
@@ -96,8 +101,9 @@ class Pi05(NeuracoreModel):
     The done head reads the current frame of each camera and the current
     proprioceptive state. The action expert keeps the full window. Language
     text is the current frame only. A multi-frame state prompt drops the
-    padding bins and is tokenized in full, so the newest state is not cut
-    off at ``vlm_max_text_tokens``. One frame keeps the previous prompt.
+    padding bins and is padded to a fixed token budget, so the length does
+    not change between batches. That budget reserves room for the image
+    tokens and the action chunk. One frame keeps the previous prompt.
     """
 
     def __init__(
@@ -371,6 +377,8 @@ class Pi05(NeuracoreModel):
             if DataType.RGB_IMAGES in self.input_data_types
             else []
         )
+        self._multi_frame_text_tokens: int | None = None
+        self._set_prompt_length_budget()
 
         # Build Pi05 config
         self.config = PI05Config(
@@ -669,39 +677,136 @@ class Pi05(NeuracoreModel):
 
         return images, image_masks
 
+    def _state_bins_per_frame(self) -> int:
+        """Return how many state bins one frame writes into the prompt."""
+        if self.proprio_feature_dim > 0:
+            return self.proprio_feature_dim
+        return self.max_state_dim
+
+    def _count_prompt_tokens(self, text: str) -> int:
+        """Count special tokens included, without truncating."""
+        encoded = self.prompt_tokenizer(text, add_special_tokens=True, truncation=False)
+        return len(encoded["input_ids"])
+
+    def _worst_case_state_text(self) -> str:
+        """State text whose bins are all 255, one frame per horizon step.
+
+        255 is the largest bin, so this is the longest decimal form of a frame.
+        """
+        frame = " ".join(["255"] * self._state_bins_per_frame())
+        return "; ".join([frame] * self.input_observation_horizon)
+
+    def _prefix_image_tokens(self) -> int:
+        """Image tokens in front of the text. Zero when the model has no cameras."""
+        if DataType.RGB_IMAGES not in self.input_data_types:
+            return 0
+        views = len(self.rgb_input_statistics) * self.input_observation_horizon
+        return views * _SIGLIP_TOKENS_PER_VIEW
+
+    def _set_prompt_length_budget(self) -> None:
+        """Fix the multi-frame prompt length and check it against Gemma's context.
+
+        The length is the empty-task shell around a worst-case state, plus
+        ``vlm_max_text_tokens`` for the task. Every longer window is padded to
+        that length. A one-frame window keeps ``vlm_max_text_tokens``.
+
+        Raises:
+            ValueError: If text, image tokens, and the action chunk do not fit
+                in ``_GEMMA_MAX_POSITIONS``.
+        """
+        self._multi_frame_text_tokens = None
+        if (
+            self.input_observation_horizon <= 1
+            or not self.discrete_state_input
+            or self.proprio_feature_dim <= 0
+        ):
+            return
+        shell = f"Task: , State: {self._worst_case_state_text()};\nAction: "
+        text_tokens = self._count_prompt_tokens(shell) + self.vlm_max_text_tokens
+        image_tokens = self._prefix_image_tokens()
+        action_tokens = self.output_prediction_horizon
+        room = _GEMMA_MAX_POSITIONS - image_tokens - action_tokens
+        if text_tokens > room:
+            raise ValueError(
+                f"Pi05 prompt needs {text_tokens} text tokens plus "
+                f"{image_tokens} image tokens and {action_tokens} action "
+                f"tokens, above the {_GEMMA_MAX_POSITIONS}-token context. "
+                "Reduce input_observation_horizon, the state dimension, or "
+                "vlm_max_text_tokens."
+            )
+        self._multi_frame_text_tokens = text_tokens
+
+    def _fit_task_prompt(self, task: str, state_str: str) -> str:
+        """Build one prompt, shortening the task so the state is kept.
+
+        Args:
+            task: Cleaned task text.
+            state_str: Discretized state for every frame, oldest first.
+
+        Returns:
+            Prompt whose token count is at most the fixed multi-frame budget.
+
+        Raises:
+            ValueError: If the state does not fit even with an empty task.
+        """
+        limit = self._multi_frame_text_tokens
+        if limit is None:
+            raise ValueError("A multi-frame Pi05 prompt has no fixed token budget.")
+
+        def build(text: str) -> str:
+            return f"Task: {text}, State: {state_str};\nAction: "
+
+        if self._count_prompt_tokens(build(task)) <= limit:
+            return build(task)
+        best = ""
+        lo = 0
+        hi = len(task)
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            if self._count_prompt_tokens(build(task[:mid])) <= limit:
+                best = task[:mid]
+                lo = mid + 1
+            else:
+                hi = mid - 1
+        fitted = build(best)
+        if self._count_prompt_tokens(fitted) > limit:
+            raise ValueError(
+                "Pi05 state prompt does not fit in the reserved token budget. "
+                "Reduce input_observation_horizon or the state dimension."
+            )
+        return fitted
+
     def _tokenize_prompts(
         self, prompts: list[str], *, keep_full_prompt: bool
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Tokenize prompts, padding to at least ``vlm_max_text_tokens``.
+        """Tokenize prompts.
+
+        A single frame stays padded to ``vlm_max_text_tokens``. A longer
+        window is padded to the fixed budget from ``_set_prompt_length_budget``
+        and is not truncated, so the newest state stays in the prompt.
 
         Args:
             prompts: One prompt string per batch row.
-            keep_full_prompt: When true, grow the padded length so no prompt
-                is truncated. One-frame prompts leave this false and keep the
-                previous fixed length.
+            keep_full_prompt: When true, use the fixed multi-frame length.
 
         Returns:
             Tuple of token ids and attention mask, each ``[B, L]``.
 
         Raises:
-            ValueError: If a full prompt exceeds the Gemma context length.
+            ValueError: If a multi-frame prompt has no fixed budget.
         """
         max_length = self.vlm_max_text_tokens
+        truncation = True
         if keep_full_prompt:
-            unpadded = self.prompt_tokenizer(prompts, padding=False, truncation=False)
-            needed = max(len(ids) for ids in unpadded["input_ids"])
-            max_length = max(max_length, needed)
-            if max_length > 8192:
-                raise ValueError(
-                    f"Pi05 prompt is {needed} tokens, above the 8192-token "
-                    "context. Reduce input_observation_horizon or the state "
-                    "dimension."
-                )
+            if self._multi_frame_text_tokens is None:
+                raise ValueError("A multi-frame Pi05 prompt has no fixed token budget.")
+            max_length = self._multi_frame_text_tokens
+            truncation = False
         tokenized = self.prompt_tokenizer(
             prompts,
             max_length=max_length,
             padding="max_length",
-            truncation=True,
+            truncation=truncation,
             return_tensors="pt",
         )
         return tokenized["input_ids"].to(self.device), tokenized["attention_mask"].to(
@@ -796,13 +901,16 @@ class Pi05(NeuracoreModel):
                 # order, oldest first.
                 if frames.shape[0] == 1:
                     state_str = " ".join(map(str, frames[0].tolist()))
+                    prompts.append(
+                        f"Task: {cleaned_text}, State: {state_str};\nAction: "
+                    )
                 else:
                     multi_frame_state = True
-                    width = self.proprio_feature_dim or frames.shape[-1]
+                    width = self._state_bins_per_frame()
                     state_str = "; ".join(
                         " ".join(map(str, frame[:width].tolist())) for frame in frames
                     )
-                prompts.append(f"Task: {cleaned_text}, State: {state_str};\nAction: ")
+                    prompts.append(self._fit_task_prompt(cleaned_text, state_str))
         else:
             prompts = [f"{cleaned_text}\n" for cleaned_text in cleaned_texts]
 
