@@ -607,6 +607,11 @@ class Pi0(NeuracoreModel):
         image_masks = []
         for cam_id, input_rgb in enumerate(batched_rgb_data):
             frames = input_rgb.frame  # (B, T, 3, H, W)
+            if frames.shape[1] != self.input_observation_horizon:
+                raise ValueError(
+                    f"Expected {self.input_observation_horizon} RGB frames per "
+                    f"camera (input_observation_horizon), got {frames.shape[1]}."
+                )
             for step in range(frames.shape[1]):
                 # Normalize from range [0,1] to [-1,1] as expected by siglip
                 image = frames[:, step] * 2.0 - 1.0

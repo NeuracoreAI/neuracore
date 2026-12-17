@@ -331,6 +331,7 @@ def _record_done_inputs(model: torch.nn.Module) -> list[dict[str, int | None]]:
     return recorded
 
 
+@pytest.mark.parametrize("model_factory, model_config", ALGORITHMS)
 def test_done_head_uses_the_current_frame_of_the_window(
     model_factory, model_config: dict
 ) -> None:
