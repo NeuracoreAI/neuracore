@@ -29,6 +29,7 @@ from neuracore.ml.utils.embodiment_names import assign_names_to_batches
 from neuracore.ml.utils.nc_archive import load_model_from_nc_archive
 from neuracore.ml.utils.observation_history import (
     SINGLE_POINT_HORIZON_ERROR,
+    ObservationWindowError,
     observation_horizon_from_description,
 )
 from neuracore.ml.utils.preprocessing import (
@@ -389,7 +390,9 @@ class PolicyInference:
             points = list(sync_point)
         horizon = self.input_observation_horizon
         if len(points) != horizon:
-            raise ValueError(SINGLE_POINT_HORIZON_ERROR.format(horizon=horizon))
+            raise ObservationWindowError(
+                SINGLE_POINT_HORIZON_ERROR.format(horizon=horizon)
+            )
         return points
 
     def __call__(

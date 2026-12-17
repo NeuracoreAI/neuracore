@@ -13,14 +13,10 @@ from pathlib import Path
 import uvicorn
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from neuracore_types import (
-    BatchedNCDataUnion,
-    DataType,
-    EmbodimentDescription,
-    SynchronizedPoint,
-)
+from neuracore_types import BatchedNCDataUnion, DataType, EmbodimentDescription
+from neuracore_types.endpoints.endpoint_requests import PredictBody
 from omegaconf import OmegaConf
-from pydantic import BaseModel, RootModel, model_validator
+from pydantic import BaseModel
 
 from neuracore.core.const import (
     MODEL_INFO_ENDPOINT,
@@ -31,6 +27,7 @@ from neuracore.core.const import (
 from neuracore.core.exceptions import InsufficientSynchronizedPointError
 from neuracore.ml.logging.json_line_formatter import JsonLineLogFormatter
 from neuracore.ml.preprocessing.base import PreprocessingConfiguration
+from neuracore.ml.utils.observation_history import ObservationWindowError
 from neuracore.ml.utils.preprocessing import resolve_preprocessing_config
 
 logger = logging.getLogger(__name__)
@@ -42,21 +39,6 @@ def _parse_embodiment_description(raw_description: str) -> EmbodimentDescription
         DataType(data_type): {int(index): name for index, name in indexed_names.items()}
         for data_type, indexed_names in json.loads(raw_description).items()
     }
-
-
-_SYNC_POINT_BODY_KEYS = frozenset({"timestamp", "timestamp_us", "robot_id", "data"})
-
-
-class _PredictBody(RootModel[list[SynchronizedPoint] | SynchronizedPoint]):
-    """A JSON array window, or one SynchronizedPoint for older clients."""
-
-    @model_validator(mode="before")
-    @classmethod
-    def _reject_unrelated_object(cls, value: object) -> object:
-        """Reject a JSON object that is not a SynchronizedPoint."""
-        if isinstance(value, dict) and not _SYNC_POINT_BODY_KEYS.intersection(value):
-            raise ValueError("Expected a SynchronizedPoint or a list of them.")
-        return value
 
 
 class CheckpointRequest(BaseModel):
@@ -190,7 +172,7 @@ class ModelServer:
             response_model=dict[DataType, dict[str, BatchedNCDataUnion]],
         )
         async def predict(
-            body: _PredictBody,
+            body: PredictBody,
         ) -> dict[DataType, dict[str, BatchedNCDataUnion]]:
             try:
                 logger.info("Received prediction request.")
@@ -201,7 +183,7 @@ class ModelServer:
                     status_code=422,
                     detail="Insufficient sync point data for inference.",
                 )
-            except ValueError as e:
+            except ObservationWindowError as e:
                 logger.error("Prediction validation error: %s", str(e))
                 raise HTTPException(status_code=400, detail=str(e))
             except Exception as e:

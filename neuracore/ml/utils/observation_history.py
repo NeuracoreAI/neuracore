@@ -13,6 +13,11 @@ from neuracore_types import ModelInitDescription, SynchronizedPoint
 
 DEFAULT_OBSERVATION_FREQUENCY_HZ = 10.0
 
+
+class ObservationWindowError(ValueError):
+    """The observation window length does not match the model's ``H_obs``."""
+
+
 SINGLE_POINT_HORIZON_ERROR = (
     "This model uses input_observation_horizon={horizon}, so each prediction "
     "needs {horizon} SynchronizedPoints (oldest first). To keep calling "
