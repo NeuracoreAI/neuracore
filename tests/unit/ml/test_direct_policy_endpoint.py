@@ -1355,3 +1355,34 @@ def test_cache_observation_history_stacks_window_and_reset_clears_it(
     after_reset = mock_policy.call_args[0][0]
     assert len(after_reset) == 3
     assert all(float(point.timestamp) == 1.0 for point in after_reset)
+
+
+@patch("neuracore.ml.utils.policy_inference.PolicyInference")
+@patch("neuracore.core.endpoint.get_latest_sync_point")
+@patch("neuracore.core.endpoint.GlobalSingleton")
+def test_predict_without_sync_point_stacks_live_window(
+    _mock_global_singleton,
+    mock_get_latest_sync_point,
+    mock_policy_inference_class,
+    mock_model_path,
+):
+    """predict() with no argument caches each live sync point into the window."""
+    policy, mock_policy = _direct_policy_with_horizon(
+        mock_policy_inference_class,
+        mock_model_path,
+        horizon=2,
+        cache_observation_history=True,
+    )
+    mock_get_latest_sync_point.side_effect = [
+        _joint_sync_point(0.0, 1.0),
+        _joint_sync_point(0.1, 2.0),
+    ]
+
+    policy.predict()
+    policy.predict()
+
+    called = mock_policy.call_args[0][0]
+    assert [float(point.timestamp) for point in called] == [0.0, 0.1]
+    assert [
+        float(point.data[DataType.JOINT_POSITIONS]["joint1"].value) for point in called
+    ] == [1.0, 2.0]
