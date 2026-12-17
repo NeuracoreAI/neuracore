@@ -39,6 +39,8 @@ class BatchSampleCache:
         synchronized_dataset_id: str,
         input_cross_embodiment_description: CrossEmbodimentDescription,
         output_cross_embodiment_description: CrossEmbodimentDescription,
+        input_observation_horizon: int,
+        input_observation_stride: int,
         output_prediction_horizon: int,
         input_preprocessing_config: PreprocessingConfiguration,
         output_preprocessing_config: PreprocessingConfiguration,
@@ -55,6 +57,8 @@ class BatchSampleCache:
             input_cross_embodiment_description: Which input sensors are
                 projected in, and how they are padded.
             output_cross_embodiment_description: The same, for outputs.
+            input_observation_horizon: How many observation frames inputs span.
+            input_observation_stride: Ticks between neighboring input frames.
             output_prediction_horizon: How many future steps outputs span.
             input_preprocessing_config: Worker-side input preprocessing. Pass
                 the worker-side half only; device-side methods run after this
@@ -67,6 +71,8 @@ class BatchSampleCache:
             synchronized_dataset_id=synchronized_dataset_id,
             input_cross_embodiment_description=input_cross_embodiment_description,
             output_cross_embodiment_description=output_cross_embodiment_description,
+            input_observation_horizon=input_observation_horizon,
+            input_observation_stride=input_observation_stride,
             output_prediction_horizon=output_prediction_horizon,
             input_preprocessing_config=input_preprocessing_config,
             output_preprocessing_config=output_preprocessing_config,
@@ -79,6 +85,8 @@ class BatchSampleCache:
         synchronized_dataset_id: str,
         input_cross_embodiment_description: CrossEmbodimentDescription,
         output_cross_embodiment_description: CrossEmbodimentDescription,
+        input_observation_horizon: int,
+        input_observation_stride: int,
         output_prediction_horizon: int,
         input_preprocessing_config: PreprocessingConfiguration,
         output_preprocessing_config: PreprocessingConfiguration,
@@ -108,6 +116,8 @@ class BatchSampleCache:
             "output_cross_embodiment_description": to_json_serializable(
                 output_cross_embodiment_description
             ),
+            "input_observation_horizon": input_observation_horizon,
+            "input_observation_stride": input_observation_stride,
             "output_prediction_horizon": output_prediction_horizon,
             "input_preprocessing": preprocessing_spec(input_preprocessing_config),
             "output_preprocessing": preprocessing_spec(output_preprocessing_config),
