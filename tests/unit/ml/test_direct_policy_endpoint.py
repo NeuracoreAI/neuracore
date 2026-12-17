@@ -1310,7 +1310,7 @@ def test_predict_rejects_explicit_list_of_wrong_length(
 
 
 @patch("neuracore.ml.utils.policy_inference.PolicyInference")
-def test_predict_positional_list_is_sync_points_not_sync_point(
+def test_predict_rejects_positional_list(
     mock_policy_inference_class,
     mock_model_path,
 ):
@@ -1322,11 +1322,9 @@ def test_predict_positional_list_is_sync_points_not_sync_point(
     )
     points = [_joint_sync_point(0.1 * index) for index in range(3)]
 
-    policy.predict(points)
-
-    called = mock_policy.call_args[0][0]
-    assert isinstance(called, list)
-    assert len(called) == 3
+    with pytest.raises(TypeError, match="sync_points"):
+        policy.predict(points)
+    mock_policy.assert_not_called()
 
 
 @patch("neuracore.ml.utils.policy_inference.PolicyInference")

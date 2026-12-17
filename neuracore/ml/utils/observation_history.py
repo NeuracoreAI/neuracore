@@ -204,7 +204,7 @@ def observation_horizon_from_description(
 
 
 class ObservationHistory:
-    """Ring of the most recent fused observations, in arrival order."""
+    """Ring of the most recent SynchronizedPoints, in arrival order."""
 
     def __init__(self, horizon: int, stride: int = 1) -> None:
         """Initialize the cache.
@@ -244,7 +244,7 @@ class ObservationHistory:
         """Deepcopy ``obs`` and append it in arrival order.
 
         Args:
-            obs: Fused observation to cache.
+            obs: SynchronizedPoint to cache.
         """
         copied = copy.deepcopy(obs)
         with self._lock:

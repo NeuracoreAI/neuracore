@@ -63,13 +63,6 @@ def _parse_embodiment_description(raw_description: dict) -> EmbodimentDescriptio
     }
 
 
-def _is_sync_point_sequence(value: object) -> bool:
-    """Return True when ``value`` is a list of observations, not one point."""
-    if isinstance(value, SynchronizedPoint):
-        return False
-    return isinstance(value, Sequence) and not isinstance(value, (str, bytes))
-
-
 class Policy:
     """Base class for all policies."""
 
@@ -143,7 +136,7 @@ class Policy:
 
     def predict(
         self,
-        sync_point: SynchronizedPoint | Sequence[SynchronizedPoint] | None = None,
+        sync_point: SynchronizedPoint | None = None,
         timeout: float = 5,
         *,
         sync_points: Sequence[SynchronizedPoint] | None = None,
@@ -154,18 +147,15 @@ class Policy:
         If no sync point is provided, polls the robot's latest data until every
         trace in the input embodiment description is present or the timeout is reached.
 
-        A positional list is treated as ``sync_points`` and must be exactly
-        ``H_obs`` long. An explicit list does not update the history buffer.
-
         Args:
-            sync_point: One fused observation, or a sequence of them (exact
-                length ``H_obs``). If None, creates a new sync point from the
-                robot's current sensor data.
+            sync_point: One SynchronizedPoint. If None, creates a new sync point
+                from the robot's current sensor data.
             timeout: Maximum time to wait (in seconds) to accumulate asynchronous
                 sensor data. Raises error if timeout is reached without sufficient
                 data. Zero fails immediately if any data is missing.
             sync_points: Explicit observation window of length ``H_obs``.
-                Mutually exclusive with ``sync_point``.
+                Mutually exclusive with ``sync_point``. Does not update the
+                history buffer.
 
         Returns:
             Model predictions as dict[DataType, dict[str, "BatchedNCData"]].
@@ -177,6 +167,7 @@ class Policy:
             EndpointError: If prediction request fails or response is invalid.
             ValueError: If ``H_obs > 1`` and a single point is passed without
                 ``cache_observation_history``, or a list has the wrong length.
+            TypeError: If ``sync_point`` is not a single SynchronizedPoint or None.
         """
         from neuracore.ml.utils.observation_history import SINGLE_POINT_HORIZON_ERROR
 
@@ -193,12 +184,6 @@ class Policy:
                 raise ValueError(SINGLE_POINT_HORIZON_ERROR.format(horizon=horizon))
             return self._predict(points)
 
-        if _is_sync_point_sequence(sync_point):
-            points = list(sync_point)  # type: ignore[arg-type]
-            if len(points) != horizon:
-                raise ValueError(SINGLE_POINT_HORIZON_ERROR.format(horizon=horizon))
-            return self._predict(points)
-
         point = sync_point
         if point is None:
             if GlobalSingleton()._active_robot is None:
@@ -211,7 +196,8 @@ class Policy:
             point = self._wait_for_expected_traces(timeout)
         if not isinstance(point, SynchronizedPoint):
             raise TypeError(
-                "sync_point must be a SynchronizedPoint, a sequence of them, or None."
+                "sync_point must be a SynchronizedPoint or None. "
+                "Pass a window with sync_points."
             )
 
         if horizon > 1 and not self._cache_observation_history:
