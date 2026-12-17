@@ -126,85 +126,8 @@ def eval_model(
     policy: Policy,
     env: TransferCubeTask,
     num_rollouts: int,
-) -> float:
-    success = 0
-    for episode_idx in range(num_rollouts):
-        logger.info(f"Starting rollout {episode_idx + 1} / {num_rollouts}")
-        BOX_POSE[0] = env.sample_box_pose()
-        obs = env.reset()
-        episode_max = 0
-        horizon = 1
-        actions = []
-        for i in range(EPISODE_LENGTH):
-            idx_in_horizon = i % horizon
-            if idx_in_horizon == 0:
-                obs = env.get_observation()
-                sync_point = SynchronizedPoint(
-                    data={
-                        DataType.JOINT_POSITIONS: {
-                            name: JointData(value=obs.qpos[name])
-                            for name in JOINT_NAMES
-                        },
-                        DataType.RGB_IMAGES: {
-                            NC_CAM_NAME: RGBCameraData(
-                                frame=obs.cameras[MJ_CAM_NAME].rgb
-                            ),
-                        },
-                    },
-                )
-                predictions = policy.predict(sync_point=sync_point, timeout=10)
-                joint_target_positions = cast(
-                    dict[str, BatchedJointData],
-                    predictions[DataType.JOINT_TARGET_POSITIONS],
-                )
-
-                left_arm = torch.cat(
-                    [
-                        joint_target_positions[n].value
-                        for n in BimanualViperXTask.LEFT_ARM_JOINT_NAMES
-                    ],
-                    dim=2,
-                )
-                right_arm = torch.cat(
-                    [
-                        joint_target_positions[n].value
-                        for n in BimanualViperXTask.RIGHT_ARM_JOINT_NAMES
-                    ],
-                    dim=2,
-                )
-                left_gripper = joint_target_positions[
-                    BimanualViperXTask.LEFT_GRIPPER_OPEN
-                ].value
-                right_gripper = joint_target_positions[
-                    BimanualViperXTask.RIGHT_GRIPPER_OPEN
-                ].value
-
-                batched_actions = (
-                    torch.cat([left_arm, left_gripper, right_arm, right_gripper], dim=2)
-                    .cpu()
-                    .numpy()
-                )
-                actions = batched_actions[0]
-                horizon = len(actions)
-
-            a = actions[idx_in_horizon]
-            # To save on rendering time during action sequences,
-            # we do an explicit get_observation() every prediction step
-            obs, reward, _done = env.step(a, no_obs=True)
-            episode_max = max(episode_max, reward)
-
-        if episode_max >= MAX_REWARD:
-            success += 1
-
-    return success / num_rollouts
-
-
-def eval_model_with_observation_window(
-    policy: Policy,
-    env: TransferCubeTask,
-    num_rollouts: int,
-    observation_horizon: int,
-    observation_stride: int,
+    observation_horizon: int = 1,
+    observation_stride: int = 1,
 ) -> float:
     """Run open-loop rollouts and return the success rate.
 
@@ -212,6 +135,11 @@ def eval_model_with_observation_window(
     ``observation_stride`` env ticks apart, ending at the current tick.
     Until the buffer is full, the oldest frame is repeated. Episodes do not
     share frames.
+
+    Horizon 1 and stride 1 render only on the ticks that predict, then step
+    the rest of the action chunk without an observation. A longer window
+    records every env tick, so a prediction at a chunk boundary can see frames
+    from inside the previous chunk.
 
     Args:
         policy: Deployed policy. Its observation horizon must match
@@ -224,22 +152,25 @@ def eval_model_with_observation_window(
     Returns:
         Fraction of episodes that reach the maximum reward.
     """
-    success = 0
+    records_every_tick = observation_horizon > 1 or observation_stride > 1
     history = ObservationHistory(observation_horizon, observation_stride)
+    success = 0
     for episode_idx in range(num_rollouts):
         logger.info(f"Starting rollout {episode_idx + 1} / {num_rollouts}")
         BOX_POSE[0] = env.sample_box_pose()
         obs = env.reset()
         history.reset()
         episode_max = 0
-        horizon = 1
+        action_horizon = 1
         actions = []
         for i in range(EPISODE_LENGTH):
-            # Record this tick before deciding whether to replan, so a predict
-            # at a chunk boundary can see frames from inside the previous chunk.
-            history.append(_sync_point_from_observation(obs))
-            idx_in_horizon = i % horizon
+            if records_every_tick:
+                history.append(_sync_point_from_observation(obs))
+            idx_in_horizon = i % action_horizon
             if idx_in_horizon == 0:
+                if not records_every_tick:
+                    obs = env.get_observation()
+                    history.append(_sync_point_from_observation(obs))
                 predictions = policy.predict(sync_points=history.window(), timeout=10)
                 joint_target_positions = cast(
                     dict[str, BatchedJointData],
@@ -273,10 +204,12 @@ def eval_model_with_observation_window(
                     .numpy()
                 )
                 actions = batched_actions[0]
-                horizon = len(actions)
+                action_horizon = len(actions)
 
             a = actions[idx_in_horizon]
-            obs, reward, _done = env.step(a)
+            stepped, reward, _done = env.step(a, no_obs=not records_every_tick)
+            if records_every_tick:
+                obs = stepped
             episode_max = max(episode_max, reward)
 
         if episode_max >= MAX_REWARD:
@@ -397,20 +330,13 @@ class TestAlgorithmPerformance:
             observation_stride = int(
                 algorithm_config.get("input_observation_stride", 1)
             )
-            if observation_horizon == 1 and observation_stride == 1:
-                success_rate = eval_model(
-                    policy=policy,
-                    env=env,
-                    num_rollouts=NUM_ROLLOUTS,
-                )
-            else:
-                success_rate = eval_model_with_observation_window(
-                    policy=policy,
-                    env=env,
-                    num_rollouts=NUM_ROLLOUTS,
-                    observation_horizon=observation_horizon,
-                    observation_stride=observation_stride,
-                )
+            success_rate = eval_model(
+                policy=policy,
+                env=env,
+                num_rollouts=NUM_ROLLOUTS,
+                observation_horizon=observation_horizon,
+                observation_stride=observation_stride,
+            )
             policy.disconnect()
         except Exception:
             if endpoint_id is not None:
