@@ -31,14 +31,17 @@ jobs:
         with open("tests/integration/ml/algorithm_configs.yaml") as f:
             staging_config = yaml.safe_load(f)
 
+        cases = staging_config["algorithms"] + staging_config.get(
+            "horizon_algorithms", []
+        )
         matrix = [
             {
-                "algorithm": algorithm["name"],
+                "algorithm": algorithm.get("case", algorithm["name"]),
                 "environment": "staging",
                 "python-version": "3.11",
                 "test-harness-ref": staging_branch,
             }
-            for algorithm in staging_config["algorithms"]
+            for algorithm in cases
         ]
 
         print("matrix=" + json.dumps(matrix))

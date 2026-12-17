@@ -57,7 +57,9 @@ jobs:
             staging_config = yaml.safe_load(f)
 
         configured_algorithm_names = [
-            algorithm["name"] for algorithm in staging_config["algorithms"]
+            algorithm.get("case", algorithm["name"])
+            for algorithm in staging_config["algorithms"]
+            + staging_config.get("horizon_algorithms", [])
         ]
 
         dispatch_inputs = json.loads(os.environ.get("DISPATCH_INPUTS_JSON") or "{}") or {}

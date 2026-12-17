@@ -19,9 +19,18 @@ _CONFIGS_FILE = os.path.join(THIS_DIR, "algorithm_configs.yaml")
 _TRUTHY_VALUES = frozenset({"1", "true", "yes", "on"})
 
 
+def _case_id(config: dict) -> str:
+    """Pytest and CI id for one performance-suite entry."""
+    return str(config.get("case") or config["name"])
+
+
 def _load_algorithm_configs() -> list[dict]:
     with open(_CONFIGS_FILE) as f:
-        return yaml.safe_load(f)["algorithms"]
+        loaded = yaml.safe_load(f)
+    return [
+        *loaded["algorithms"],
+        *(loaded.get("horizon_algorithms") or []),
+    ]
 
 
 @pytest.fixture(autouse=True)
@@ -70,8 +79,10 @@ def pytest_runtest_makereport(item: pytest.Item, call: pytest.CallInfo[Any]) -> 
 def pytest_generate_tests(metafunc: pytest.Metafunc) -> None:
     """Parametrize algorithm_config_entry from algorithm_configs.yaml.
 
-    When ALGORITHM_NAME is set (e.g. by a CI matrix job), only that algorithm
-    is parametrized so each runner handles exactly one algorithm.
+    Baseline entries come from ``algorithms``. Horizon-3 cases come from
+    ``horizon_algorithms`` and are identified by their ``case`` id. When
+    ALGORITHM_NAME is set (e.g. by a CI matrix job), only that case is
+    parametrized so each runner handles exactly one case.
     """
     if "algorithm_config_entry" not in metafunc.fixturenames:
         return
@@ -80,10 +91,10 @@ def pytest_generate_tests(metafunc: pytest.Metafunc) -> None:
 
     algo_name = os.environ.get("ALGORITHM_NAME")
     if algo_name:
-        configs = [c for c in configs if c["name"] == algo_name]
+        configs = [c for c in configs if _case_id(c) == algo_name]
 
     metafunc.parametrize(
         "algorithm_config_entry",
         configs,
-        ids=[c["name"] for c in configs],
+        ids=[_case_id(c) for c in configs],
     )

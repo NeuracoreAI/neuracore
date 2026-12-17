@@ -53,14 +53,17 @@ jobs:
             )
         )
 
+        cases = production_config["algorithms"] + production_config.get(
+            "horizon_algorithms", []
+        )
         matrix = [
             {
-                "algorithm": algorithm["name"],
+                "algorithm": algorithm.get("case", algorithm["name"]),
                 "environment": "production",
                 "python-version": "3.11",
                 "test-harness-ref": latest_release_tag,
             }
-            for algorithm in production_config["algorithms"]
+            for algorithm in cases
         ]
 
         print("matrix=" + json.dumps(matrix))
