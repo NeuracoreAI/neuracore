@@ -94,7 +94,9 @@ class Pi05(NeuracoreModel):
     action-expert-only, vision+action, or full model training.
 
     The done head reads the current frame of each camera and the current
-    proprioceptive state. The action expert keeps the full window.
+    proprioceptive state. The action expert keeps the full window. Language
+    text is the current frame only. Discretized state in the prompt still
+    uses the full window.
     """
 
     def __init__(
@@ -697,32 +699,28 @@ class Pi05(NeuracoreModel):
             batched_language_data = cast(
                 list[BatchedLanguageData], batch.inputs[DataType.LANGUAGE]
             )
-            # One language stream. Every frame is decoded, oldest first.
-            # A one-frame window is the text the last-step slice used to return.
+            # One language stream. Only the current frame is decoded, as
+            # before the observation window.
             language_data = batched_language_data[-1]
             language_tokens = language_data.input_ids
             language_mask = language_data.attention_mask.to(dtype=torch.bool)
-            if language_tokens.dim() == 2:
-                language_tokens = language_tokens.unsqueeze(1)
-                language_mask = language_mask.unsqueeze(1)
+            if language_tokens.dim() == 3:
+                language_tokens = language_tokens[:, -1]
+                language_mask = language_mask[:, -1]
 
             task_texts = []
             for i in range(batch_size):
-                frame_texts = []
-                for step in range(language_tokens.shape[1]):
-                    valid_token_ids = (
-                        language_tokens[i, step][language_mask[i, step]].detach().cpu()
+                valid_token_ids = language_tokens[i][language_mask[i]].detach().cpu()
+                if valid_token_ids.numel() == 0:
+                    task_texts.append("")
+                    continue
+                task_texts.append(
+                    self.language_decode_tokenizer.decode(
+                        valid_token_ids.tolist(),
+                        skip_special_tokens=True,
+                        clean_up_tokenization_spaces=True,
                     )
-                    if valid_token_ids.numel() == 0:
-                        continue
-                    frame_texts.append(
-                        self.language_decode_tokenizer.decode(
-                            valid_token_ids.tolist(),
-                            skip_special_tokens=True,
-                            clean_up_tokenization_spaces=True,
-                        )
-                    )
-                task_texts.append(" ".join(frame_texts))
+                )
 
         cleaned_texts = [
             text.strip().replace("_", " ").replace("\n", " ") for text in task_texts
