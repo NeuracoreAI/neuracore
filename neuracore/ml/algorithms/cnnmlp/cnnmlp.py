@@ -317,9 +317,9 @@ class CNNMLP(NeuracoreModel):
                 partial(AutoTokenizer.from_pretrained, LANGUAGE_MODEL_NAME)
             )
             self.embedding_encoder = nn.Embedding(_tokenizer.vocab_size, 128)
-            self.encoder_output_dims[DataType.LANGUAGE] = (
-                cnn_output_dim * self.input_observation_horizon
-            )
+            # Language stays on the current frame, so the head width does not
+            # grow with the observation horizon.
+            self.encoder_output_dims[DataType.LANGUAGE] = cnn_output_dim
             self.encoders[DataType.LANGUAGE] = nn.Sequential(
                 nn.Linear(128, cnn_output_dim),
             )
@@ -729,39 +729,25 @@ class CNNMLP(NeuracoreModel):
             encoder: Encoder module
 
         Returns:
-            Encoded language features ``(B, final_dim * T)``, one block per
-            frame. A one-frame window is ``(B, final_dim)``.
+            Encoded language features ``(B, final_dim)`` for the current frame.
         """
         batched_language_data = cast(list[BatchedLanguageData], batched_nc_data)
 
-        # One language stream. Every frame in the window is encoded.
+        # One language stream. Only the current frame is encoded, as before
+        # the observation window. A one-frame window is that same tensor.
         language_data = batched_language_data[-1]
+        input_ids = language_data.input_ids
+        attention_mask = language_data.attention_mask
+        if input_ids.dim() == 3:
+            input_ids = input_ids[:, -1]
+            attention_mask = attention_mask[:, -1]
 
-        input_ids = language_data.input_ids  # (B, T, L)
-        attention_mask = language_data.attention_mask  # (B, T, L)
-
-        # Flatten B and T dimensions
-        B, T, L = input_ids.shape
-        input_ids = input_ids.view(B * T, L)  # (B*T, L)
-        attention_mask = attention_mask.view(B * T, L)  # (B*T, L)
-
-        # Embed tokens
-        embeds = self.embedding_encoder(input_ids)  # (B*T, L, embed_dim)
-
-        # Mean pooling with attention mask
-        mask_expanded = attention_mask.unsqueeze(-1)  # (B*T, L, 1)
-        sum_embeds = (embeds * mask_expanded).sum(dim=1)  # (B*T, embed_dim)
-        sum_mask = mask_expanded.sum(dim=1).clamp(min=1e-9)  # (B*T, 1)
-        pooled = sum_embeds / sum_mask  # (B*T, embed_dim)
-
-        # Pass through MLP
-        output = encoder[0](pooled)  # (B*T, output_dim)
-
-        # Reshape back to (B, T, output_dim) and keep every frame, oldest first.
-        # A one-frame window is (B, output_dim), matching the previous last-step
-        # slice.
-        output = output.view(B, T, -1)
-        return output.reshape(B, -1)
+        embeds = self.embedding_encoder(input_ids)
+        mask_expanded = attention_mask.unsqueeze(-1)
+        sum_embeds = (embeds * mask_expanded).sum(dim=1)
+        sum_mask = mask_expanded.sum(dim=1).clamp(min=1e-9)
+        pooled = sum_embeds / sum_mask
+        return encoder[0](pooled)
 
     def _encode_inputs(
         self, batch: BatchedInferenceInputs
