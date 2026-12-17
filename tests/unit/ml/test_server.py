@@ -54,3 +54,20 @@ def test_predict_route_accepts_a_json_array_of_sync_points():
         json={"sync_points": [point.model_dump(mode="json")]},
     )
     assert wrapped.status_code == 422
+
+
+def test_predict_route_accepts_a_single_sync_point():
+    """Older clients post one SynchronizedPoint object."""
+    server = ModelServer.__new__(ModelServer)
+    server.policy_inference = MagicMock(return_value={})
+    client = TestClient(server._create_app())
+    point = SynchronizedPoint(
+        data={DataType.JOINT_POSITIONS: {"joint1": JointData(value=0.1)}}
+    )
+
+    response = client.post(PREDICT_ENDPOINT, json=point.model_dump(mode="json"))
+
+    assert response.status_code == 200
+    called = server.policy_inference.call_args[0][0]
+    assert isinstance(called, SynchronizedPoint)
+    assert called.data[DataType.JOINT_POSITIONS]["joint1"].value == 0.1

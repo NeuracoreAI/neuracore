@@ -9,10 +9,9 @@ import logging
 import time
 import traceback
 from pathlib import Path
-from typing import Annotated
 
 import uvicorn
-from fastapi import Body, FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from neuracore_types import (
     BatchedNCDataUnion,
@@ -21,7 +20,7 @@ from neuracore_types import (
     SynchronizedPoint,
 )
 from omegaconf import OmegaConf
-from pydantic import BaseModel
+from pydantic import BaseModel, RootModel, model_validator
 
 from neuracore.core.const import (
     MODEL_INFO_ENDPOINT,
@@ -43,6 +42,21 @@ def _parse_embodiment_description(raw_description: str) -> EmbodimentDescription
         DataType(data_type): {int(index): name for index, name in indexed_names.items()}
         for data_type, indexed_names in json.loads(raw_description).items()
     }
+
+
+_SYNC_POINT_BODY_KEYS = frozenset({"timestamp", "timestamp_us", "robot_id", "data"})
+
+
+class _PredictBody(RootModel[list[SynchronizedPoint] | SynchronizedPoint]):
+    """A JSON array window, or one SynchronizedPoint for older clients."""
+
+    @model_validator(mode="before")
+    @classmethod
+    def _reject_unrelated_object(cls, value: object) -> object:
+        """Reject a JSON object that is not a SynchronizedPoint."""
+        if isinstance(value, dict) and not _SYNC_POINT_BODY_KEYS.intersection(value):
+            raise ValueError("Expected a SynchronizedPoint or a list of them.")
+        return value
 
 
 class CheckpointRequest(BaseModel):
@@ -176,11 +190,11 @@ class ModelServer:
             response_model=dict[DataType, dict[str, BatchedNCDataUnion]],
         )
         async def predict(
-            sync_points: Annotated[list[SynchronizedPoint], Body()],
+            body: _PredictBody,
         ) -> dict[DataType, dict[str, BatchedNCDataUnion]]:
             try:
                 logger.info("Received prediction request.")
-                return self.policy_inference(sync_points)
+                return self.policy_inference(body.root)
             except InsufficientSynchronizedPointError:
                 logger.error("Insufficient sync point data.")
                 raise HTTPException(
