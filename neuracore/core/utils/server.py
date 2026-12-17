@@ -20,9 +20,10 @@ from neuracore_types import (
     SynchronizedPoint,
 )
 from omegaconf import OmegaConf
-from pydantic import BaseModel
+from pydantic import BaseModel, RootModel, model_validator
 
 from neuracore.core.const import (
+    MODEL_INFO_ENDPOINT,
     PING_ENDPOINT,
     PREDICT_ENDPOINT,
     SET_CHECKPOINT_ENDPOINT,
@@ -41,6 +42,21 @@ def _parse_embodiment_description(raw_description: str) -> EmbodimentDescription
         DataType(data_type): {int(index): name for index, name in indexed_names.items()}
         for data_type, indexed_names in json.loads(raw_description).items()
     }
+
+
+_SYNC_POINT_BODY_KEYS = frozenset({"timestamp", "timestamp_us", "robot_id", "data"})
+
+
+class _PredictBody(RootModel[list[SynchronizedPoint] | SynchronizedPoint]):
+    """A JSON array window, or one SynchronizedPoint for older clients."""
+
+    @model_validator(mode="before")
+    @classmethod
+    def _reject_unrelated_object(cls, value: object) -> object:
+        """Reject a JSON object that is not a SynchronizedPoint."""
+        if isinstance(value, dict) and not _SYNC_POINT_BODY_KEYS.intersection(value):
+            raise ValueError("Expected a SynchronizedPoint or a list of them.")
+        return value
 
 
 class CheckpointRequest(BaseModel):
@@ -155,23 +171,39 @@ class ModelServer:
             logger.debug("Health check request received.")
             return {"status": "healthy", "timestamp": time.time()}
 
+        @app.get(MODEL_INFO_ENDPOINT)
+        async def model_info() -> dict:
+            return {
+                "input_observation_horizon": (
+                    self.policy_inference.input_observation_horizon
+                ),
+                "input_observation_stride": (
+                    self.policy_inference.input_observation_stride
+                ),
+                "frequency": self.policy_inference.observation_frequency,
+                "output_prediction_horizon": self.policy_inference.prediction_horizon,
+            }
+
         # Main prediction endpoint
         @app.post(
             PREDICT_ENDPOINT,
             response_model=dict[DataType, dict[str, BatchedNCDataUnion]],
         )
         async def predict(
-            sync_point: SynchronizedPoint,
+            body: _PredictBody,
         ) -> dict[DataType, dict[str, BatchedNCDataUnion]]:
             try:
                 logger.info("Received prediction request.")
-                return self.policy_inference(sync_point)
+                return self.policy_inference(body.root)
             except InsufficientSynchronizedPointError:
                 logger.error("Insufficient sync point data.")
                 raise HTTPException(
                     status_code=422,
                     detail="Insufficient sync point data for inference.",
                 )
+            except ValueError as e:
+                logger.error("Prediction validation error: %s", str(e))
+                raise HTTPException(status_code=400, detail=str(e))
             except Exception as e:
                 logger.error("Prediction error: %s", str(e), exc_info=True)
                 raise HTTPException(
