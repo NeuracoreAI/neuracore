@@ -89,6 +89,9 @@ class NeuracoreModel(nn.Module, ABC):
         self.output_data_types = model_init_description.output_data_types
         self.ordered_output_data_types = self._get_ordered_output_data_types()
         self.data_types = self.input_data_types.union(self.output_data_types)
+        self.input_observation_horizon = (
+            model_init_description.input_observation_horizon
+        )
         self.output_prediction_horizon = (
             model_init_description.output_prediction_horizon
         )
