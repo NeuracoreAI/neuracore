@@ -1,9 +1,11 @@
 """Tests for the training logger that reports local training runs to Neuracore."""
 
 import logging
+import signal
 import threading
 import time
 from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -21,6 +23,7 @@ from neuracore.ml.logging.local_training_run_client import (
 )
 from neuracore.ml.logging.local_training_run_logger import (
     LocalTrainingRunLogger,
+    LocalTrainingRunReporter,
     training_end_status,
 )
 
@@ -228,3 +231,80 @@ class TestLocalTrainingRunLogger:
         end_report = _calls_to(backend, UPDATE_URL)[-1]
         assert end_report.json()["status"] == status
         assert end_report.qs == {"run_report": ["true"]}
+
+    def test_only_the_first_end_reports(self, backend, run_logger):
+        backend.put(METRICS_URL, json={})
+        backend.put(UPDATE_URL, json={})
+
+        run_logger.end_training(RuntimeError("out of data"))
+        run_logger.end_training(None)
+
+        assert len(_calls_to(backend, UPDATE_URL)) == 1
+
+
+class TestLocalTrainingRunReporter:
+    @pytest.fixture
+    def stops(self) -> list[None]:
+        return []
+
+    @pytest.fixture
+    def reporter(self, backend, clock, stops) -> Iterator[LocalTrainingRunReporter]:
+        client = LocalTrainingRunClient("org1", job_id="job1", clock=clock)
+        reporter = LocalTrainingRunReporter(
+            client,
+            heartbeat_interval=TEST_HEARTBEAT_INTERVAL,
+            on_stop=lambda: stops.append(None),
+        )
+        yield reporter
+        reporter.stop()
+
+    def test_no_free_license_tells_the_owner_and_stops_the_hand_over(
+        self, backend, reporter, stops
+    ):
+        backend.put(METRICS_URL, status_code=402, json=LICENSE_REFUSAL)
+
+        _wait_until(lambda: len(stops) > 0)
+        with pytest.raises(ComputeLicenseError):
+            reporter.hand_over()
+
+    def test_tells_the_owner_when_unreachable_for_the_lease(
+        self, backend, clock, reporter, stops
+    ):
+        backend.put(METRICS_URL, status_code=503)
+        _wait_for_reports(backend, 1)
+
+        clock.now += LOCAL_TRAINING_RUN_LEASE_SECONDS
+
+        _wait_until(lambda: len(stops) > 0)
+        assert isinstance(reporter.stop_error, LocalTrainingRunUnreachableError)
+
+    def test_repeats_the_stop_until_the_reporter_stops(self, backend, reporter, stops):
+        backend.put(METRICS_URL, status_code=402, json=LICENSE_REFUSAL)
+
+        _wait_until(lambda: len(stops) >= 2)
+        reporter.stop()
+        stops_at_stop = len(stops)
+        time.sleep(TEST_HEARTBEAT_INTERVAL * 5)
+
+        assert len(stops) == stops_at_stop
+
+    def test_hand_over_gives_the_client_and_stops_the_heartbeat(
+        self, backend, reporter
+    ):
+        backend.put(METRICS_URL, json={})
+        _wait_for_reports(backend, 1)
+
+        client = reporter.hand_over()
+        reports = len(_calls_to(backend, METRICS_URL))
+        time.sleep(TEST_HEARTBEAT_INTERVAL * 5)
+
+        assert client is reporter.client
+        assert len(_calls_to(backend, METRICS_URL)) == reports
+
+    def test_off_the_main_thread_leaves_sigint_alone(self, reporter):
+        handler_before = signal.getsignal(signal.SIGINT)
+
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            worker.submit(reporter.interrupt_main_thread_on_stop).result()
+
+        assert signal.getsignal(signal.SIGINT) is handler_before

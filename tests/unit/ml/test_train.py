@@ -5,11 +5,15 @@ including logging setup, model configuration, data type conversion, batch size
 autotuning, and training execution.
 """
 
+import asyncio
 import gc
 import json
 import logging
 import os
+import signal
 import tempfile
+import time
+from functools import partial
 from pathlib import Path
 from typing import cast
 from unittest.mock import MagicMock, Mock, patch
@@ -26,16 +30,23 @@ from neuracore_types import (
     GPUType,
     JointDataStats,
     ModelInitDescription,
-    SynchronizationDetails,
+    TrainingJobStatus,
 )
 from omegaconf import DictConfig, OmegaConf
 
 from neuracore.core.const import DEFAULT_RECORDING_CACHE_DIR
+from neuracore.core.exceptions import (
+    ComputeLicenseError,
+    LocalTrainingRunUnreachableError,
+    ServerUnreachableError,
+    TrainingRunError,
+)
 from neuracore.core.utils.embodiment_description_utils import extract_data_types
 from neuracore.ml import BatchedTrainingOutputs, NeuracoreModel
 from neuracore.ml.datasets.pytorch_synchronized_dataset import (
     PytorchSynchronizedDataset,
 )
+from neuracore.ml.logging.local_training_run_logger import LocalTrainingRunReporter
 from neuracore.ml.train import (
     DEFAULT_OPEN_FILE_LIMIT,
     _main,
@@ -222,6 +233,10 @@ class MainTestSetup:
         )
         self.mock_get_algorithm_name = Mock(return_value="test-algorithm")
         self.mock_validate_training_params = Mock()
+        self.mock_local_run_client_class = Mock()
+        self.mock_local_run_client = self.mock_local_run_client_class.return_value
+        self.mock_local_run_client.register.return_value = False
+        self.mock_local_run_client.find_algorithm_id.return_value = "test-algorithm-id"
 
     def setup_mocks(
         self,
@@ -282,6 +297,13 @@ class MainTestSetup:
         self.monkeypatch.setattr(
             "neuracore.ml.utils.training_config.convert_cross_embodiment_description_names_to_ids",
             Mock(side_effect=lambda x: x),
+        )
+        self.monkeypatch.setattr(
+            "neuracore.ml.train.get_current_org", Mock(return_value="org1")
+        )
+        self.monkeypatch.setattr(
+            "neuracore.ml.train.LocalTrainingRunClient",
+            self.mock_local_run_client_class,
         )
 
         if include_set_organization:
@@ -359,8 +381,6 @@ class RunTrainingTestSetup:
             self.mock_tensorboard_logger = Mock()
             self.mock_cloud_logger = None
         self.mock_login = Mock()
-        self.mock_local_run_client = Mock()
-        self.mock_local_run_client.return_value.register.return_value = False
         self.mock_local_run_logger = Mock()
 
     def setup_mocks(self):
@@ -371,6 +391,7 @@ class RunTrainingTestSetup:
         self.monkeypatch.setattr(
             "neuracore.ml.train.cleanup_distributed", self.mock_cleanup
         )
+        self.monkeypatch.setattr("torch.distributed.is_initialized", lambda: True)
         self.monkeypatch.setattr(
             "neuracore.ml.train.DistributedTrainer", self.mock_trainer_class
         )
@@ -382,12 +403,6 @@ class RunTrainingTestSetup:
             "neuracore.ml.train.TrainingStorageHandler", self.mock_storage_handler
         )
         self.monkeypatch.setattr("neuracore.login", self.mock_login)
-        self.monkeypatch.setattr(
-            "neuracore.ml.train.get_current_org", Mock(return_value="org1")
-        )
-        self.monkeypatch.setattr(
-            "neuracore.ml.train.LocalTrainingRunClient", self.mock_local_run_client
-        )
         self.monkeypatch.setattr(
             "neuracore.ml.train.LocalTrainingRunLogger", self.mock_local_run_logger
         )
@@ -415,7 +430,7 @@ class RunTrainingTestSetup:
             self.mock_split_train_val,
         )
 
-    def call_run_training(self, cfg, dataset):
+    def call_run_training(self, cfg, dataset, local_run_client=None):
         """Call run_training with the configured parameters."""
         inference_input, inference_output = resolve_input_output_preprocessing(
             cfg.inference_preprocessing, role_name="inference_preprocessing"
@@ -436,6 +451,7 @@ class RunTrainingTestSetup:
             train_input,
             train_output,
             dataset,
+            local_run_client=local_run_client,
         )
 
 
@@ -543,7 +559,6 @@ def mock_cfg_batch_size(temp_output_dir):
 def mock_cfg_training(temp_output_dir) -> DictConfig:
     return OmegaConf.create({
         "algorithm_id": "test-algorithm-id",
-        "dataset_id": "test-dataset-id",
         "local_output_dir": str(temp_output_dir),
         "seed": 42,
         "validation_split": 0.2,
@@ -590,9 +605,6 @@ def mock_dataset(
     }
     dataset.__len__ = Mock(return_value=100)
     dataset.collate_fn = lambda x: x
-    dataset.synchronized_dataset = Mock(
-        synchronization_details=SynchronizationDetails(frequency=30)
-    )
     return dataset
 
 
@@ -1725,24 +1737,17 @@ class TestRunTraining:
             monkeypatch, model_init_description, mock_model_class
         )
         setup.setup_mocks()
-        client = setup.mock_local_run_client.return_value
-        client.register.return_value = True
+        client = Mock()
 
-        setup.call_run_training(mock_cfg_training, mock_dataset)
+        setup.call_run_training(mock_cfg_training, mock_dataset, client)
 
-        setup.mock_local_run_client.assert_called_once_with("org1")
-        request = client.register.call_args.args[0]
-        assert request.dataset_id == "test-dataset-id"
-        assert request.algorithm_id == "test-algorithm-id"
-        assert request.name == Path(mock_cfg_training.local_output_dir).name
-        assert request.algorithm_config["validation_rollout_points"] == 0
         setup.mock_local_run_logger.assert_called_once_with(
             Path(mock_cfg_training.local_output_dir) / "tensorboard", client
         )
         training_logger = setup.mock_trainer_class.call_args.kwargs["training_logger"]
         assert training_logger is setup.mock_local_run_logger.return_value
 
-    def test_run_training_finds_a_hydra_algorithm_by_its_class_name(
+    def test_run_training_ends_the_run_when_a_step_before_training_fails(
         self,
         mock_cfg_training,
         mock_dataset,
@@ -1750,21 +1755,20 @@ class TestRunTraining:
         mock_model_class,
         monkeypatch,
     ):
-        mock_cfg_training.algorithm_id = None
-        mock_cfg_training.algorithm = {"_target_": "neuracore.ml.algorithms.act.ACT"}
         setup = RunTrainingTestSetup(
             monkeypatch, model_init_description, mock_model_class
         )
         setup.setup_mocks()
-        client = setup.mock_local_run_client.return_value
-        client.find_algorithm_id.return_value = "act-id"
+        model_error = TypeError("unexpected keyword argument")
+        setup.mock_get_model_config.side_effect = model_error
 
-        setup.call_run_training(mock_cfg_training, mock_dataset)
+        with pytest.raises(TypeError):
+            setup.call_run_training(mock_cfg_training, mock_dataset, Mock())
 
-        client.find_algorithm_id.assert_called_once_with("ACT")
-        assert client.register.call_args.args[0].algorithm_id == "act-id"
+        run_logger = setup.mock_local_run_logger.return_value
+        run_logger.end_training.assert_called_once_with(model_error)
 
-    def test_run_training_trains_unreported_when_the_backend_has_no_local_runs(
+    def test_run_training_trains_unreported_with_no_local_run(
         self,
         mock_cfg_training,
         mock_dataset,
@@ -1800,11 +1804,11 @@ class TestRunTraining:
         )
         setup.setup_mocks()
 
-        setup.call_run_training(mock_cfg_training, mock_dataset)
+        setup.call_run_training(mock_cfg_training, mock_dataset, Mock())
 
-        setup.mock_local_run_client.assert_not_called()
         setup.mock_local_run_logger.assert_not_called()
-        setup.mock_trainer.train.assert_called_once()
+        training_logger = setup.mock_trainer_class.call_args.kwargs["training_logger"]
+        assert training_logger is setup.mock_tensorboard_logger.return_value
 
     def test_run_training_resumes_from_checkpoint_with_correct_epoch(
         self,
@@ -3447,3 +3451,269 @@ class TestMainErrorReporting:
         # The full traceback string should include the exception type and message
         assert "RuntimeError" in captured[0]
         assert "crash!" in captured[0]
+
+
+TEST_HEARTBEAT_INTERVAL = 0.01
+WAIT_LIMIT_SECONDS = 5.0
+
+
+def _synchronize_until_stopped(*args, **kwargs):
+    """Synchronize, skipping errors like the prefetch, until the run stops."""
+    deadline = time.monotonic() + WAIT_LIMIT_SECONDS
+    while time.monotonic() < deadline:
+        try:
+            time.sleep(TEST_HEARTBEAT_INTERVAL)
+        except Exception:
+            continue
+    raise AssertionError("synchronization was not stopped")
+
+
+class TestMainLocalRun:
+    """Tests for how main reports a local run to Neuracore."""
+
+    @pytest.fixture
+    def cfg(self, temp_output_dir) -> DictConfig:
+        return OmegaConf.create({
+            "algorithm_id": "test-algorithm-id",
+            "dataset_id": "test-dataset-id",
+            "dataset_name": None,
+            "org_id": None,
+            "device": None,
+            "local_output_dir": str(temp_output_dir),
+            "batch_size": 8,
+            "epochs": 3,
+            "input_cross_embodiment_description": INPUT_CROSS_EMBODIMENT_SPEC,
+            "output_cross_embodiment_description": OUTPUT_CROSS_EMBODIMENT_SPEC,
+            "output_prediction_horizon": 5,
+            "frequency": 30,
+            "algorithm_params": None,
+            "max_prefetch_decode_workers": 4,
+            "max_delay_s": 0.5,
+            "allow_duplicates": True,
+            "trim_start_end": True,
+            "train_preprocessing": MINIMAL_ROLE_PREPROCESSING_CFG,
+            "inference_preprocessing": MINIMAL_ROLE_PREPROCESSING_CFG,
+        })
+
+    @pytest.fixture
+    def setup(self, monkeypatch) -> MainTestSetup:
+        setup = MainTestSetup(monkeypatch)
+        setup.setup_mocks()
+        setup.mock_local_run_client.register.return_value = True
+        setup.mock_local_run_client.lapsed.return_value = False
+        monkeypatch.setattr(
+            "neuracore.ml.train.LocalTrainingRunReporter",
+            partial(
+                LocalTrainingRunReporter, heartbeat_interval=TEST_HEARTBEAT_INTERVAL
+            ),
+        )
+        return setup
+
+    def test_registers_before_data_synchronization(self, cfg, setup):
+        client = setup.mock_local_run_client
+        call_order: list[str] = []
+        client.register.side_effect = lambda request: call_order.append("register")
+        setup.mock_dataset.synchronize.side_effect = lambda **kwargs: (
+            call_order.append("synchronize")
+        )
+
+        main(cfg)
+
+        assert call_order == ["register", "synchronize"]
+        setup.mock_local_run_client_class.assert_called_once_with("org1")
+        request = client.register.call_args.args[0]
+        assert request.dataset_id == "test-dataset-id"
+        assert request.algorithm_id == "test-algorithm-id"
+        assert request.name == Path(cfg.local_output_dir).name
+        assert request.algorithm_config["epochs"] == 3
+        assert request.algorithm_config["validation_rollout_points"] == 0
+        assert request.synchronization_details.frequency == 30
+        assert request.synchronization_details.max_delay_s == 0.5
+
+    def test_finds_a_hydra_algorithm_by_its_class_name(self, cfg, setup):
+        cfg.algorithm_id = None
+        cfg.algorithm = {
+            "_target_": "tests.unit.ml.test_train.LocalValidationAlgorithm"
+        }
+        client = setup.mock_local_run_client
+        client.find_algorithm_id.return_value = "local-algorithm-id"
+
+        main(cfg)
+
+        client.find_algorithm_id.assert_called_once_with("LocalValidationAlgorithm")
+        request = client.register.call_args.args[0]
+        assert request.algorithm_id == "local-algorithm-id"
+
+    @pytest.mark.parametrize(
+        "refusal",
+        [
+            ComputeLicenseError("All compute licenses are in use."),
+            TrainingRunError("Algorithm not found."),
+        ],
+    )
+    def test_refused_registration_stops_the_run_before_synchronization(
+        self, cfg, setup, refusal
+    ):
+        setup.mock_local_run_client.register.side_effect = refusal
+
+        with pytest.raises(type(refusal)):
+            main(cfg)
+
+        setup.mock_dataset.synchronize.assert_not_called()
+        setup.mock_run_training.assert_not_called()
+
+    def test_algorithm_that_is_not_uploaded_fails_before_synchronization(
+        self, cfg, setup
+    ):
+        cfg.algorithm_id = None
+        cfg.algorithm = {
+            "_target_": "tests.unit.ml.test_train.LocalValidationAlgorithm"
+        }
+        setup.mock_local_run_client.find_algorithm_id.side_effect = TrainingRunError(
+            "Upload the algorithm to train it locally."
+        )
+
+        with pytest.raises(TrainingRunError, match="Upload the algorithm"):
+            main(cfg)
+
+        setup.mock_local_run_client.register.assert_not_called()
+        setup.mock_dataset.synchronize.assert_not_called()
+
+    def test_cloud_run_never_registers(self, cfg, setup):
+        cfg.training_id = "cloud-job-id"
+
+        main(cfg)
+
+        setup.mock_local_run_client_class.assert_not_called()
+
+    def test_trains_unreported_when_the_backend_has_no_local_runs(self, cfg, setup):
+        setup.mock_local_run_client.register.return_value = False
+
+        main(cfg)
+
+        assert setup.mock_run_training.call_args.kwargs["local_run_client"] is None
+
+    @pytest.mark.parametrize(
+        ("batch_size", "phases"),
+        [
+            (8, ["CALCULATING_STATISTICS", "TRAINING"]),
+            ("auto", ["CALCULATING_STATISTICS", "TUNING_BATCH_SIZE", "TRAINING"]),
+        ],
+    )
+    def test_reports_each_phase_before_training(
+        self, cfg, setup, monkeypatch, batch_size, phases
+    ):
+        cfg.batch_size = batch_size
+        monkeypatch.setattr(
+            "neuracore.ml.train.determine_optimal_batch_size", Mock(return_value=4)
+        )
+
+        main(cfg)
+
+        calls = setup.mock_local_run_client.report_phase.call_args_list
+        assert [call.args[0].value for call in calls] == phases
+
+    def test_hands_the_heartbeat_over_to_training(self, cfg, setup):
+        client = setup.mock_local_run_client
+        reports_during_training: list[tuple[int, int]] = []
+
+        def train(*args, **kwargs):
+            reports_before = client.report_metrics.call_count
+            time.sleep(TEST_HEARTBEAT_INTERVAL * 5)
+            reports_during_training.append(
+                (reports_before, client.report_metrics.call_count)
+            )
+
+        setup.mock_run_training.side_effect = train
+
+        main(cfg)
+
+        assert setup.mock_run_training.call_args.kwargs["local_run_client"] is client
+        [(reports_before, reports_after)] = reports_during_training
+        assert reports_after == reports_before
+
+    @pytest.mark.parametrize(
+        "sigint_handler", [signal.default_int_handler, signal.SIG_IGN]
+    )
+    def test_no_free_license_during_synchronization_stops_the_run(
+        self, cfg, setup, sigint_handler
+    ):
+        previous_handler = signal.signal(signal.SIGINT, sigint_handler)
+        try:
+            self._stop_during_synchronization(cfg, setup)
+            assert signal.getsignal(signal.SIGINT) is sigint_handler
+        finally:
+            signal.signal(signal.SIGINT, previous_handler)
+
+    @staticmethod
+    def _stop_during_synchronization(cfg, setup):
+        client = setup.mock_local_run_client
+        client.report_metrics.side_effect = ComputeLicenseError(
+            "All compute licenses are in use."
+        )
+        setup.mock_dataset.synchronize.side_effect = _synchronize_until_stopped
+
+        with pytest.raises(ComputeLicenseError):
+            main(cfg)
+
+        client.report_metrics.assert_called_once_with({})
+        setup.mock_run_training.assert_not_called()
+        client.report_end.assert_called_once()
+        assert client.report_end.call_args.args[0] is TrainingJobStatus.FAILED
+
+    def test_stops_before_training_when_unreachable_for_the_lease(self, cfg, setup):
+        client = setup.mock_local_run_client
+        client.report_metrics.side_effect = ServerUnreachableError("No answer.")
+        client.lapsed.return_value = True
+        # An idle event loop waits in select until a signal wakes it.
+        setup.mock_dataset.synchronize.side_effect = lambda **kwargs: asyncio.run(
+            asyncio.sleep(WAIT_LIMIT_SECONDS)
+        )
+        started = time.monotonic()
+
+        with pytest.raises(LocalTrainingRunUnreachableError):
+            main(cfg)
+
+        assert time.monotonic() - started < WAIT_LIMIT_SECONDS
+        setup.mock_run_training.assert_not_called()
+
+    def test_failure_before_training_ends_the_run_as_failed(self, cfg, setup):
+        setup.mock_dataset.synchronize.side_effect = RuntimeError("sync failed")
+
+        with pytest.raises(RuntimeError, match="sync failed"):
+            main(cfg)
+
+        status, error_text = setup.mock_local_run_client.report_end.call_args.args
+        assert status is TrainingJobStatus.FAILED
+        assert "sync failed" in error_text
+
+    def test_ctrl_c_during_synchronization_cancels_the_run(self, cfg, setup):
+        setup.mock_dataset.synchronize.side_effect = KeyboardInterrupt
+
+        with pytest.raises(KeyboardInterrupt):
+            main(cfg)
+
+        status, _error_text = setup.mock_local_run_client.report_end.call_args.args
+        assert status is TrainingJobStatus.CANCELLED
+
+    def test_parent_leaves_the_end_report_to_training_after_the_hand_over(
+        self, cfg, setup
+    ):
+        setup.mock_run_training.side_effect = ComputeLicenseError(
+            "All compute licenses are in use."
+        )
+
+        with pytest.raises(ComputeLicenseError):
+            main(cfg)
+
+        setup.mock_local_run_client.report_end.assert_not_called()
+
+    def test_spawned_ranks_get_the_client_of_the_run(self, cfg, monkeypatch, setup):
+        monkeypatch.setattr("torch.cuda.device_count", Mock(return_value=2))
+        mock_spawn = Mock()
+        monkeypatch.setattr("torch.multiprocessing.spawn", mock_spawn)
+
+        main(cfg)
+
+        spawned_args = mock_spawn.call_args.kwargs["args"]
+        assert spawned_args[-1] is setup.mock_local_run_client
