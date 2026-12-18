@@ -141,6 +141,22 @@ class TrainingLogger(ABC):
         """Close the logger and clean up resources."""
         pass
 
+    def wait_until_training_may_continue(self) -> None:
+        """Return when training may take its next step.
+
+        A logger that reports the run can pause training here, or raise the
+        error that stops it.
+        """
+
+    def end_training(self, error: BaseException | None) -> None:
+        """Record how training ended, then close the logger.
+
+        Args:
+            error: The exception that stopped training, or None when training
+                ended normally.
+        """
+        self.close()
+
     def __enter__(self) -> "TrainingLogger":
         """Context manager entry."""
         return self

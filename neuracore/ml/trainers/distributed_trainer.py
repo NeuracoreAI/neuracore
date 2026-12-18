@@ -282,6 +282,9 @@ class DistributedTrainer:
                     epoch,
                     batch_received_at - batch_requested_at,
                 )
+            # A pause here counts as neither data wait nor compute time.
+            self.training_logger.wait_until_training_may_continue()
+            compute_started_at = time.monotonic()
             if batch_idx % CHECK_MEMORY_INTERVAL == 0:
                 memory_monitor.check_memory()
 
@@ -358,7 +361,7 @@ class DistributedTrainer:
 
             del batch, batch_output, loss
             batch_requested_at = time.monotonic()
-            compute_s += batch_requested_at - batch_received_at
+            compute_s += batch_requested_at - compute_started_at
 
         # No CUDA sync, so async GPU work can land in the next batch's data wait.
         logger.info(
@@ -395,6 +398,7 @@ class DistributedTrainer:
         )
 
         for batch_idx, batch in enumerate(pbar):
+            self.training_logger.wait_until_training_may_continue()
             batch = batch.to(self.device)
             apply_device_preprocessing(batch, *self.inference_device_preprocessing)
 
@@ -498,6 +502,7 @@ class DistributedTrainer:
         self._input_points_saved = False
 
         run_timer = StepTimer(f"rank{self.rank}/train")
+        stop_error: BaseException | None = None
         try:
             start_epoch = max(start_epoch, 1)
             if self._run_rollout_validation:
@@ -588,15 +593,20 @@ class DistributedTrainer:
                 epoch_timer.lap("progress_update")
                 epoch_timer.total()
 
-        except OutOfMemoryError:
+        except OutOfMemoryError as error:
+            stop_error = error
             logger.error(
                 "Batch size %s is too large. "
                 "Try reducing batch size or using a more powerful machine.",
                 self.train_loader.batch_size,
             )
             raise
-        except Exception:
+        except Exception as error:
+            stop_error = error
             logger.error("Error during training.", exc_info=True)
+            raise
+        except BaseException as error:
+            stop_error = error
             raise
         finally:
             run_timer.lap("epochs")
@@ -614,8 +624,7 @@ class DistributedTrainer:
                 # one rather than letting it die with the worker.
                 self.storage_handler.wait_for_pending_progress_updates()
                 run_timer.lap("wait_progress_updates")
-                # Close the logger
-                self.training_logger.close()
+                self.training_logger.end_training(stop_error)
 
     @staticmethod
     def _update_ema(current: float | None, value: float, alpha: float) -> float:
