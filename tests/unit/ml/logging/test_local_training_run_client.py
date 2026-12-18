@@ -3,6 +3,7 @@
 import logging
 from collections.abc import Callable, Iterator
 from unittest.mock import patch
+from uuid import UUID, uuid4
 
 import pytest
 import requests
@@ -74,6 +75,39 @@ def _request() -> LocalTrainingJobRequest:
 
 def _calls_to(backend: requests_mock.Mocker, url: str) -> list:
     return [call for call in backend.request_history if call.url.startswith(url)]
+
+
+def _registration_keys(backend: requests_mock.Mocker) -> list[str]:
+    return [call.json()["idempotency_key"] for call in _calls_to(backend, REGISTER_URL)]
+
+
+class OneLicenseBackend:
+    """Registration with one free license, which loses the first answer it gives.
+
+    The backend makes the job of the first try and then fails its answer. A
+    try with a known key gets that job back. Any other try, also a try with no
+    key, is refused.
+    """
+
+    def __init__(self, lost_answer: dict):
+        self.lost_answer = lost_answer
+        self.jobs_made = 0
+        self.job_of_key: dict[str, str] = {}
+
+    def __call__(self, request, context):
+        key = request.json().get("idempotency_key")
+        if key in self.job_of_key:
+            return {"id": self.job_of_key[key]}
+        if self.jobs_made:
+            context.status_code = 402
+            return LICENSE_REFUSAL
+        self.jobs_made += 1
+        if key is not None:
+            self.job_of_key[key] = "job1"
+        if "exc" in self.lost_answer:
+            raise self.lost_answer["exc"]
+        context.status_code = self.lost_answer["status_code"]
+        return {"detail": "Bad Gateway"}
 
 
 def _unreachable_then_answer(clock, seconds_unreachable: float) -> Callable:
@@ -235,6 +269,51 @@ class TestRegistration:
 
         assert client.register(_request())
         assert len(_calls_to(backend, REGISTER_URL)) == 3
+
+    @pytest.mark.parametrize(
+        "lost_answer", [{"exc": requests.Timeout}, {"status_code": 502}]
+    )
+    def test_retry_after_a_lost_answer_gets_the_job_of_the_first_try(
+        self, client, backend, lost_answer
+    ):
+        one_license = OneLicenseBackend(lost_answer)
+        backend.post(REGISTER_URL, json=one_license)
+
+        assert client.register(_request())
+
+        assert client.job_id == "job1"
+        assert one_license.jobs_made == 1
+        assert len(_calls_to(backend, REGISTER_URL)) == 2
+
+    def test_every_try_of_a_run_sends_the_same_key(self, client, backend, monkeypatch):
+        monkeypatch.setattr("neuracore.login", lambda: None)
+        answers = [*UNREACHABLE_ANSWERS, {"status_code": 401}, {"json": {"id": "job1"}}]
+        backend.post(REGISTER_URL, answers)
+
+        assert client.register(_request())
+
+        keys = _registration_keys(backend)
+        assert len(keys) == len(answers)
+        assert len(set(keys)) == 1
+        assert UUID(keys[0]).version == 4
+        assert str(UUID(keys[0])) == keys[0]
+
+    def test_two_runs_send_different_keys(self, clock, backend):
+        backend.post(REGISTER_URL, json={"id": "job1"})
+
+        for _ in range(2):
+            assert LocalTrainingRunClient("org1", clock=clock).register(_request())
+
+        first_key, second_key = _registration_keys(backend)
+        assert first_key != second_key
+
+    def test_keeps_the_key_the_caller_gives(self, client, backend):
+        key = str(uuid4())
+        backend.post(REGISTER_URL, json={"id": "job1"})
+
+        assert client.register(_request().model_copy(update={"idempotency_key": key}))
+
+        assert _registration_keys(backend) == [key]
 
     def test_goes_on_when_the_backend_answers_just_before_the_lease_passes(
         self, client, clock, backend
