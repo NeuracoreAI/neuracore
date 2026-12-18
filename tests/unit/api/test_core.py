@@ -323,6 +323,24 @@ def test_login_offline_when_the_key_check_cannot_connect(
     nc.logout()
 
 
+@pytest.mark.parametrize("status_code", [401, 503])
+def test_login_error_carries_the_status_of_a_failed_key_check(
+    temp_config_dir, monkeypatch, reset_neuracore, status_code
+):
+    monkeypatch.delenv("NEURACORE_API_KEY", raising=False)
+    monkeypatch.setattr(
+        "neuracore.core.auth.thread_local_session", lambda **_: requests.Session()
+    )
+    with requests_mock.Mocker() as m:
+        m.get(f"{API_URL}/auth/verify-version", status_code=200)
+        m.post(f"{API_URL}/auth/verify-api-key", status_code=status_code)
+
+        with pytest.raises(AuthenticationError) as error:
+            nc.login("test_api_key")
+
+    assert error.value.status_code == status_code
+
+
 def test_login_that_reaches_the_server_is_no_longer_offline(
     temp_config_dir, monkeypatch, reset_neuracore
 ):

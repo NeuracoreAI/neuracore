@@ -145,12 +145,14 @@ class Auth(EventEmitter, metaclass=SingletonMetaclass):
             if response.status_code >= 500:
                 raise AuthenticationError(
                     f"Could not verify API key (HTTP {response.status_code}). "
-                    "Server error, please try again later."
+                    "Server error, please try again later.",
+                    status_code=response.status_code,
                 )
             if response.status_code != 200:
                 raise AuthenticationError(
                     f"Could not verify API key (HTTP {response.status_code}). "
-                    "Please check your key and try again."
+                    "Please check your key and try again.",
+                    status_code=response.status_code,
                 )
             token_data = response.json()
             self._access_token = token_data["access_token"]
