@@ -92,6 +92,14 @@ class TrainingRunError(Exception):
     pass
 
 
+class ComputeLicenseError(Exception):
+    """Raised when every compute license of the organization is in use."""
+
+
+class LocalTrainingRunUnreachableError(Exception):
+    """Raised when a local training run cannot reach Neuracore for too long."""
+
+
 class RobotMismatchError(ValueError):
     """Raised when inference robot_id is not in the model's training spec."""
 
