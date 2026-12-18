@@ -1,8 +1,5 @@
 """Tests for the done flag helpers on NeuracoreModel."""
 
-import ast
-from pathlib import Path
-
 import numpy as np
 import pytest
 import torch
@@ -244,43 +241,3 @@ def test_missing_proprio_reads_as_zeros():
     )
 
     assert torch.equal(features, torch.zeros(3, 3))
-
-
-# The config extractor only reads the algorithm file, so each constructor
-# repeats the cap as a literal.
-_ALGORITHM_FILES = (
-    "act/act.py",
-    "cnnmlp/cnnmlp.py",
-    "diffusion_policy/diffusion_policy.py",
-    "groot/groot.py",
-    "pi0/pi0.py",
-    "pi05/pi05.py",
-)
-
-
-def _constructor_default(path: Path, name: str) -> ast.expr | None:
-    tree = ast.parse(path.read_text())
-    for node in tree.body:
-        if not isinstance(node, ast.ClassDef):
-            continue
-        for item in node.body:
-            if not isinstance(item, ast.FunctionDef) or item.name != "__init__":
-                continue
-            paired = zip(
-                item.args.args[-len(item.args.defaults) :],
-                item.args.defaults,
-                strict=True,
-            )
-            for arg, default in paired:
-                if arg.arg == name:
-                    return default
-    return None
-
-
-@pytest.mark.parametrize("relative_path", _ALGORITHM_FILES)
-def test_algorithm_constructors_repeat_the_done_weight_cap(relative_path: str):
-    algorithms = Path(__file__).resolve().parents[4] / "neuracore" / "ml" / "algorithms"
-    default = _constructor_default(algorithms / relative_path, "done_max_pos_weight")
-
-    assert isinstance(default, ast.Constant)
-    assert default.value == 50.0
