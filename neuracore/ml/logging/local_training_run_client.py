@@ -14,6 +14,7 @@ from collections.abc import Callable
 from functools import partial
 from http import HTTPStatus
 from typing import Any, TypeVar
+from uuid import uuid4
 
 import requests
 from neuracore_types import (
@@ -191,11 +192,18 @@ class LocalTrainingRunClient:
     def register(self, request: LocalTrainingJobRequest) -> bool:
         """Create the training job of the run.
 
+        Every try sends the same idempotency key. Thus a retry after a lost
+        answer gets back the job that the earlier try made, and that job does
+        not cause a license refusal of its own run.
+
         Returns:
             False when Neuracore does not record local runs, so the run goes on
             unreported.
         """
-        return self._until_lapsed(lambda: self._register_once(request))
+        keyed_request = request.model_copy(
+            update={"idempotency_key": request.idempotency_key or str(uuid4())}
+        )
+        return self._until_lapsed(lambda: self._register_once(keyed_request))
 
     def report_metrics(self, scalars: dict[str, dict[int, float]]) -> None:
         """Send the new scalars of the run. No scalars makes a heartbeat."""
