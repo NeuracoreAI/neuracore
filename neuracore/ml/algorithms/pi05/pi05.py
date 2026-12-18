@@ -47,7 +47,6 @@ from neuracore.ml import (
     NeuracoreModel,
 )
 from neuracore.ml.algorithm_utils.normalizer import QuantileNormalizer
-from neuracore.ml.core.neuracore_model import MAX_DONE_POS_WEIGHT
 
 from .modules import PI05Policy
 from .utils import PI05Config, _load_tokenizer, build_lr_lambda, pad_vector
@@ -123,7 +122,7 @@ class Pi05(NeuracoreModel):
         done_head_dropout: float = 0.5,
         detach_done_encoder: bool = False,
         done_use_proprio: bool = False,
-        done_max_pos_weight: float = MAX_DONE_POS_WEIGHT,
+        done_max_pos_weight: float = 50.0,
     ):
         """Initialize the Pi05 model.
 
