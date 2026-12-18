@@ -18,6 +18,7 @@ from neuracore.core.exceptions import (
     AuthenticationError,
     ComputeLicenseError,
     LocalTrainingRunUnreachableError,
+    ServerUnreachableError,
     TrainingRunError,
 )
 from neuracore.ml.logging.local_training_run_client import (
@@ -313,6 +314,26 @@ class TestReports:
 
         assert backend.last_request.qs == {"run_report": ["true"]}
         assert backend.last_request.json() == {"status": "FAILED", "error": "Traceback"}
+
+    def test_phase_report_is_a_run_report_with_the_status(
+        self, registered_client, backend
+    ):
+        backend.put(UPDATE_URL, json={})
+
+        registered_client.report_phase(TrainingJobStatus.CALCULATING_STATISTICS)
+
+        assert backend.last_request.qs == {"run_report": ["true"]}
+        assert backend.last_request.json() == {"status": "CALCULATING_STATISTICS"}
+
+    def test_phase_report_does_not_wait_while_unreachable(
+        self, registered_client, backend
+    ):
+        backend.put(UPDATE_URL, status_code=503)
+
+        with pytest.raises(ServerUnreachableError):
+            registered_client.report_phase(TrainingJobStatus.TRAINING)
+
+        assert backend.call_count == 1
 
     def test_lease_counts_from_the_answer_time_given_on_hand_over(self, clock):
         client = LocalTrainingRunClient(

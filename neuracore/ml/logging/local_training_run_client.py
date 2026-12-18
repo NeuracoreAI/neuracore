@@ -213,18 +213,24 @@ class LocalTrainingRunClient:
             params=RUN_REPORT_PARAMS,
         )
 
+    def report_phase(self, status: TrainingJobStatus) -> None:
+        """Report the phase the run is in, with one try."""
+        self._report_status({"status": status.value})
+
     def report_end(self, status: TrainingJobStatus, error: str | None) -> None:
         """Report the status the run ended on, with the error of a failed run."""
         body: dict[str, Any] = {"status": status.value}
         if error is not None:
             body["error"] = error
-        self._until_lapsed(
-            lambda: self._call(
-                "PUT",
-                f"/training/jobs/{self.job_id}/update",
-                body=body,
-                params=RUN_REPORT_PARAMS,
-            )
+        self._until_lapsed(lambda: self._report_status(body))
+
+    def _report_status(self, body: dict[str, Any]) -> None:
+        """Send one status report of the run."""
+        self._call(
+            "PUT",
+            f"/training/jobs/{self.job_id}/update",
+            body=body,
+            params=RUN_REPORT_PARAMS,
         )
 
     def _register_once(self, request: LocalTrainingJobRequest) -> bool:
