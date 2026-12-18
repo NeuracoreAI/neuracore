@@ -26,6 +26,7 @@ from neuracore_types import (
     CrossEmbodimentUnion,
     LocalTrainingJobRequest,
     ModelInitDescription,
+    SynchronizationDetails,
     TrainingJobStatus,
     TrainingPhaseProgress,
     TrainingProgress,
@@ -53,7 +54,10 @@ from neuracore.ml.logging.cloud_log_streamer import CloudLogStreamer
 from neuracore.ml.logging.cloud_training_logger import CloudTrainingLogger
 from neuracore.ml.logging.json_line_formatter import JsonLineLogFormatter
 from neuracore.ml.logging.local_training_run_client import LocalTrainingRunClient
-from neuracore.ml.logging.local_training_run_logger import LocalTrainingRunLogger
+from neuracore.ml.logging.local_training_run_logger import (
+    LocalTrainingRunLogger,
+    LocalTrainingRunReporter,
+)
 from neuracore.ml.logging.stream_handlers import build_stream_handlers
 from neuracore.ml.logging.training_logger import TrainingLogger
 from neuracore.ml.preprocessing.base import PreprocessingConfiguration
@@ -257,23 +261,14 @@ def get_model_and_algorithm_config(
     model_init_description: ModelInitDescription,
 ) -> tuple[NeuracoreModel, dict[str, Any]]:
     """Get model and algorithm configuration."""
-    algorithm_params: dict[str, Any] = (
-        OmegaConf.to_container(cfg.algorithm_params, resolve=True)
-        if cfg.get("algorithm_params") is not None
-        else {}
-    )
-
+    algorithm_config = _algorithm_config(cfg)
     if "algorithm" in cfg:
-        algorithm_config = OmegaConf.to_container(cfg.algorithm, resolve=True)
-        algorithm_config.pop("_target_", None)
-        algorithm_config.update(algorithm_params)
         model = hydra.utils.instantiate(
             cfg.algorithm,
             model_init_description=model_init_description,
             **algorithm_config,
         )
     elif cfg.algorithm_id is not None:
-        algorithm_config = algorithm_params
         extract_dir = Path(cfg.local_output_dir) / "algorithm"
         model_class = AlgorithmLoader(extract_dir).load_model()
         model = model_class(
@@ -291,6 +286,21 @@ def get_model_and_algorithm_config(
         logger.info(f"Algorithm parameters: {algorithm_config}")
 
     return model, algorithm_config
+
+
+def _algorithm_config(cfg: DictConfig) -> dict[str, Any]:
+    """Return the parameters the model is made with."""
+    algorithm_params: dict[str, Any] = (
+        OmegaConf.to_container(cfg.algorithm_params, resolve=True)
+        if cfg.get("algorithm_params") is not None
+        else {}
+    )
+    if "algorithm" not in cfg:
+        return algorithm_params
+    algorithm_config = OmegaConf.to_container(cfg.algorithm, resolve=True)
+    algorithm_config.pop("_target_", None)
+    algorithm_config.update(algorithm_params)
+    return algorithm_config
 
 
 def _create_model_for_batch_validation(
@@ -512,24 +522,36 @@ def run_training(
     train_output_preprocessing_config: PreprocessingConfiguration,
     dataset: PytorchSynchronizedDataset,
     device: torch.device | None = None,
+    local_run_client: LocalTrainingRunClient | None = None,
     find_unused_parameters: bool = False,
 ) -> None:
-    """Run the training process for a single GPU."""
-    timer = StepTimer(f"rank{rank}/setup")
-    # Setup for distributed training
-    if world_size > 1:
-        nc.login()  # Ensure Neuracore is logged in on this process
-        setup_distributed(rank, world_size)
+    """Run the training process for a single GPU.
 
+    Rank 0 reports the run through ``local_run_client`` when it is given, and
+    ends the run when a step before training fails.
+    """
+    timer = StepTimer(f"rank{rank}/setup")
     # Setup logging (different file per process)
     setup_logging(cfg.local_output_dir, rank)
     logger = logging.getLogger(__name__)
-    timer.lap("login_distributed_and_logging")
 
     # Set random seed (different for each process to ensure different data sampling)
     torch.manual_seed(cfg.seed + rank)
 
+    run_logger = (
+        LocalTrainingRunLogger(
+            Path(cfg.local_output_dir) / "tensorboard", local_run_client
+        )
+        if rank == 0 and local_run_client is not None
+        else None
+    )
     try:
+        # Setup for distributed training
+        if world_size > 1:
+            nc.login()  # Ensure Neuracore is logged in on this process
+            setup_distributed(rank, world_size)
+        timer.lap("login_distributed_and_logging")
+
         logger.info(f"Using batch size: {batch_size}")
 
         # Merge data_types for synchronization
@@ -664,22 +686,12 @@ def run_training(
                 TensorboardTrainingLogger,
             )
 
-            log_dir = Path(cfg.local_output_dir) / "tensorboard"
-            local_run = (
-                _register_local_run(
-                    cfg,
-                    algorithm_config,
-                    dataset,
-                    input_cross_embodiment_description,
-                    output_cross_embodiment_description,
-                )
-                if rank == 0
-                else None
-            )
             training_logger = (
-                TensorboardTrainingLogger(log_dir=log_dir)
-                if local_run is None
-                else LocalTrainingRunLogger(log_dir, local_run)
+                TensorboardTrainingLogger(
+                    log_dir=Path(cfg.local_output_dir) / "tensorboard"
+                )
+                if run_logger is None
+                else run_logger
             )
         else:
             training_logger = CloudTrainingLogger(
@@ -740,9 +752,13 @@ def run_training(
             logger.error("Training failed.", exc_info=True)
             raise
 
+    except BaseException as error:
+        if run_logger is not None:
+            run_logger.end_training(error)
+        raise
     finally:
         # Clean up distributed process group
-        if world_size > 1:
+        if world_size > 1 and torch.distributed.is_initialized():
             cleanup_distributed()
             timer.lap("cleanup_distributed")
         timer.total()
@@ -750,17 +766,38 @@ def run_training(
         logger.info(f"Process {rank} completed")
 
 
+def _synchronization_details(
+    cfg: DictConfig, cross_embodiment_union: CrossEmbodimentUnion
+) -> SynchronizationDetails:
+    """Return how the dataset is synchronized for the run."""
+    return SynchronizationDetails(
+        frequency=cfg.frequency,
+        cross_embodiment_union=cross_embodiment_union,
+        max_delay_s=(
+            sys.float_info.max
+            if getattr(cfg, "max_delay_s", None) is None
+            else cfg.max_delay_s
+        ),
+        allow_duplicates=cfg.allow_duplicates,
+        trim_start_end=cfg.trim_start_end,
+        trim_no_movement_at_start_threshold=getattr(
+            cfg, "trim_no_movement_at_start_threshold", None
+        ),
+    )
+
+
 def _register_local_run(
     cfg: DictConfig,
-    algorithm_config: dict[str, Any],
-    dataset: PytorchSynchronizedDataset,
+    synchronization_details: SynchronizationDetails,
     input_cross_embodiment_description: CrossEmbodimentDescription,
     output_cross_embodiment_description: CrossEmbodimentDescription,
-) -> LocalTrainingRunClient | None:
-    """Register a local run with Neuracore.
+) -> LocalTrainingRunReporter | None:
+    """Register a local run with Neuracore and start its heartbeat.
+
+    An error that stops the run interrupts the main thread.
 
     Returns:
-        The client of the registered run, or None when Neuracore does not
+        The reporter of the registered run, or None when Neuracore does not
         record local runs.
     """
     client = LocalTrainingRunClient(get_current_org())
@@ -774,18 +811,20 @@ def _register_local_run(
             algorithm_id=algorithm_id,
             # A local run uploads no rollouts, so the web app shows them as off.
             algorithm_config={
-                **algorithm_config,
+                **_algorithm_config(cfg),
                 "epochs": cfg.epochs,
                 "validation_rollout_points": 0,
             },
-            synchronization_details=(
-                dataset.synchronized_dataset.synchronization_details
-            ),
+            synchronization_details=synchronization_details,
             input_cross_embodiment_description=input_cross_embodiment_description,
             output_cross_embodiment_description=output_cross_embodiment_description,
         )
     )
-    return client if registered else None
+    if not registered:
+        return None
+    reporter = LocalTrainingRunReporter(client)
+    reporter.interrupt_main_thread_on_stop()
+    return reporter
 
 
 def _try_report_error_to_cloud(cfg: DictConfig, error_msg: str) -> None:
@@ -845,6 +884,7 @@ def _main(cfg: DictConfig) -> None:
     # One lap: anything logged before setup_logging would miss train.log.
     timer.lap("install_requirements_and_resolve_config")
     log_streamer: CloudLogStreamer | None = None
+    local_run: LocalTrainingRunReporter | None = None
 
     try:
         # Checks all parameters are valid inputs
@@ -925,6 +965,23 @@ def _main(cfg: DictConfig) -> None:
         backend_sync_lapped = False
         sync_at_pod_start_logged = False
 
+        synchronization_details = _synchronization_details(cfg, cross_embodiment_union)
+        if setup_storage_handler is None:
+            local_run = _register_local_run(
+                cfg,
+                synchronization_details,
+                input_cross_embodiment_description,
+                output_cross_embodiment_description,
+            )
+
+        def _report_phase(status: TrainingJobStatus) -> None:
+            if setup_storage_handler is not None:
+                setup_storage_handler.update_training_progress(
+                    TrainingProgress(status=status)
+                )
+            if local_run is not None:
+                local_run.report_phase(status)
+
         def _report_sync_progress(done: int, total: int) -> None:
             nonlocal backend_sync_lapped, sync_at_pod_start_logged
             if not sync_at_pod_start_logged:
@@ -964,20 +1021,16 @@ def _main(cfg: DictConfig) -> None:
             )
 
         synchronized_dataset = dataset.synchronize(
-            frequency=cfg.frequency,
-            cross_embodiment_union=cross_embodiment_union,
+            frequency=synchronization_details.frequency,
+            cross_embodiment_union=synchronization_details.cross_embodiment_union,
             prefetch_videos=True,
             max_prefetch_decode_workers=cfg.max_prefetch_decode_workers,
             num_concurrent_prefetch_requests=cfg.num_concurrent_prefetch_requests,
-            max_delay_s=(
-                sys.float_info.max
-                if getattr(cfg, "max_delay_s", None) is None
-                else cfg.max_delay_s
-            ),
-            allow_duplicates=cfg.allow_duplicates,
-            trim_start_end=cfg.trim_start_end,
-            trim_no_movement_at_start_threshold=getattr(
-                cfg, "trim_no_movement_at_start_threshold", None
+            max_delay_s=synchronization_details.max_delay_s,
+            allow_duplicates=synchronization_details.allow_duplicates,
+            trim_start_end=synchronization_details.trim_start_end,
+            trim_no_movement_at_start_threshold=(
+                synchronization_details.trim_no_movement_at_start_threshold
             ),
             synchronization_progress_reporter=_report_sync_progress,
             download_progress_reporter=_report_download_progress,
@@ -1046,10 +1099,7 @@ def _main(cfg: DictConfig) -> None:
         # NOTE: we are creating it here, and not in training to access the first sample
         # for batch size autotuning, if used. Construction also loads/calculates
         # dataset statistics.
-        if setup_storage_handler is not None:
-            setup_storage_handler.update_training_progress(
-                TrainingProgress(status=TrainingJobStatus.CALCULATING_STATISTICS)
-            )
+        _report_phase(TrainingJobStatus.CALCULATING_STATISTICS)
         pytorch_dataset = PytorchSynchronizedDataset(
             synchronized_dataset=synchronized_dataset,
             input_cross_embodiment_description=input_cross_embodiment_description,
@@ -1065,10 +1115,7 @@ def _main(cfg: DictConfig) -> None:
 
         # Handle batch size configuration
         if isinstance(batch_size, str) and batch_size.lower() == "auto":
-            if setup_storage_handler is not None:
-                setup_storage_handler.update_training_progress(
-                    TrainingProgress(status=TrainingJobStatus.TUNING_BATCH_SIZE)
-                )
+            _report_phase(TrainingJobStatus.TUNING_BATCH_SIZE)
             logger.info("Finding the largest batch size that fits in GPU memory…")
             # Find the largest batch size that fits in RAM and GPU memory
             optimal_batch_size = determine_optimal_batch_size(
@@ -1095,11 +1142,10 @@ def _main(cfg: DictConfig) -> None:
         timer.lap("batch_size_selection")
 
         logger.info(f"Using batch size {batch_size} per GPU.")
+        _report_phase(TrainingJobStatus.TRAINING)
         if setup_storage_handler is not None:
-            setup_storage_handler.update_training_progress(
-                TrainingProgress(status=TrainingJobStatus.TRAINING)
-            )
             setup_storage_handler.wait_for_pending_progress_updates()
+        local_run_client = None if local_run is None else local_run.hand_over()
         timer.lap("status_update")
 
         if world_size > 1:
@@ -1118,6 +1164,7 @@ def _main(cfg: DictConfig) -> None:
                     train_output_preprocessing_config,
                     pytorch_dataset,
                     device,
+                    local_run_client,
                     find_unused_parameters,
                 ),
                 nprocs=world_size,
@@ -1138,10 +1185,15 @@ def _main(cfg: DictConfig) -> None:
                 train_output_preprocessing_config,
                 pytorch_dataset,
                 device,
+                local_run_client=local_run_client,
                 find_unused_parameters=find_unused_parameters,
             )
         timer.lap("run_training")
         _log_sample_cache_sizes(pytorch_dataset)
+    except BaseException as error:
+        if local_run is not None:
+            local_run.end_before_training(error)
+        raise
     finally:
         # Logged before closing the streamer, so the cloud log includes it.
         timer.total()
