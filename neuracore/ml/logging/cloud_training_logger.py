@@ -18,6 +18,16 @@ from neuracore.ml.logging.training_logger import TrainingLogger
 logger = logging.getLogger(__name__)
 
 
+def metrics_body(scalars: Mapping[str, Mapping[int, float]]) -> dict[str, Any]:
+    """Build the body of a training job metrics update from scalars by step."""
+    return {
+        "metrics": {
+            name: {"data": {int(step): float(value) for step, value in points.items()}}
+            for name, points in scalars.items()
+        }
+    }
+
+
 class CloudTrainingLogger(TrainingLogger):
     """Logger for cloud-based training metrics."""
 
@@ -174,16 +184,7 @@ class CloudTrainingLogger(TrainingLogger):
         if len(self._store) == 0:
             return
         org_id = get_current_org()
-        metricsData = {
-            "metrics": {
-                name: {
-                    "data": {
-                        int(step): float(value) for step, value in step_map.items()
-                    }
-                }
-                for name, step_map in self._store.items()
-            }
-        }
+        metricsData = metrics_body(self._store)
         session = thread_local_session(retry_transient=True)
         response = session.put(
             f"{API_URL}/org/{org_id}/training/jobs/{self.training_id}/metrics",
