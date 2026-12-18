@@ -23,6 +23,7 @@ import torch.multiprocessing as mp
 from neuracore_types import (
     CrossEmbodimentDescription,
     CrossEmbodimentUnion,
+    LocalTrainingJobRequest,
     ModelInitDescription,
     TrainingJobStatus,
     TrainingPhaseProgress,
@@ -32,6 +33,7 @@ from omegaconf import DictConfig, OmegaConf
 from torch.utils.data import DataLoader, DistributedSampler
 
 import neuracore as nc
+from neuracore.core.config.get_current_org import get_current_org
 from neuracore.core.const import DEFAULT_RECORDING_CACHE_DIR
 from neuracore.core.utils.embodiment_description_utils import (
     extract_data_types,
@@ -49,6 +51,8 @@ from neuracore.ml.datasets.pytorch_synchronized_dataset import (
 from neuracore.ml.logging.cloud_log_streamer import CloudLogStreamer
 from neuracore.ml.logging.cloud_training_logger import CloudTrainingLogger
 from neuracore.ml.logging.json_line_formatter import JsonLineLogFormatter
+from neuracore.ml.logging.local_training_run_client import LocalTrainingRunClient
+from neuracore.ml.logging.local_training_run_logger import LocalTrainingRunLogger
 from neuracore.ml.logging.stream_handlers import build_stream_handlers
 from neuracore.ml.logging.training_logger import TrainingLogger
 from neuracore.ml.preprocessing.base import PreprocessingConfiguration
@@ -70,6 +74,7 @@ from neuracore.ml.utils.dataset_utils import split_train_val_datasets
 from neuracore.ml.utils.device_utils import cpu_count, get_default_device
 from neuracore.ml.utils.preprocessing import resolve_input_output_preprocessing
 from neuracore.ml.utils.training_config import (
+    hydra_algorithm_name,
     resolve_to_complete_config,
     resolve_user_input_config,
     validate_complete_config,
@@ -625,8 +630,22 @@ def run_training(
                 TensorboardTrainingLogger,
             )
 
-            training_logger = TensorboardTrainingLogger(
-                log_dir=Path(cfg.local_output_dir) / "tensorboard",
+            log_dir = Path(cfg.local_output_dir) / "tensorboard"
+            local_run = (
+                _register_local_run(
+                    cfg,
+                    algorithm_config,
+                    dataset,
+                    input_cross_embodiment_description,
+                    output_cross_embodiment_description,
+                )
+                if rank == 0
+                else None
+            )
+            training_logger = (
+                TensorboardTrainingLogger(log_dir=log_dir)
+                if local_run is None
+                else LocalTrainingRunLogger(log_dir, local_run)
             )
         else:
             training_logger = CloudTrainingLogger(
@@ -689,6 +708,44 @@ def run_training(
             cleanup_distributed()
 
         logger.info(f"Process {rank} completed")
+
+
+def _register_local_run(
+    cfg: DictConfig,
+    algorithm_config: dict[str, Any],
+    dataset: PytorchSynchronizedDataset,
+    input_cross_embodiment_description: CrossEmbodimentDescription,
+    output_cross_embodiment_description: CrossEmbodimentDescription,
+) -> LocalTrainingRunClient | None:
+    """Register a local run with Neuracore.
+
+    Returns:
+        The client of the registered run, or None when Neuracore does not
+        record local runs.
+    """
+    client = LocalTrainingRunClient(get_current_org())
+    algorithm_id = cfg.get("algorithm_id") or client.find_algorithm_id(
+        hydra_algorithm_name(cfg.algorithm)
+    )
+    registered = client.register(
+        LocalTrainingJobRequest(
+            dataset_id=cfg.dataset_id,
+            name=Path(cfg.local_output_dir).name,
+            algorithm_id=algorithm_id,
+            # A local run uploads no rollouts, so the web app shows them as off.
+            algorithm_config={
+                **algorithm_config,
+                "epochs": cfg.epochs,
+                "validation_rollout_points": 0,
+            },
+            synchronization_details=(
+                dataset.synchronized_dataset.synchronization_details
+            ),
+            input_cross_embodiment_description=input_cross_embodiment_description,
+            output_cross_embodiment_description=output_cross_embodiment_description,
+        )
+    )
+    return client if registered else None
 
 
 def _try_report_error_to_cloud(cfg: DictConfig, error_msg: str) -> None:
