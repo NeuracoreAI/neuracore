@@ -243,6 +243,7 @@ class DistributedTrainer:
             optimizer.zero_grad()
 
         for batch_idx, batch in enumerate(pbar):
+            self.training_logger.wait_until_training_may_continue()
             if batch_idx % CHECK_MEMORY_INTERVAL == 0:
                 memory_monitor.check_memory()
 
@@ -343,6 +344,7 @@ class DistributedTrainer:
         )
 
         for batch_idx, batch in enumerate(pbar):
+            self.training_logger.wait_until_training_may_continue()
             batch = batch.to(self.device)
             apply_device_preprocessing(batch, *self.inference_device_preprocessing)
 
@@ -445,6 +447,7 @@ class DistributedTrainer:
         # A resumed run saves the input points again. Same seed, same points.
         self._input_points_saved = False
 
+        stop_error: BaseException | None = None
         try:
             start_epoch = max(start_epoch, 1)
             if self._run_rollout_validation:
@@ -527,15 +530,20 @@ class DistributedTrainer:
                     if hasattr(self.training_logger, "flush"):
                         self.training_logger.flush()
 
-        except OutOfMemoryError:
+        except OutOfMemoryError as error:
+            stop_error = error
             logger.error(
                 "Batch size %s is too large. "
                 "Try reducing batch size or using a more powerful machine.",
                 self.train_loader.batch_size,
             )
             raise
-        except Exception:
+        except Exception as error:
+            stop_error = error
             logger.error("Error during training.", exc_info=True)
+            raise
+        except BaseException as error:
+            stop_error = error
             raise
         finally:
             if self.rank == 0:
@@ -549,8 +557,7 @@ class DistributedTrainer:
                 # Progress updates are also sent off-thread, so flush the last
                 # one rather than letting it die with the worker.
                 self.storage_handler.wait_for_pending_progress_updates()
-                # Close the logger
-                self.training_logger.close()
+                self.training_logger.end_training(stop_error)
 
     @staticmethod
     def _update_ema(current: float | None, value: float, alpha: float) -> float:

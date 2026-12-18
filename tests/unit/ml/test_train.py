@@ -26,6 +26,7 @@ from neuracore_types import (
     GPUType,
     JointDataStats,
     ModelInitDescription,
+    SynchronizationDetails,
 )
 from omegaconf import DictConfig, OmegaConf
 
@@ -358,6 +359,9 @@ class RunTrainingTestSetup:
             self.mock_tensorboard_logger = Mock()
             self.mock_cloud_logger = None
         self.mock_login = Mock()
+        self.mock_local_run_client = Mock()
+        self.mock_local_run_client.return_value.register.return_value = False
+        self.mock_local_run_logger = Mock()
 
     def setup_mocks(self):
         """Apply all monkeypatch.setattr calls for run_training mocks."""
@@ -378,6 +382,15 @@ class RunTrainingTestSetup:
             "neuracore.ml.train.TrainingStorageHandler", self.mock_storage_handler
         )
         self.monkeypatch.setattr("neuracore.login", self.mock_login)
+        self.monkeypatch.setattr(
+            "neuracore.ml.train.get_current_org", Mock(return_value="org1")
+        )
+        self.monkeypatch.setattr(
+            "neuracore.ml.train.LocalTrainingRunClient", self.mock_local_run_client
+        )
+        self.monkeypatch.setattr(
+            "neuracore.ml.train.LocalTrainingRunLogger", self.mock_local_run_logger
+        )
 
         if self.mock_cloud_logger is not None:
             self.monkeypatch.setattr(
@@ -530,6 +543,7 @@ def mock_cfg_batch_size(temp_output_dir):
 def mock_cfg_training(temp_output_dir) -> DictConfig:
     return OmegaConf.create({
         "algorithm_id": "test-algorithm-id",
+        "dataset_id": "test-dataset-id",
         "local_output_dir": str(temp_output_dir),
         "seed": 42,
         "validation_split": 0.2,
@@ -576,6 +590,9 @@ def mock_dataset(
     }
     dataset.__len__ = Mock(return_value=100)
     dataset.collate_fn = lambda x: x
+    dataset.synchronized_dataset = Mock(
+        synchronization_details=SynchronizationDetails(frequency=30)
+    )
     return dataset
 
 
@@ -1694,6 +1711,99 @@ class TestRunTraining:
         setup.call_run_training(mock_cfg_training, mock_dataset)
 
         setup.mock_cloud_logger.assert_called_once_with(training_id="test-training-id")
+        setup.mock_trainer.train.assert_called_once()
+
+    def test_run_training_reports_a_local_run_from_rank_zero(
+        self,
+        mock_cfg_training,
+        mock_dataset,
+        model_init_description,
+        mock_model_class,
+        monkeypatch,
+    ):
+        setup = RunTrainingTestSetup(
+            monkeypatch, model_init_description, mock_model_class
+        )
+        setup.setup_mocks()
+        client = setup.mock_local_run_client.return_value
+        client.register.return_value = True
+
+        setup.call_run_training(mock_cfg_training, mock_dataset)
+
+        setup.mock_local_run_client.assert_called_once_with("org1")
+        request = client.register.call_args.args[0]
+        assert request.dataset_id == "test-dataset-id"
+        assert request.algorithm_id == "test-algorithm-id"
+        assert request.name == Path(mock_cfg_training.local_output_dir).name
+        assert request.algorithm_config["validation_rollout_points"] == 0
+        setup.mock_local_run_logger.assert_called_once_with(
+            Path(mock_cfg_training.local_output_dir) / "tensorboard", client
+        )
+        training_logger = setup.mock_trainer_class.call_args.kwargs["training_logger"]
+        assert training_logger is setup.mock_local_run_logger.return_value
+
+    def test_run_training_finds_a_hydra_algorithm_by_its_class_name(
+        self,
+        mock_cfg_training,
+        mock_dataset,
+        model_init_description,
+        mock_model_class,
+        monkeypatch,
+    ):
+        mock_cfg_training.algorithm_id = None
+        mock_cfg_training.algorithm = {"_target_": "neuracore.ml.algorithms.act.ACT"}
+        setup = RunTrainingTestSetup(
+            monkeypatch, model_init_description, mock_model_class
+        )
+        setup.setup_mocks()
+        client = setup.mock_local_run_client.return_value
+        client.find_algorithm_id.return_value = "act-id"
+
+        setup.call_run_training(mock_cfg_training, mock_dataset)
+
+        client.find_algorithm_id.assert_called_once_with("ACT")
+        assert client.register.call_args.args[0].algorithm_id == "act-id"
+
+    def test_run_training_trains_unreported_when_the_backend_has_no_local_runs(
+        self,
+        mock_cfg_training,
+        mock_dataset,
+        model_init_description,
+        mock_model_class,
+        monkeypatch,
+    ):
+        setup = RunTrainingTestSetup(
+            monkeypatch, model_init_description, mock_model_class
+        )
+        setup.setup_mocks()
+
+        setup.call_run_training(mock_cfg_training, mock_dataset)
+
+        training_logger = setup.mock_trainer_class.call_args.kwargs["training_logger"]
+        assert training_logger is setup.mock_tensorboard_logger.return_value
+        setup.mock_trainer.train.assert_called_once()
+
+    def test_run_training_reports_nothing_from_other_ranks(
+        self,
+        mock_cfg_training,
+        mock_dataset,
+        model_init_description,
+        mock_model_class,
+        monkeypatch,
+    ):
+        setup = RunTrainingTestSetup(
+            monkeypatch,
+            model_init_description,
+            mock_model_class,
+            world_size=2,
+            rank=1,
+        )
+        setup.setup_mocks()
+
+        setup.call_run_training(mock_cfg_training, mock_dataset)
+
+        setup.mock_local_run_client.assert_not_called()
+        setup.mock_local_run_logger.assert_not_called()
         setup.mock_trainer.train.assert_called_once()
 
     def test_run_training_resumes_from_checkpoint_with_correct_epoch(
