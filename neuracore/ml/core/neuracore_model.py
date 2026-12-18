@@ -41,11 +41,6 @@ DEFAULT_OUTPUT_DATA_TYPE_ORDER: tuple[DataType, ...] = (
     DataType.DONE,
 )
 
-# Done frames are rare, so BCE up-weights them by (1 - p) / p. The default
-# multiplier stops here so one missed frame cannot dominate the loss. At 50 the
-# weight is exact down to a ~2% positive rate.
-MAX_DONE_POS_WEIGHT = 50.0
-
 # Robot state that a done head may read: where the arm is and how open the
 # gripper is say the most about whether a task has finished.
 DONE_PROPRIO_DATA_TYPES: tuple[DataType, ...] = (
@@ -195,14 +190,14 @@ class NeuracoreModel(nn.Module, ABC):
     # term). How a model builds the features it pools stays model specific.
     # ------------------------------------------------------------------
 
-    def _done_pos_weight(
-        self, max_pos_weight: float = MAX_DONE_POS_WEIGHT
-    ) -> torch.Tensor:
+    def _done_pos_weight(self, max_pos_weight: float = 50.0) -> torch.Tensor:
         """Return the BCE positive-class weight for the done flag.
 
         Done labels are 0/1, so the dataset mean is the positive rate ``p``.
         The weight ``(1 - p) / p`` balances rare done frames against the many
-        running frames, capped at ``max_pos_weight``.
+        running frames, capped at ``max_pos_weight``. The default cap of 50
+        stops one missed frame from dominating the loss, and is exact down to
+        a ~2% positive rate.
 
         Args:
             max_pos_weight: Upper bound on the weight.
