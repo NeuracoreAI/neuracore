@@ -2,7 +2,7 @@
 
 import re
 from typing import cast
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import numpy as np
 import pytest
@@ -14,7 +14,7 @@ from neuracore_types.training.training import GPUType
 
 import neuracore as nc
 from neuracore.core.const import API_URL
-from neuracore.core.endpoint import EndpointError, Policy
+from neuracore.core.endpoint import EndpointError, Policy, ServerPolicy
 from neuracore.core.utils.image_string_encoder import ImageStringEncoder
 from tests.unit.conftest import TEST_API_KEY
 from tests.unit.ml.conftest import (
@@ -301,7 +301,7 @@ def test_remote_endpoint_filters_sync_point_from_endpoint_input_description(
 
     endpoint.predict()
 
-    request_body = mock_auth_requests.request_history[-1].json()
+    request_body = mock_auth_requests.request_history[-1].json()[0]
     assert set(request_body["data"]) == {"JOINT_POSITIONS"}
     assert set(request_body["data"]["JOINT_POSITIONS"]) == {
         "joint1",
@@ -571,7 +571,7 @@ def test_local_endpoint_filters_sync_point_from_input_description(
     _log_default_inputs()
     local_endpoint.predict()
 
-    request_body = mock_auth_requests.request_history[-1].json()
+    request_body = mock_auth_requests.request_history[-1].json()[0]
     assert set(request_body["data"]) == {"JOINT_POSITIONS"}
     assert set(request_body["data"]["JOINT_POSITIONS"]) == {
         "joint1",
@@ -1017,7 +1017,7 @@ def test_remote_endpoint_sends_remote_node_data_in_predict_request(
 
     _assert_joint_prediction_matches_expected(endpoint.predict())
 
-    request_body = mock_auth_requests.request_history[-1].json()
+    request_body = mock_auth_requests.request_history[-1].json()[0]
     assert set(request_body["data"]) == {
         "JOINT_POSITIONS",
         "RGB_IMAGES",
@@ -1037,3 +1037,53 @@ def test_remote_endpoint_sends_remote_node_data_in_predict_request(
     np.testing.assert_array_equal(
         ImageStringEncoder.decode_image(encoded_frame), REMOTE_FRAME
     )
+
+
+def _model_info_response(
+    status_code: int, payload: bytes | None = None
+) -> requests.Response:
+    """Build a model_info HTTP response for a direct ServerPolicy test."""
+    response = requests.Response()
+    response.status_code = status_code
+    response.url = "http://endpoint.test/model_info"
+    response.reason = "status"
+    if payload is not None:
+        response._content = payload
+        response.headers["Content-Type"] = "application/json"
+    return response
+
+
+@patch("neuracore.core.endpoint.thread_local_session")
+def test_model_info_outage_is_retried_and_a_missing_route_is_cached(mock_session):
+    """Only a 404 is remembered as one observation. A 5xx is tried again."""
+    session = MagicMock()
+    mock_session.return_value = session
+    session.get.side_effect = [
+        _model_info_response(500),
+        _model_info_response(
+            200,
+            b'{"input_observation_horizon": 3, "input_observation_stride": 2}',
+        ),
+    ]
+    policy = ServerPolicy(base_url="http://endpoint.test", include_remote=False)
+
+    policy._ensure_observation_horizon()
+    assert policy._horizon_loaded is False
+
+    policy._ensure_observation_horizon()
+    assert policy._horizon_loaded is True
+    assert policy._input_observation_horizon == 3
+    assert policy._input_observation_stride == 2
+    assert session.get.call_count == 2
+
+    policy._ensure_observation_horizon()
+    assert session.get.call_count == 2
+
+    missing = ServerPolicy(base_url="http://endpoint.test", include_remote=False)
+    session.get.side_effect = [_model_info_response(404)]
+    session.get.reset_mock()
+    missing._ensure_observation_horizon()
+    assert missing._horizon_loaded is True
+    assert missing._input_observation_horizon == 1
+    missing._ensure_observation_horizon()
+    assert session.get.call_count == 1
