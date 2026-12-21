@@ -186,11 +186,12 @@ class ACT(NeuracoreModel):
         if state_input_dim > 0:
             self.state_embed = nn.Linear(state_input_dim, hidden_dim)
 
-        # Continuous action outputs only (DONE is handled by the done head).
+        # Continuous action outputs only. DONE is the done head. CUSTOM_1D is
+        # the speed-factor head on ACTSpeed, which shares this decoder.
         self.action_output_data_types = [
             data_type
             for data_type in self.ordered_output_data_types
-            if data_type != DataType.DONE
+            if data_type not in (DataType.DONE, DataType.CUSTOM_1D)
         ]
         if not self.action_output_data_types:
             raise ValueError(
@@ -747,18 +748,21 @@ class ACT(NeuracoreModel):
         self,
         latent: torch.FloatTensor,
         memory: torch.FloatTensor,
-    ) -> torch.Tensor:
-        """Decode latent and visual features to action sequence.
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Decode latent and visual features to an action sequence.
 
         Uses a transformer decoder with learned query embeddings to generate
         a sequence of action predictions conditioned on visual and latent features.
+        The decoder state is returned alongside the actions so a subclass head
+        can read the same tensor the action head reads.
 
         Args:
             latent: Latent features
             memory: Encoded visual and proprioceptive memory
 
         Returns:
-            torch.Tensor: Predicted action sequence [B, T, action_dim]
+            tuple[torch.Tensor, torch.Tensor]: Predicted actions ``[B, T, A]``
+            and decoder hidden states ``[B, T, hidden]``.
         """
         batch_size = latent.shape[0]
 
@@ -780,8 +784,9 @@ class ACT(NeuracoreModel):
 
         # Convert back to batch first
         actions = actions.transpose(0, 1)  # [B, T, A]
+        decoder_hidden = hs.transpose(0, 1)  # [B, T, hidden]
 
-        return actions
+        return actions, decoder_hidden
 
     def _predict_action(
         self,
@@ -789,7 +794,7 @@ class ACT(NeuracoreModel):
         logvar: torch.FloatTensor,
         batch: BatchedInferenceInputs,
         proprio_state: torch.FloatTensor | None = None,
-    ) -> tuple[torch.FloatTensor, torch.FloatTensor | None]:
+    ) -> tuple[torch.FloatTensor, torch.FloatTensor | None, torch.FloatTensor]:
         """Predict action sequence from latent distribution and observations.
 
         Args:
@@ -799,8 +804,9 @@ class ACT(NeuracoreModel):
             proprio_state: Pre-computed proprio features; recomputed if None
 
         Returns:
-            tuple[torch.FloatTensor, torch.FloatTensor | None]: Predicted action
-            sequence and optional pooled vision features for the done head.
+            tuple[torch.FloatTensor, torch.FloatTensor | None, torch.FloatTensor]:
+            Predicted action sequence, optional pooled vision features for the
+            done head, and decoder hidden states ``[B, T, hidden]``.
         """
         # Sample latent
         latent_sample = self._reparametrize(mu, logvar)
@@ -829,9 +835,9 @@ class ACT(NeuracoreModel):
                 else None
             )
 
-        # Decode actions
-        action_preds = self._decode(latent, memory)
-        return action_preds, vision_cond
+        # Decode actions. decoder_hidden is the tensor the action head reads.
+        action_preds, decoder_hidden = self._decode(latent, memory)
+        return action_preds, vision_cond, decoder_hidden
 
     def forward(
         self, batch: BatchedInferenceInputs
@@ -849,7 +855,7 @@ class ACT(NeuracoreModel):
         mu = torch.zeros(batch_size, self.latent_dim, device=self.device)
         logvar = torch.zeros(batch_size, self.latent_dim, device=self.device)
         proprio_state = self._combine_proprio(batch)
-        action_preds, vision_cond = self._predict_action(
+        action_preds, vision_cond, decoder_hidden = self._predict_action(
             mu, logvar, batch, proprio_state
         )
 
@@ -863,7 +869,42 @@ class ACT(NeuracoreModel):
             )
             outputs[DataType.DONE] = [BatchedDoneData(done=done_probs)]
 
+        outputs.update(self._extra_outputs(decoder_hidden))
         return outputs
+
+    def _extra_outputs(
+        self, decoder_hidden: torch.Tensor
+    ) -> dict[DataType, list[BatchedNCData]]:
+        """Predictions from heads that share the action decoder state.
+
+        ACT has no such head. ACTSpeed reads ``decoder_hidden`` here.
+
+        Args:
+            decoder_hidden: Decoder states with shape (B, T, hidden).
+
+        Returns:
+            dict[DataType, list[BatchedNCData]]: Extra predictions. Empty for ACT.
+        """
+        del decoder_hidden
+        return {}
+
+    def _extra_losses(
+        self,
+        decoder_hidden: torch.Tensor,
+        batch: BatchedTrainingSamples,
+    ) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor]]:
+        """Losses from heads that share the action decoder state.
+
+        Args:
+            decoder_hidden: Decoder states with shape (B, T, hidden).
+            batch: Training batch with targets.
+
+        Returns:
+            tuple[dict[str, torch.Tensor], dict[str, torch.Tensor]]: Losses
+            added into the training total, and metrics. Both empty for ACT.
+        """
+        del decoder_hidden, batch
+        return {}, {}
 
     def _split_outputs(
         self, predictions: torch.Tensor
@@ -1029,7 +1070,7 @@ class ACT(NeuracoreModel):
             pred_sequence_mask,
         )
 
-        action_preds, vision_cond = self._predict_action(
+        action_preds, vision_cond, decoder_hidden = self._predict_action(
             mu, logvar, inference_sample, proprio_state
         )
         target_actions = self.action_normalizer.normalize(action_data)
@@ -1059,6 +1100,10 @@ class ACT(NeuracoreModel):
             )
             losses["done_bce_loss"] = self.done_loss_weight * done_bce_loss
             metrics.update(done_metrics)
+
+        extra_losses, extra_metrics = self._extra_losses(decoder_hidden, batch)
+        losses.update(extra_losses)
+        metrics.update(extra_metrics)
 
         return BatchedTrainingOutputs(
             losses=losses,
