@@ -42,7 +42,7 @@ The algorithm settings below control the classifier. For local training, set the
 |---|---|---|
 | `done_loss_weight` | `0.1` | Weight of the done loss relative to the action loss. |
 | `done_max_pos_weight` | `50.0` | Done frames are rare, so the loss weights them by `(1 - p) / p`, where `p` is the share of done frames in the dataset. This caps that weight. Raise it if `done_recall` stays low. Lower it if the model predicts done too early. |
-| `done_use_proprio` | `false` | Also read the current joint positions and gripper opening, not only the images. Needs `JOINT_POSITIONS` or `PARALLEL_GRIPPER_OPEN_AMOUNTS` as an input. |
+| `done_use_proprio` | `true` for ACT and CNNMLP, `false` for the others | Also read the current joint positions and gripper opening, not only the images. Needs `JOINT_POSITIONS` or `PARALLEL_GRIPPER_OPEN_AMOUNTS` as an input; with images as the only input, set it to `false`. |
 | `detach_done_encoder` | `false` | Stop the done loss from updating the image encoder, so done training cannot affect the actions. |
 | `done_head_dim` | `128` | Hidden width of the classifier. |
 | `done_head_dropout` | `0.5` | Dropout in the classifier. |

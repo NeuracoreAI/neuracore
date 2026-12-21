@@ -8,6 +8,8 @@ algorithms:
       output_prediction_horizon: 100
       lr: 1.4e-4
       lr_backbone: 1.4e-5
+      # The done head also reads the joint and gripper positions.
+      done_use_proprio: true
 
   - name: ACT
     # 0 until the done head predicts done in the simulator, then 0.5.
@@ -18,6 +20,8 @@ algorithms:
       output_prediction_horizon: 100
       lr: 1.4e-4
       lr_backbone: 1.4e-5
+      # The done head also reads the joint and gripper positions.
+      done_use_proprio: true
 
   - name: DiffusionPolicy
     min_success_rate: 0.4

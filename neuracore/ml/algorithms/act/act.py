@@ -89,7 +89,7 @@ class ACT(NeuracoreModel):
         done_head_dim: int = 128,
         done_head_dropout: float = 0.5,
         detach_done_encoder: bool = False,
-        done_use_proprio: bool = False,
+        done_use_proprio: bool = True,
         done_max_pos_weight: float = MAX_DONE_POS_WEIGHT,
     ):
         """Initialize the ACT model.
@@ -117,9 +117,11 @@ class ACT(NeuracoreModel):
                 any done-head input: image features, their position embeddings,
                 and the joint and gripper state. The done modules still train.
                 The action loss still updates the encoder.
-            done_use_proprio: When true, a zero-initialized linear map adds the
-                current normalized joint positions and gripper opening onto the
-                done logits.
+            done_use_proprio: When true, the default, a zero-initialized linear
+                map adds the current normalized joint positions and gripper
+                opening onto the done logits. Needs joint positions or gripper
+                open amounts as an input; set it to false for a done head that
+                reads only the images.
             done_max_pos_weight: Upper bound on the BCE ``pos_weight``
                 ``(1 - p) / p``, where ``p`` is the dataset share of done
                 frames. Raise it if done recall stays low; lower it if the
