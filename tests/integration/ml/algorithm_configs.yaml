@@ -1,7 +1,6 @@
 algorithms:
   - name: CNNMLP
-    # 0 until the done head predicts done in the simulator, then 0.2.
-    min_success_rate: 0.0
+    min_success_rate: 0.2
     algorithm_config:
       batch_size: 64
       epochs: 50
@@ -12,8 +11,7 @@ algorithms:
       done_use_proprio: true
 
   - name: ACT
-    # 0 until the done head predicts done in the simulator, then 0.5.
-    min_success_rate: 0.0
+    min_success_rate: 0.5
     algorithm_config:
       batch_size: 64
       epochs: 50
