@@ -6,7 +6,6 @@ Exports, imports with the existing importer, and checks every recording lands.
 import json
 import shutil
 import subprocess
-import time
 import uuid
 from pathlib import Path
 from urllib.parse import quote
@@ -23,11 +22,13 @@ from neuracore_types.utils.name_utils import to_safe_name
 
 import neuracore as nc
 from neuracore.core.data.dataset import Dataset
-from neuracore.core.organizations import list_my_orgs
-from tests.integration.platform.data_daemon.shared.runners import online_daemon_running
-from tests.integration.platform.data_daemon.shared.test_infrastructure import (
-    delete_cloud_robot,
+from tests.integration.importer_exporter.utils import (
+    cleanup_imported_roundtrip,
+    select_org_id,
+    wait_for_recording_count,
+    write_synthetic_urdf,
 )
+from tests.integration.platform.data_daemon.shared.runners import online_daemon_running
 
 ORG_NAME = "Service Account's Project"  # Enter your organization name.
 DATASET_NAME = "Data Upload Integrity Check"
@@ -77,9 +78,11 @@ def _import_config(recording, dataset_name: str, robot_name: str):
             "mapping": [
                 {
                     "name": name,
-                    "source_name": f"/neuracore/{kind.value}/"
-                    f"{quote(name, safe='').replace('.', '%2E')}"
-                    + (f".{field}" if field else ""),
+                    "source_name": (
+                        f"/neuracore/{kind.value}/"
+                        f"{quote(name, safe='').replace('.', '%2E')}"
+                        + (f".{field}" if field else "")
+                    ),
                 }
                 for name in names
             ]
@@ -119,33 +122,6 @@ def _import_config(recording, dataset_name: str, robot_name: str):
     return config
 
 
-def _write_synthetic_urdf(joint_names: set[str], path: Path) -> None:
-    """Write a throwaway serial-chain URDF so joints have a robot model.
-
-    This fixture's joints have no real kinematics or limits; a minimal
-    continuous-joint chain is enough for the importer to accept them.
-    """
-    links = ['  <link name="link_0"/>']
-    joints = []
-    for i, name in enumerate(sorted(joint_names)):
-        links.append(f'  <link name="link_{i + 1}"/>')
-        joints.append(
-            f'  <joint name="{name}" type="continuous">\n'
-            f'    <parent link="link_{i}"/>\n'
-            f'    <child link="link_{i + 1}"/>\n'
-            f'    <axis xyz="0 0 1"/>\n'
-            "  </joint>"
-        )
-    urdf = (
-        '<robot name="mcap_integrity_robot">\n'
-        + "\n".join(links)
-        + "\n"
-        + "\n".join(joints)
-        + "\n</robot>\n"
-    )
-    path.write_text(urdf)
-
-
 def test_mcap_dataset_roundtrip(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -156,12 +132,7 @@ def test_mcap_dataset_roundtrip(
     monkeypatch.setenv("NCD_VIDEO_CODEC", "h264_lossless")
 
     nc.login()
-
-    matches = [org for org in list_my_orgs() if org.name == ORG_NAME]
-    assert (
-        len(matches) == 1
-    ), f"Expected one organization named {ORG_NAME!r}, found {len(matches)}"
-    monkeypatch.setenv("NEURACORE_ORG_ID", matches[0].id)
+    monkeypatch.setenv("NEURACORE_ORG_ID", select_org_id(ORG_NAME))
 
     source = Dataset.get_by_name(DATASET_NAME)
     originals = list(source)
@@ -220,7 +191,9 @@ def test_mcap_dataset_roundtrip(
     }
     robot_dir = tmp_path / "robot"
     robot_dir.mkdir()
-    _write_synthetic_urdf(joint_names, robot_dir / "robot.urdf")
+    write_synthetic_urdf(
+        joint_names, robot_dir / "robot.urdf", robot_name="mcap_integrity_robot"
+    )
 
     import_command = [
         neuracore_cli,
@@ -243,18 +216,6 @@ def test_mcap_dataset_roundtrip(
     try:
         with online_daemon_running():
             subprocess.run(import_command, check=True)
-
-            deadline = time.monotonic() + 300
-            uploaded_count = len(Dataset.get_by_name(dataset_name))
-            while uploaded_count != len(originals) and time.monotonic() < deadline:
-                time.sleep(2)
-                uploaded_count = len(Dataset.get_by_name(dataset_name))
-            assert uploaded_count == len(originals), (
-                f"Expected {len(originals)} uploaded recordings, "
-                f"found {uploaded_count} after 300s"
-            )
+            wait_for_recording_count(dataset_name, len(originals))
     finally:
-        target = Dataset.get_by_name(dataset_name, non_exist_ok=True)
-        if target is not None:
-            target.delete()
-        delete_cloud_robot(robot_name)
+        cleanup_imported_roundtrip(dataset_name, robot_name)

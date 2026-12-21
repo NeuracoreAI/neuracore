@@ -288,7 +288,10 @@ jobs:
           set -euo pipefail
           test_paths=("tests/integration/importer_exporter/test_${{ matrix.suite }}_dataset_import.py")
           if [[ "${{ matrix.suite }}" == "mcap" ]]; then
-            test_paths+=("tests/integration/importer_exporter/test_importer_exporter.py")
+            test_paths+=("tests/integration/importer_exporter/test_mcap_exporter.py")
+          fi
+          if [[ "${{ matrix.suite }}" == "lerobot" ]]; then
+            test_paths+=("tests/integration/importer_exporter/test_lerobot_exporter.py")
           fi
           pytest -o log_cli=true --log-cli-level=INFO -v "${test_paths[@]}"
 
