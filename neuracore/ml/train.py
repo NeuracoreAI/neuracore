@@ -481,6 +481,7 @@ def run_training(
     train_output_preprocessing_config: PreprocessingConfiguration,
     dataset: PytorchSynchronizedDataset,
     device: torch.device | None = None,
+    find_unused_parameters: bool = False,
 ) -> None:
     """Run the training process for a single GPU."""
     # Setup for distributed training
@@ -657,6 +658,7 @@ def run_training(
             rank=rank,
             world_size=world_size,
             device=device,
+            find_unused_parameters=find_unused_parameters,
             validation_rollout_frequency=int(
                 cfg.get("validation_rollout_frequency", 0)
             ),
@@ -873,6 +875,10 @@ def _main(cfg: DictConfig) -> None:
         # Check if distributed training is enabled and multiple GPUs are available
         world_size = torch.cuda.device_count()
 
+        # Built-in algorithms keep DDP's faster default, which skips the
+        # per-step search for unused parameters. Custom algorithms use what
+        # validation recorded about them.
+        find_unused_parameters = False
         if cfg.algorithm_id is not None:
             # Download the algorithm so that it can be processed later
             logger.info(f"Downloading algorithm from cloud with ID: {cfg.algorithm_id}")
@@ -880,6 +886,14 @@ def _main(cfg: DictConfig) -> None:
             extract_dir = Path(cfg.local_output_dir) / "algorithm"
             storage_handler.download_algorithm(extract_dir=extract_dir)
             logger.info(f"Algorithm extracted to {extract_dir}")
+            find_unused_parameters = storage_handler.has_unused_parameters()
+            if find_unused_parameters and world_size > 1:
+                logger.warning(
+                    "Multi-GPU training will search for unused parameters on "
+                    "every step because validation found trainable parameters "
+                    "that receive no gradient. This is slower. To avoid it, "
+                    "freeze or remove them and re-upload the algorithm."
+                )
 
         device = None
         if cfg.device is not None:
@@ -973,6 +987,7 @@ def _main(cfg: DictConfig) -> None:
                     train_output_preprocessing_config,
                     pytorch_dataset,
                     device,
+                    find_unused_parameters,
                 ),
                 nprocs=world_size,
                 join=True,
@@ -992,6 +1007,7 @@ def _main(cfg: DictConfig) -> None:
                 train_output_preprocessing_config,
                 pytorch_dataset,
                 device,
+                find_unused_parameters=find_unused_parameters,
             )
     finally:
         if log_streamer is not None:

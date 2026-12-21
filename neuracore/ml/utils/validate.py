@@ -22,7 +22,7 @@ from neuracore_types import (
     SynchronizedPoint,
 )
 from neuracore_types.timestamps import now_us
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from torch.utils.data import DataLoader
 
 import neuracore as nc
@@ -53,6 +53,42 @@ class AlgorithmCheck(BaseModel):
     successfully_optimiser_step: bool = False
     successfully_exported_model: bool = False
     successfully_launched_endpoint: bool = False
+
+    # A diagnostic rather than a check: it never fails validation. Stays empty
+    # when validation stops before the backward pass.
+    unused_parameter_names: list[str] = Field(default_factory=list)
+
+    def all_checks_passed(self) -> bool:
+        """Return whether every validation step succeeded.
+
+        Only the boolean steps count; diagnostics such as
+        ``unused_parameter_names`` do not affect the result.
+        """
+        return all(
+            value for value in self.model_dump().values() if isinstance(value, bool)
+        )
+
+
+def find_unused_parameter_names(model: torch.nn.Module) -> list[str]:
+    """Return the trainable parameters that took no part in the last backward pass.
+
+    Call after ``loss.backward()``. A parameter that requires a gradient but
+    has none was not in the autograd graph of the loss. Multi-GPU training
+    with DistributedDataParallel fails on such parameters unless it searches
+    the graph for them on every step, which costs speed. A gradient of
+    exactly zero still counts as used.
+
+    Args:
+        model: The model whose backward pass has just run.
+
+    Returns:
+        Names of the trainable parameters with no gradient, in model order.
+    """
+    return [
+        name
+        for name, parameter in model.named_parameters()
+        if parameter.requires_grad and parameter.grad is None
+    ]
 
 
 def _indexed_names(data_type: DataType) -> dict[int, str]:
@@ -255,6 +291,21 @@ def run_validation(
         )
         if not has_grad:
             raise ValueError("No gradients were calculated during backward pass")
+
+        # Record trainable parameters that the loss does not reach. Training
+        # still works, but multi-GPU training has to search for them each step.
+        unused_parameter_names = find_unused_parameter_names(model)
+        algo_check.unused_parameter_names = unused_parameter_names
+        if unused_parameter_names:
+            logger.warning(
+                f"{len(unused_parameter_names)} trainable parameters received no "
+                "gradient from the loss. Multi-GPU training will search the "
+                "autograd graph for them on every step, which is slower. Freeze "
+                "them (requires_grad=False) or remove them to avoid this: "
+                f"{', '.join(unused_parameter_names)}"
+            )
+        else:
+            logger.info("Every trainable parameter received a gradient")
 
         # Optimizer step
         for optimizer in optimizers:

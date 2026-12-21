@@ -3,6 +3,7 @@
 import logging
 import os
 import time
+from dataclasses import replace
 from functools import partial
 from pathlib import Path
 from typing import cast
@@ -67,10 +68,22 @@ class NestedModule(nn.Module):
     def forward(self, batch: BatchedTrainingSamples) -> BatchedTrainingOutputs:
         """Forward pass for the nested module.
 
+        Metrics are detached. DDP finds the parameters a step used by searching
+        back from every tensor this returns, so a metric that still carried a
+        graph could mark a parameter as used when no gradient reaches it from
+        the loss. Metrics are only logged, so they never need a gradient.
+
         Args:
             batch: A batch of training samples
         """
-        return self.neuracore_model.training_step(batch)
+        outputs = self.neuracore_model.training_step(batch)
+        return replace(
+            outputs,
+            metrics={
+                name: value.detach() if isinstance(value, torch.Tensor) else value
+                for name, value in outputs.metrics.items()
+            },
+        )
 
 
 class DistributedTrainer:
@@ -103,6 +116,7 @@ class DistributedTrainer:
         rank: int = 0,
         world_size: int = 1,
         device: torch.device | None = None,
+        find_unused_parameters: bool = False,
     ):
         """Initialize the distributed trainer.
 
@@ -138,6 +152,11 @@ class DistributedTrainer:
             rank: Rank of this process
             world_size: Total number of processes/GPUs
             device: Optional device to use for training
+            find_unused_parameters: Whether multi-GPU training searches the
+                autograd graph on every step for parameters that got no
+                gradient. Needed when the model has trainable parameters the
+                loss does not reach, otherwise DDP fails; slower, so off by
+                default. Ignored on a single GPU.
 
         """
         if keep_last_n_checkpoints <= 0:
@@ -159,8 +178,15 @@ class DistributedTrainer:
 
         if torch.cuda.is_available() and world_size > 1:
             self.model = NestedModule(self.model).to(self.device)
+            if find_unused_parameters:
+                logger.info(
+                    "Searching for unused parameters on every step "
+                    "(find_unused_parameters=True). Training is slower."
+                )
             self.model = DDP(
-                self.model, device_ids=[rank], find_unused_parameters=False
+                self.model,
+                device_ids=[rank],
+                find_unused_parameters=find_unused_parameters,
             )
 
         self.train_loader = train_loader
