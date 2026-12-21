@@ -243,8 +243,10 @@ def test_model_backward_without_proprioception(
     model_config: dict,
     sample_training_batch_no_proprio: BatchedTrainingSamples,
 ):
+    # Without joint or gripper inputs, the done head can read only the images.
     model = CNNMLP(
-        model_init_description=model_init_description_no_proprio, **model_config
+        model_init_description=model_init_description_no_proprio,
+        **{**model_config, "done_use_proprio": False},
     )
     model = model.to(DEVICE)
     sample_training_batch_no_proprio = sample_training_batch_no_proprio.to(DEVICE)
