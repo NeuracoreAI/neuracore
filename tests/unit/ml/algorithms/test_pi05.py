@@ -422,6 +422,77 @@ def test_without_done_output_model_is_plain_pi05(
 
 
 @requires_hf_auth
+@pytest.mark.parametrize(
+    "finetune_args",
+    [
+        {},
+        {"finetune_action_expert_only": True},
+        {"finetune_vision_encoder_and_action_expert": True},
+        {"discrete_state_input": False},
+    ],
+    ids=["all", "action-expert-only", "vision-and-action-expert", "continuous-state"],
+)
+def test_every_trainable_parameter_receives_a_gradient(
+    finetune_args: dict[str, Any],
+    pytorch_dummy_dataset: PytorchDummyDataset,
+    sample_training_batch: BatchedTrainingSamples,
+    Pi05,  # noqa: N803
+):
+    # Multi-GPU training wraps the model in DistributedDataParallel with
+    # find_unused_parameters=False, which fails on any trainable parameter the
+    # loss does not reach. A zero gradient is fine; a missing one is not.
+    model = Pi05(
+        model_init_description=_model_init_description(
+            pytorch_dummy_dataset, DONE_INPUTS, DONE_OUTPUTS
+        ),
+        **{**PI05_TEST_ARGS, **finetune_args},
+    ).to(DEVICE)
+    batch = _labelled_done_batch(sample_training_batch.to(DEVICE))
+
+    model.train()
+    sum(model.training_step(batch).losses.values()).backward()
+
+    parameters_without_gradient = [
+        name
+        for name, param in model.named_parameters()
+        if param.requires_grad and param.grad is None
+    ]
+    assert parameters_without_gradient == []
+
+
+@requires_hf_auth
+def test_vlm_parameters_after_its_last_attention_are_frozen(
+    pytorch_dummy_dataset: PytorchDummyDataset,
+    Pi05,  # noqa: N803
+):
+    model = Pi05(
+        model_init_description=_model_init_description(
+            pytorch_dummy_dataset,
+            DONE_INPUTS,
+            OrderedSet([DataType.JOINT_TARGET_POSITIONS]),
+        ),
+        **PI05_TEST_ARGS,
+    )
+    paligemma_with_expert = model.model.paligemma_with_expert
+    language_model = paligemma_with_expert.paligemma.language_model
+    last_layer = language_model.layers[-1]
+
+    frozen = [
+        last_layer.self_attn.o_proj,
+        last_layer.post_attention_layernorm,
+        last_layer.mlp,
+        language_model.norm,
+        paligemma_with_expert.gemma_expert.lm_head,
+    ]
+    for module in frozen:
+        assert not any(param.requires_grad for param in module.parameters())
+    # The expert reads the keys and values of every VLM layer, the last too.
+    assert last_layer.self_attn.k_proj.weight.requires_grad
+    assert last_layer.self_attn.v_proj.weight.requires_grad
+    assert language_model.layers[0].mlp.down_proj.weight.requires_grad
+
+
+@requires_hf_auth
 @pytest.mark.slow
 def test_run_validation(tmp_path: Path, mock_login, monkeypatch, Pi05):  # noqa: N803
     from neuracore.ml.utils import validate as validate_module
