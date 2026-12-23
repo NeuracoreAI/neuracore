@@ -50,7 +50,6 @@ from neuracore.ml.algorithm_utils.modules import (
     PoseEncoder,
 )
 from neuracore.ml.algorithm_utils.normalizer import MeanStdNormalizer
-from neuracore.ml.core.neuracore_model import MAX_DONE_POS_WEIGHT
 from neuracore.ml.utils.hf_hub_retry import call_with_hf_hub_retry
 from neuracore.ml.utils.pretrained_cache import ensure_pretrained_model
 
@@ -179,7 +178,7 @@ class CNNMLP(NeuracoreModel):
         done_head_dropout: float = 0.5,
         detach_done_encoder: bool = False,
         done_use_proprio: bool = False,
-        done_max_pos_weight: float = MAX_DONE_POS_WEIGHT,
+        done_max_pos_weight: float = 50.0,
     ):
         """Initialize the CNN+MLP model.
 
