@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+from typing import TypeVar
+
 import torch
+
+_T = TypeVar("_T")
 
 
 def observation_offsets(horizon: int, stride: int) -> list[int]:
@@ -62,3 +67,59 @@ def collapse_singleton_time(values: torch.Tensor) -> torch.Tensor:
     if values.dim() >= 3 and values.shape[1] == 1:
         return values.squeeze(1)
     return values
+
+
+def flatten_token_time(
+    tokens: torch.Tensor, mask: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Lay token frames out in time order along the sequence axis.
+
+    A 2D token tensor is already one frame. A 3D tensor is ``(batch, time,
+    length)`` and becomes ``(batch, time * length)``, oldest frame first.
+    One frame is the same sequence the last-step slice used to return.
+
+    Args:
+        tokens: Token ids.
+        mask: Attention mask with the same shape as ``tokens``.
+
+    Returns:
+        tuple[torch.Tensor, torch.Tensor]: Flattened tokens and mask.
+    """
+    if tokens.dim() == 2:
+        return tokens, mask
+    batch, time, length = tokens.shape
+    return tokens.reshape(batch, time * length), mask.reshape(batch, time * length)
+
+
+def current_views(views: Sequence[_T], num_cameras: int) -> list[_T]:
+    """Pick the current frame of each camera from a camera-major window.
+
+    ``views`` is ordered ``[cam0_t0, cam0_t1, ..., cam0_tH, cam1_t0, ...]``,
+    oldest frame first inside each camera. The current frame is the last step
+    of that camera's block, not a suffix of the flattened list. A one-frame
+    window is every view.
+
+    Args:
+        views: One entry per camera per frame.
+        num_cameras: Cameras in the window, not cameras times frames.
+
+    Returns:
+        list: The current frame of each camera, in camera order.
+
+    Raises:
+        ValueError: If ``num_cameras`` is not positive or does not divide
+        ``len(views)``.
+    """
+    if num_cameras <= 0:
+        raise ValueError(f"num_cameras must be positive, got {num_cameras}.")
+    count = len(views)
+    if count % num_cameras != 0:
+        raise ValueError(
+            f"Expected a multiple of {num_cameras} camera views, got {count}."
+        )
+    time_steps = count // num_cameras
+    if time_steps == 1:
+        return list(views)
+    return [
+        views[camera * time_steps + time_steps - 1] for camera in range(num_cameras)
+    ]
