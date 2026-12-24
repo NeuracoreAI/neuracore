@@ -233,9 +233,17 @@ except nc.EndpointError:
 #### Local Server Deployment
 
 ```python
-# Connect to a local policy server
+# Start a local policy server on this machine
 policy = nc.policy_local_server(
     train_run_name="MyTrainingJob",
+    host="0.0.0.0",
     input_embodiment_description=INPUT_EMBODIMENT_DESCRIPTION,
     output_embodiment_description=OUTPUT_EMBODIMENT_DESCRIPTION)
+
+# On another machine, connect to that server by address
+policy = nc.policy_remote_server(
+    base_url="http://192.168.1.10:8080",
+    cache_observation_history=True,
+)
+predictions = policy.predict(timeout=5)
 ```
