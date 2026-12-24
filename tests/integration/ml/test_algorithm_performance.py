@@ -10,6 +10,9 @@ The suite is split into two phases so CI runners are not held idle during traini
 Algorithm names, hyperparameters, and thresholds all live in algorithm_configs.yaml.
 To add or remove an algorithm, edit only that file.
 
+Each algorithm trains with input horizon 3 and stride 5. Open-loop eval records
+every env tick and predicts with that strided window.
+
 Running locally
 ---------------
     # Phase 1 — kick off training (job ID is printed in the log output)
@@ -42,6 +45,7 @@ from neuracore_types.training.training import GPUType
 
 import neuracore as nc
 from neuracore.core.endpoint import Policy
+from neuracore.ml.utils.observation_history import ObservationHistory
 from tests.integration.ml.shared.training import (
     get_training_failure_context,
     wait_for_training,
@@ -50,6 +54,7 @@ from tests.integration.ml.shared.training import (
 THIS_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.append(os.path.join(THIS_DIR, "..", "..", "..", "examples"))
 # ruff: noqa: E402
+from common.base_env import Observation
 from common.transfer_cube import (
     BOX_POSE,
     BimanualViperXTask,
@@ -122,17 +127,42 @@ def _done_probability(predictions: dict) -> float:
     return float(done_data.done[0, 0, 0])
 
 
+def _sync_point_from_observation(obs: Observation) -> SynchronizedPoint:
+    """Build the policy observation for one env tick."""
+    return SynchronizedPoint(
+        data={
+            DataType.JOINT_POSITIONS: {
+                name: JointData(value=obs.qpos[name]) for name in JOINT_NAMES
+            },
+            DataType.RGB_IMAGES: {
+                NC_CAM_NAME: RGBCameraData(frame=obs.cameras[MJ_CAM_NAME].rgb),
+            },
+        },
+    )
+
+
 def eval_model(
     policy: Policy,
     env: TransferCubeTask,
     num_rollouts: int,
+    observation_horizon: int,
+    observation_stride: int,
 ) -> float:
     """Roll out the policy and return the fraction of successful episodes.
 
+    Records every env tick in an ``ObservationHistory`` and predicts with
+    ``observation_horizon`` frames sampled ``observation_stride`` ticks apart,
+    ending at the current tick. Until the buffer is full, the oldest frame is
+    repeated. A prediction at a chunk boundary can see frames from inside the
+    previous chunk. Episodes do not share frames.
+
     Args:
-        policy: Policy to evaluate.
+        policy: Deployed policy. Its observation horizon must match
+            ``observation_horizon``.
         env: Transfer Cube environment.
         num_rollouts: Number of episodes to run.
+        observation_horizon: Frames passed to each predict.
+        observation_stride: Env ticks between neighboring frames.
 
     Returns:
         The success rate.
@@ -142,28 +172,16 @@ def eval_model(
         logger.info(f"Starting rollout {episode_idx + 1} / {num_rollouts}")
         BOX_POSE[0] = env.sample_box_pose()
         obs = env.reset()
+        history = ObservationHistory(observation_horizon, observation_stride)
         episode_max = 0
-        horizon = 1
+        action_horizon = 1
         actions = []
         predicted_done = False
         for i in range(MAX_EPISODE_STEPS):
-            idx_in_horizon = i % horizon
+            history.append(_sync_point_from_observation(obs))
+            idx_in_horizon = i % action_horizon
             if idx_in_horizon == 0:
-                obs = env.get_observation()
-                sync_point = SynchronizedPoint(
-                    data={
-                        DataType.JOINT_POSITIONS: {
-                            name: JointData(value=obs.qpos[name])
-                            for name in JOINT_NAMES
-                        },
-                        DataType.RGB_IMAGES: {
-                            NC_CAM_NAME: RGBCameraData(
-                                frame=obs.cameras[MJ_CAM_NAME].rgb
-                            ),
-                        },
-                    },
-                )
-                predictions = policy.predict(sync_point=sync_point, timeout=10)
+                predictions = policy.predict(sync_points=history.window(), timeout=10)
                 done_prob = _done_probability(predictions)
                 if done_prob >= DONE_THRESHOLD:
                     logger.info(
@@ -204,12 +222,10 @@ def eval_model(
                     .numpy()
                 )
                 actions = batched_actions[0]
-                horizon = len(actions)
+                action_horizon = len(actions)
 
             a = actions[idx_in_horizon]
-            # To save on rendering time during action sequences,
-            # we do an explicit get_observation() every prediction step
-            obs, reward, done = env.step(a, no_obs=True)
+            obs, reward, _done = env.step(a)
             episode_max = max(episode_max, reward)
 
         if not predicted_done:
@@ -333,10 +349,15 @@ class TestAlgorithmPerformance:
 
             policy = nc.policy_remote_server(endpoint_name)
             env = make_sim_env(seed=42)
+            algorithm_config = algorithm_config_entry["algorithm_config"]
+            observation_horizon = int(algorithm_config["input_observation_horizon"])
+            observation_stride = int(algorithm_config["input_observation_stride"])
             success_rate = eval_model(
                 policy=policy,
                 env=env,
                 num_rollouts=NUM_ROLLOUTS,
+                observation_horizon=observation_horizon,
+                observation_stride=observation_stride,
             )
             policy.disconnect()
         except Exception:
