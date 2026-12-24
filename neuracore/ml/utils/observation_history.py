@@ -123,3 +123,45 @@ def current_views(views: Sequence[_T], num_cameras: int) -> list[_T]:
     return [
         views[camera * time_steps + time_steps - 1] for camera in range(num_cameras)
     ]
+
+
+def current_frame_token_mask(
+    image_mask: torch.Tensor,
+    *,
+    num_cameras: int,
+    time_steps: int,
+    tokens_per_frame: int,
+) -> torch.Tensor:
+    """Keep the current frame of each camera in an image-token mask.
+
+    Image tokens are a prefix laid out camera-major and time-minor, with
+    ``tokens_per_frame`` tokens per view. The current frame is the last step
+    of each camera's block. With more than one camera that is not a suffix of
+    the flattened token span. A one-frame window leaves the mask unchanged.
+
+    Args:
+        image_mask: Boolean mask of image tokens, shape ``(batch, length)``.
+        num_cameras: Cameras in the window.
+        time_steps: Frames in the window, oldest first.
+        tokens_per_frame: Tokens that belong to one camera frame.
+
+    Returns:
+        torch.Tensor: Mask of the same shape, true only on current-frame
+        image tokens. A one-frame window returns ``image_mask``.
+
+    Raises:
+        ValueError: If a longer window is given non-positive layout sizes.
+    """
+    if time_steps == 1:
+        return image_mask
+    if num_cameras <= 0 or time_steps <= 0 or tokens_per_frame <= 0:
+        raise ValueError(
+            "num_cameras, time_steps, and tokens_per_frame must be positive, "
+            f"got {num_cameras}, {time_steps}, {tokens_per_frame}."
+        )
+    span = num_cameras * time_steps * tokens_per_frame
+    positions = torch.arange(image_mask.shape[-1], device=image_mask.device)
+    view = torch.div(positions, tokens_per_frame, rounding_mode="floor")
+    # Step within the camera block. Positions past the image prefix stay out.
+    current = (positions < span) & (view % time_steps == time_steps - 1)
+    return image_mask & current
