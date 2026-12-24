@@ -512,8 +512,8 @@ class ServerPolicy(Policy):
         """Get action predictions from the model endpoint.
 
         Sends robot sensor data to the model and receives action predictions.
-        The HTTP body is one ``SynchronizedPoint``. Observation history stays
-        on this client.
+        The HTTP body is a JSON array of sync points of length ``H_obs``.
+        Observation history stays on this client.
 
         Args:
             sync_points: Observation window of length ``H_obs``, oldest first.
@@ -525,7 +525,6 @@ class ServerPolicy(Policy):
             InsufficientSynchronizedPointError:
                 If the sync point doesn't contain required data.
             EndpointError: If the prediction request fails.
-            ValueError: If the request does not contain exactly one sync point.
         """
         # Lazy import to avoid torch dependency at module load time
         from neuracore_types import DATA_TYPE_TO_BATCHED_NC_DATA_CLASS
@@ -533,11 +532,7 @@ class ServerPolicy(Policy):
         filtered = self._filter_sync_points(
             sync_points, self._input_embodiment_description
         )
-        if len(filtered) != 1:
-            raise ValueError(
-                "This server accepts one SynchronizedPoint per predict request."
-            )
-        payload = filtered[0].model_dump(mode="json")
+        payload = [point.model_dump(mode="json") for point in filtered]
         response = None
         try:
             session = thread_local_session()
@@ -963,7 +958,8 @@ def policy_local_server(
         include_remote: Whether to merge data from remote nodes into the sync
             points gathered by predict().
         cache_observation_history: If True, store the observation history on
-            this client. The server does not store it.
+            this client and POST a window of length ``H_obs``. The server does
+            not store it.
 
     Returns:
         LocalServerPolicy instance managing a local FastAPI server.
@@ -1022,8 +1018,8 @@ def policy_remote_server(
         include_remote: Whether to merge data from remote nodes into the sync
             points gathered by predict().
         cache_observation_history: If True, store this client's observation
-            history. ``H_obs`` comes from ``/model_info``. The server does
-            not store the history.
+            history and POST a window of length ``H_obs``. ``H_obs`` comes
+            from ``/model_info``. The server does not store the history.
         base_url: Server origin, for example ``http://192.168.1.10:8080``.
             A trailing slash is removed. The local FastAPI server does not
             check credentials.
