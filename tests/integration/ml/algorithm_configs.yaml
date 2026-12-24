@@ -15,7 +15,7 @@ algorithms:
     # 0 until the done head predicts done in the simulator, then 0.5.
     min_success_rate: 0.0
     algorithm_config:
-      batch_size: 64
+      batch_size: 32
       epochs: 50
       input_observation_horizon: 3
       input_observation_stride: 5
