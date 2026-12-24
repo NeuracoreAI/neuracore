@@ -48,9 +48,28 @@ def _cnnmlp() -> type:
     return CNNMLP
 
 
+def _diffusion_policy() -> type:
+    from neuracore.ml.algorithms.diffusion_policy.diffusion_policy import (
+        DiffusionPolicy,
+    )
+
+    return DiffusionPolicy
+
+
 ALGORITHMS = [
     pytest.param(_act, {}, id="act"),
     pytest.param(_cnnmlp, {}, id="cnnmlp"),
+    pytest.param(
+        _diffusion_policy,
+        {
+            "num_train_timesteps": 1,
+            "num_inference_steps": 1,
+            "hidden_dim": 64,
+            "unet_n_groups": 4,
+            "unet_down_dims": [128, 256],
+        },
+        id="diffusion_policy",
+    ),
 ]
 
 
