@@ -53,6 +53,8 @@ BACK_TO_BACK_NUM_JOBS = 2
 BACK_TO_BACK_CNNMLP_CONFIG = {
     "batch_size": 16,
     "epochs": 1,
+    "input_observation_horizon": 1,
+    "input_observation_stride": 1,
     "output_prediction_horizon": 5,
 }
 

@@ -72,6 +72,18 @@ def create_parser():
         help="Number of epochs to train for.",
     )
     parser.add_argument(
+        "--input_observation_horizon",
+        type=int,
+        default=1,
+        help="Number of observation frames in each input window.",
+    )
+    parser.add_argument(
+        "--input_observation_stride",
+        type=int,
+        default=1,
+        help="Ticks between neighboring frames in the input observation window.",
+    )
+    parser.add_argument(
         "--output_prediction_horizon",
         type=int,
         default=50,
@@ -100,6 +112,8 @@ if __name__ == "__main__":
     algorithm_config = {
         "batch_size": args.batch_size,
         "epochs": args.epochs,
+        "input_observation_horizon": args.input_observation_horizon,
+        "input_observation_stride": args.input_observation_stride,
         "output_prediction_horizon": args.output_prediction_horizon,
     }
 

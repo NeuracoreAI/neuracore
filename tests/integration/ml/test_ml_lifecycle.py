@@ -136,11 +136,15 @@ LOGS_AVAILABILITY_TIMEOUT_MINUTES = 10
 MAIN_CNNMLP_CONFIG = {
     "batch_size": 64,
     "epochs": 1,
+    "input_observation_horizon": 1,
+    "input_observation_stride": 1,
     "output_prediction_horizon": 5,
 }
 MUTATION_CNNMLP_CONFIG = {
     "batch_size": 16,
     "epochs": 1,
+    "input_observation_horizon": 1,
+    "input_observation_stride": 1,
     "output_prediction_horizon": 5,
 }
 

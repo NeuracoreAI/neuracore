@@ -22,6 +22,7 @@ class SingleSampleDataset(PytorchNeuracoreDataset):
         robot_id: str,
         input_cross_embodiment_description: CrossEmbodimentDescription,
         output_cross_embodiment_description: CrossEmbodimentDescription,
+        input_observation_horizon: int,
         output_prediction_horizon: int,
         num_recordings: int,
         dataset_statistics: dict[str, dict[DataType, list[NCDataStats]]],
@@ -33,6 +34,8 @@ class SingleSampleDataset(PytorchNeuracoreDataset):
             robot_id: ID of the robot the sample was loaded from.
             input_cross_embodiment_description: Per-robot input names.
             output_cross_embodiment_description: Per-robot output names.
+            input_observation_horizon: Number of observation frames in each
+                input window.
             output_prediction_horizon: Number of future timesteps predicted.
             num_recordings: How many samples the dataset reports.
             dataset_statistics: Statistics of the mimicked dataset.
@@ -41,6 +44,7 @@ class SingleSampleDataset(PytorchNeuracoreDataset):
             num_recordings=num_recordings,
             input_cross_embodiment_description=input_cross_embodiment_description,
             output_cross_embodiment_description=output_cross_embodiment_description,
+            input_observation_horizon=input_observation_horizon,
             output_prediction_horizon=output_prediction_horizon,
         )
 
