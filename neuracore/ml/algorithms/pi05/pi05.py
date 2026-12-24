@@ -47,6 +47,12 @@ from neuracore.ml import (
     NeuracoreModel,
 )
 from neuracore.ml.algorithm_utils.normalizer import QuantileNormalizer
+from neuracore.ml.utils.observation_history import (
+    broadcast_observation_mask,
+    collapse_singleton_time,
+    current_views,
+    latest_frame,
+)
 
 from .modules import PI05Policy
 from .utils import PI05Config, _load_tokenizer, build_lr_lambda, pad_vector
@@ -56,6 +62,11 @@ logger = logging.getLogger(__name__)
 proprio_normalizer = QuantileNormalizer
 action_normalizer = QuantileNormalizer
 IMAGE_RESIZE_SHAPE = (224, 224)
+# SigLIP patch grid for the 224px PaliGemma vision tower: (224 / 14) ** 2.
+_SIGLIP_TOKENS_PER_VIEW = (IMAGE_RESIZE_SHAPE[0] // 14) ** 2
+# Gemma text config default. The prefix is image tokens plus text, and the
+# action chunk is attended in the same position range.
+_GEMMA_MAX_POSITIONS = 8192
 
 
 class GemmaVariant(str, Enum):
@@ -85,6 +96,13 @@ class Pi05(NeuracoreModel):
 
     The architecture supports flexible finetuning strategies including
     action-expert-only, vision+action, or full model training.
+
+    The done head reads the current frame of each camera and the current
+    proprioceptive state. The action expert keeps the full window. Language
+    text is the current frame only. A multi-frame state prompt drops the
+    padding bins and is padded to a fixed token budget, so the length does
+    not change between batches. That budget reserves room for the image
+    tokens and the action chunk. One frame keeps the previous prompt.
     """
 
     def __init__(
@@ -262,6 +280,8 @@ class Pi05(NeuracoreModel):
             dim = len(combined_stats.mean)
             self.proprio_dims[data_type] = (current_dim, current_dim + dim)
             current_dim += dim
+        # Bins actually observed. The remaining columns are pad to max_state_dim.
+        self.proprio_feature_dim = current_dim
 
         # Continuous action outputs only (DONE is handled by the done head).
         self.action_output_data_types = [
@@ -356,6 +376,8 @@ class Pi05(NeuracoreModel):
             if DataType.RGB_IMAGES in self.input_data_types
             else []
         )
+        self._multi_frame_text_tokens: int | None = None
+        self._set_prompt_length_budget()
 
         # Build Pi05 config
         self.config = PI05Config(
@@ -519,8 +541,10 @@ class Pi05(NeuracoreModel):
             batch: Input batch containing joint state data
 
         Returns:
-            Combined and normalized state tensor [B, max_state_dim], or None
-            if no proprioceptive data is available.
+            Combined and normalized state. ``[B, max_state_dim]`` for a
+            one-frame window and ``[B, T, max_state_dim]`` otherwise, oldest
+            frame first. None if no proprioceptive data is available and
+            discrete state input is off.
         """
         proprio_list = []
         for data_type in [
@@ -553,13 +577,18 @@ class Pi05(NeuracoreModel):
                         [bjd.value for bjd in batched_joint_data], dim=-1
                     )
 
-                last_proprio = proprio_data[:, -1, :]  # (B, horizon, num_features)
-                masked_proprio = last_proprio * mask
+                time_steps = proprio_data.shape[1]
+                if time_steps != self.input_observation_horizon:
+                    raise ValueError(
+                        f"Expected {self.input_observation_horizon} proprio frames "
+                        f"(input_observation_horizon), got {time_steps}."
+                    )
+                masked_proprio = broadcast_observation_mask(mask, proprio_data)
             else:
                 start_idx, end_idx = self.proprio_dims[data_type]
                 dim = end_idx - start_idx
                 masked_proprio = torch.zeros(
-                    (len(batch), dim),
+                    (len(batch), self.input_observation_horizon, dim),
                     dtype=torch.float32,
                     device=self.device,
                 )
@@ -576,7 +605,7 @@ class Pi05(NeuracoreModel):
                 )
             return None
 
-        # Concatenate all proprio together: (B, total_proprio_dim)
+        # (B, T, total_proprio_dim), oldest frame first.
         all_proprio = torch.cat(proprio_list, dim=-1)
 
         # Normalize once on all proprio
@@ -591,8 +620,7 @@ class Pi05(NeuracoreModel):
         normalized_proprio = pad_vector(normalized_proprio, self.max_state_dim).to(
             self.device
         )
-
-        return normalized_proprio
+        return collapse_singleton_time(normalized_proprio)
 
     def _prepare_rgb_images(
         self, batch: BatchedInferenceInputs
@@ -606,8 +634,10 @@ class Pi05(NeuracoreModel):
             batch: Batch of inference samples
 
         Returns:
-            Tuple of (images, masks) where images is a list of tensors
-            [B, C, H, W] per camera and masks is a list of [B] tensors.
+            Tuple of (images, masks). Each image is ``[B, C, H, W]`` and each
+            mask is ``[B]``. Entries are camera-major and time-minor, so the
+            current frame of a camera is the last entry of that camera's
+            block. A one-frame window is one entry per camera.
         """
         if DataType.RGB_IMAGES not in self.input_data_types:
             return [], []
@@ -619,7 +649,9 @@ class Pi05(NeuracoreModel):
                 dtype=torch.float32,
                 device=self.device,
             )
-            num_cameras = len(self.rgb_input_statistics)
+            num_cameras = (
+                len(self.rgb_input_statistics) * self.input_observation_horizon
+            )
             return [black] * num_cameras, [
                 torch.zeros(batch_size, device=self.device)
             ] * num_cameras
@@ -630,13 +662,155 @@ class Pi05(NeuracoreModel):
         images = []
         image_masks = []
         for cam_id, input_rgb in enumerate(batched_rgb_data):
-            last_frame = input_rgb.frame[:, -1, :, :, :]  # (B, 3, H, W)
-            # Normalize from range [0,1] to [-1,1] as expected by siglip
-            image = last_frame * 2.0 - 1.0
-            images.append(image)
-            image_masks.append(camera_mask[:, cam_id])
+            frames = input_rgb.frame  # (B, T, 3, H, W)
+            if frames.shape[1] != self.input_observation_horizon:
+                raise ValueError(
+                    f"Expected {self.input_observation_horizon} RGB frames per "
+                    f"camera (input_observation_horizon), got {frames.shape[1]}."
+                )
+            for step in range(frames.shape[1]):
+                # Normalize from range [0,1] to [-1,1] as expected by siglip
+                image = frames[:, step] * 2.0 - 1.0
+                images.append(image)
+                image_masks.append(camera_mask[:, cam_id])
 
         return images, image_masks
+
+    def _state_bins_per_frame(self) -> int:
+        """Return how many state bins one frame writes into the prompt."""
+        if self.proprio_feature_dim > 0:
+            return self.proprio_feature_dim
+        return self.max_state_dim
+
+    def _count_prompt_tokens(self, text: str) -> int:
+        """Count special tokens included, without truncating."""
+        encoded = self.prompt_tokenizer(text, add_special_tokens=True, truncation=False)
+        return len(encoded["input_ids"])
+
+    def _worst_case_state_text(self) -> str:
+        """State text whose bins are all 255, one frame per horizon step.
+
+        255 is the largest bin, so this is the longest decimal form of a frame.
+        """
+        frame = " ".join(["255"] * self._state_bins_per_frame())
+        return "; ".join([frame] * self.input_observation_horizon)
+
+    def _prefix_image_tokens(self) -> int:
+        """Image tokens in front of the text. Zero when the model has no cameras."""
+        if DataType.RGB_IMAGES not in self.input_data_types:
+            return 0
+        views = len(self.rgb_input_statistics) * self.input_observation_horizon
+        return views * _SIGLIP_TOKENS_PER_VIEW
+
+    def _set_prompt_length_budget(self) -> None:
+        """Fix the multi-frame prompt length and check it against Gemma's context.
+
+        The length is the empty-task shell around a worst-case state, plus
+        ``vlm_max_text_tokens`` for the task. Every longer window is padded to
+        that length. A one-frame window keeps ``vlm_max_text_tokens``.
+
+        Raises:
+            ValueError: If text, image tokens, and the action chunk do not fit
+                in ``_GEMMA_MAX_POSITIONS``.
+        """
+        self._multi_frame_text_tokens = None
+        if (
+            self.input_observation_horizon <= 1
+            or not self.discrete_state_input
+            or self.proprio_feature_dim <= 0
+        ):
+            return
+        shell = f"Task: , State: {self._worst_case_state_text()};\nAction: "
+        text_tokens = self._count_prompt_tokens(shell) + self.vlm_max_text_tokens
+        image_tokens = self._prefix_image_tokens()
+        action_tokens = self.output_prediction_horizon
+        room = _GEMMA_MAX_POSITIONS - image_tokens - action_tokens
+        if text_tokens > room:
+            raise ValueError(
+                f"Pi05 prompt needs {text_tokens} text tokens plus "
+                f"{image_tokens} image tokens and {action_tokens} action "
+                f"tokens, above the {_GEMMA_MAX_POSITIONS}-token context. "
+                "Reduce input_observation_horizon, the state dimension, or "
+                "vlm_max_text_tokens."
+            )
+        self._multi_frame_text_tokens = text_tokens
+
+    def _fit_task_prompt(self, task: str, state_str: str) -> str:
+        """Build one prompt, shortening the task so the state is kept.
+
+        Args:
+            task: Cleaned task text.
+            state_str: Discretized state for every frame, oldest first.
+
+        Returns:
+            Prompt whose token count is at most the fixed multi-frame budget.
+
+        Raises:
+            ValueError: If the state does not fit even with an empty task.
+        """
+        limit = self._multi_frame_text_tokens
+        if limit is None:
+            raise ValueError("A multi-frame Pi05 prompt has no fixed token budget.")
+
+        def build(text: str) -> str:
+            return f"Task: {text}, State: {state_str};\nAction: "
+
+        if self._count_prompt_tokens(build(task)) <= limit:
+            return build(task)
+        best = ""
+        lo = 0
+        hi = len(task)
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            if self._count_prompt_tokens(build(task[:mid])) <= limit:
+                best = task[:mid]
+                lo = mid + 1
+            else:
+                hi = mid - 1
+        fitted = build(best)
+        if self._count_prompt_tokens(fitted) > limit:
+            raise ValueError(
+                "Pi05 state prompt does not fit in the reserved token budget. "
+                "Reduce input_observation_horizon or the state dimension."
+            )
+        return fitted
+
+    def _tokenize_prompts(
+        self, prompts: list[str], *, keep_full_prompt: bool
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Tokenize prompts.
+
+        A single frame stays padded to ``vlm_max_text_tokens``. A longer
+        window is padded to the fixed budget from ``_set_prompt_length_budget``
+        and is not truncated, so the newest state stays in the prompt.
+
+        Args:
+            prompts: One prompt string per batch row.
+            keep_full_prompt: When true, use the fixed multi-frame length.
+
+        Returns:
+            Tuple of token ids and attention mask, each ``[B, L]``.
+
+        Raises:
+            ValueError: If a multi-frame prompt has no fixed budget.
+        """
+        max_length = self.vlm_max_text_tokens
+        truncation = True
+        if keep_full_prompt:
+            if self._multi_frame_text_tokens is None:
+                raise ValueError("A multi-frame Pi05 prompt has no fixed token budget.")
+            max_length = self._multi_frame_text_tokens
+            truncation = False
+        tokenized = self.prompt_tokenizer(
+            prompts,
+            max_length=max_length,
+            padding="max_length",
+            truncation=truncation,
+            return_tensors="pt",
+        )
+        return tokenized["input_ids"].to(self.device), tokenized["attention_mask"].to(
+            self.device
+        )
 
     def _process_language_proprio_tokens(
         self,
@@ -650,7 +824,8 @@ class Pi05(NeuracoreModel):
 
         Args:
             batch: Batch of inference samples
-            proprio: Normalized proprio state [B, max_state_dim] when enabled
+            proprio: Normalized proprio state ``[B, max_state_dim]`` or
+                ``[B, T, max_state_dim]``, oldest frame first, when enabled.
 
         Returns:
             Tuple of (tokens, mask) where tokens is [B, L] token IDs
@@ -675,10 +850,14 @@ class Pi05(NeuracoreModel):
             batched_language_data = cast(
                 list[BatchedLanguageData], batch.inputs[DataType.LANGUAGE]
             )
-            # Grab the last language group and last timestep.
+            # One language stream. Only the current frame is decoded, as
+            # before the observation window.
             language_data = batched_language_data[-1]
-            language_tokens = language_data.input_ids[:, -1, :]  # (B, L)
-            language_mask = language_data.attention_mask[:, -1, :].to(dtype=torch.bool)
+            language_tokens = language_data.input_ids
+            language_mask = language_data.attention_mask.to(dtype=torch.bool)
+            if language_tokens.dim() == 3:
+                language_tokens = language_tokens[:, -1]
+                language_mask = language_mask[:, -1]
 
             task_texts = []
             for i in range(batch_size):
@@ -698,36 +877,46 @@ class Pi05(NeuracoreModel):
             text.strip().replace("_", " ").replace("\n", " ") for text in task_texts
         ]
         prompts: list[str] = []
+        multi_frame_state = False
         if self.discrete_state_input:
             if proprio is None:
                 raise ValueError(
                     "State is required when discrete_state_input is enabled."
                 )
             state_np = proprio.detach().to(dtype=torch.float32).cpu().numpy()
+            if state_np.ndim == 2:
+                state_np = state_np[:, None, :]
             state_np = np.clip(state_np, -1.0, 1.0)
             # Map normalized state into 256 bins [0, 255]. Using interior edges
             # avoids producing -1 for slightly out-of-range values.
             discretized_states = np.digitize(
                 state_np, bins=np.linspace(-1.0, 1.0, 256 + 1)[1:-1]
             )
-            for cleaned_text, discretized_state in zip(
+            for cleaned_text, frames in zip(
                 cleaned_texts, discretized_states, strict=True
             ):
-                state_str = " ".join(map(str, discretized_state))
-                prompts.append(f"Task: {cleaned_text}, State: {state_str};\nAction: ")
+                # One frame keeps every padded bin, matching the previous
+                # prompt. Further frames drop that padding and stay in time
+                # order, oldest first.
+                if frames.shape[0] == 1:
+                    state_str = " ".join(map(str, frames[0].tolist()))
+                    prompts.append(
+                        f"Task: {cleaned_text}, State: {state_str};\nAction: "
+                    )
+                else:
+                    multi_frame_state = True
+                    width = self._state_bins_per_frame()
+                    state_str = "; ".join(
+                        " ".join(map(str, frame[:width].tolist())) for frame in frames
+                    )
+                    prompts.append(self._fit_task_prompt(cleaned_text, state_str))
         else:
             prompts = [f"{cleaned_text}\n" for cleaned_text in cleaned_texts]
 
-        tokenized = self.prompt_tokenizer(
-            prompts,
-            max_length=self.vlm_max_text_tokens,
-            padding="max_length",
-            truncation=True,
-            return_tensors="pt",
-        )
-        return tokenized["input_ids"].to(self.device), tokenized["attention_mask"].to(
-            self.device
-        )
+        # A single frame stays padded to the configured length. A longer
+        # window is tokenized in full so truncation cannot drop the newest
+        # state or the Action marker.
+        return self._tokenize_prompts(prompts, keep_full_prompt=multi_frame_state)
 
     def _build_inputs_from_batch(self, batch: BatchedInferenceInputs) -> tuple[
         list[torch.Tensor],
@@ -810,23 +999,31 @@ class Pi05(NeuracoreModel):
     ) -> torch.Tensor:
         """Predict the current-step done flag from observation features.
 
-        Each camera's SigLIP image tokens are cast to float32, attention-pooled
-        and zeroed when the camera is masked out, then concatenated across
-        cameras and passed through the MLP. When ``done_use_proprio`` is set,
-        a linear map adds the current joint positions and gripper opening onto
-        those logits. ``detach_done_encoder`` detaches every input. Nothing
-        here depends on the noisy actions or the flow-matching time.
+        Each camera's current-frame SigLIP tokens are cast to float32,
+        attention-pooled and zeroed when the camera is masked out, then
+        concatenated across cameras and passed through the MLP. Earlier frames
+        stay on the action path. When ``done_use_proprio`` is set, a linear
+        map adds the current joint positions and gripper opening onto those
+        logits. ``detach_done_encoder`` detaches every input. Nothing here
+        depends on the noisy actions or the flow-matching time.
 
         Args:
-            image_embs: Image tokens [B, N, C] per camera from the vision tower.
-            image_masks: Camera masks [B] per camera.
-            proprio: Normalized proprioception [B, max_state_dim], or None when
-                the model has no proprioception.
+            image_embs: Image tokens [B, N, C] per view from the vision tower.
+                Camera-major and time-minor.
+            image_masks: Masks [B] per view, in the same order.
+            proprio: Normalized proprioception ``[B, max_state_dim]`` or
+                ``[B, T, max_state_dim]``, or None when the model has no
+                proprioception. Only the current frame is read.
 
         Returns:
             torch.Tensor: Done logits with shape (B, 1, 1).
         """
         assert self.done_head is not None
+        if proprio is not None:
+            proprio = latest_frame(proprio)
+        num_cameras = len(self.rgb_input_statistics)
+        image_embs = current_views(image_embs, num_cameras)
+        image_masks = current_views(image_masks, num_cameras)
         pooled = []
         for tokens, mask in zip(image_embs, image_masks, strict=True):
             tokens = tokens.to(dtype=torch.float32)
