@@ -125,6 +125,11 @@ def _normalize_algorithm_name(name: str) -> str:
     return re.sub(r"[^a-z0-9]", "", name.lower())
 
 
+def hydra_algorithm_name(algorithm_cfg: DictConfig) -> str:
+    """Return the class name that a Hydra algorithm config targets."""
+    return str(algorithm_cfg._target_).rsplit(".", 1)[-1]
+
+
 def _load_algorithm_config_from_name(algorithm_name: str) -> DictConfig:
     """Load a packaged algorithm config from a file stem or target class name."""
     requested_name = _normalize_algorithm_name(algorithm_name)
@@ -136,7 +141,7 @@ def _load_algorithm_config_from_name(algorithm_name: str) -> DictConfig:
         if cfg_algorithm is None or "_target_" not in cfg_algorithm:
             continue
 
-        target_name = str(cfg_algorithm._target_).rsplit(".", 1)[-1]
+        target_name = hydra_algorithm_name(cfg_algorithm)
         candidate_names = {
             _normalize_algorithm_name(config_path.stem),
             _normalize_algorithm_name(target_name),
@@ -258,8 +263,14 @@ def validate_complete_config(cfg: DictConfig) -> None:
         )
 
 
-def _resolve_local_output_dir(cfg: DictConfig) -> None:
-    """Resolve the generated output directory without resolving Hydra internals."""
+def _resolve_run_name_and_output_dir(cfg: DictConfig) -> None:
+    """Fix the generated run name and output directory for every process of the run.
+
+    A spawned training process that resolves the name again gets a new random
+    name, or an error because the directory of the run already exists.
+    """
+    if "_resolved_training_name" in cfg:
+        cfg._resolved_training_name = str(cfg._resolved_training_name)
     if "local_output_dir" in cfg:
         cfg.local_output_dir = str(cfg.local_output_dir)
 
@@ -267,7 +278,7 @@ def _resolve_local_output_dir(cfg: DictConfig) -> None:
 def resolve_user_input_config(cfg: DictConfig) -> DictConfig:
     """Resolve user-facing shorthand while preserving runtime-only settings."""
     cfg = resolve_to_merged_config(cfg)
-    _resolve_local_output_dir(cfg)
+    _resolve_run_name_and_output_dir(cfg)
     return cfg
 
 
@@ -324,7 +335,7 @@ def _resolve_algorithm_name_and_supported_data_types(
         )
 
     # Local case: use the algorithm class to get the supported data types.
-    algorithm_name = cfg.algorithm._target_.rsplit(".", 1)[-1]
+    algorithm_name = hydra_algorithm_name(cfg.algorithm)
     algorithm_cls = hydra.utils.get_object(cfg.algorithm._target_)
     supported_input_data_types = algorithm_cls.get_supported_input_data_types()
     supported_output_data_types = algorithm_cls.get_supported_output_data_types()
@@ -420,7 +431,7 @@ def resolve_to_complete_config(
 ) -> DictConfig:
     """Resolve selectors and data-type shorthand to a complete training config."""
     cfg = resolve_to_merged_config(cfg)
-    _resolve_local_output_dir(cfg)
+    _resolve_run_name_and_output_dir(cfg)
 
     # Populate dataset name/id from whichever selector the caller supplied.
     if dataset is not None:
