@@ -15,16 +15,23 @@ class AuthenticationError(Exception):
     """Raised for authentication-related errors."""
 
     def __init__(
-        self, message: str = "", *, response_payload: dict[str, Any] | None = None
+        self,
+        message: str = "",
+        *,
+        response_payload: dict[str, Any] | None = None,
+        status_code: int | None = None,
     ):
         """Create an authentication error.
 
         Args:
             message: User-facing error message.
             response_payload: Optional structured backend response body.
+            status_code: HTTP status of the reply that failed the check, or
+                None when no reply came.
         """
         super().__init__(message)
         self.response_payload = response_payload or {}
+        self.status_code = status_code
 
     @property
     def required_version(self) -> str | None:
@@ -90,6 +97,14 @@ class TrainingRunError(Exception):
     """Exception raised for errors related to training runs."""
 
     pass
+
+
+class ComputeLicenseError(Exception):
+    """Raised when every compute license of the organization is in use."""
+
+
+class LocalTrainingRunUnreachableError(Exception):
+    """Raised when a local training run cannot reach Neuracore for too long."""
 
 
 class RobotMismatchError(ValueError):
