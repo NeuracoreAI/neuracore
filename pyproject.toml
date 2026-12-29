@@ -12,7 +12,7 @@ name = "neuracore"
 # so other platforms resolve to the last pure release. neuracore/__init__.py
 # re-derives __version__ from the installed metadata, so this is the single
 # source of truth.
-version = "21.0.0"
+version = "21.1.0"
 description = "Neuracore Client Library"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -50,7 +50,7 @@ dependencies = [
     "fastapi==0.135.2",
     "psutil",
     "typer>=0.20.0",
-    "neuracore_types>=18.0.0,<19.0.0",
+    "neuracore_types>=18.2.0,<19.0.0",
     "imagecodecs>=2025.3.30",
     "ordered_set",
     "aiohttp>=3.12.0",

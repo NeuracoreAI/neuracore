@@ -18,6 +18,7 @@ except ImportError:
     resource = None  # type: ignore[assignment]
 
 import hydra
+import psutil
 import torch
 import torch.multiprocessing as mp
 from neuracore_types import (
@@ -69,6 +70,7 @@ from neuracore.ml.utils.algorithm_storage_handler import AlgorithmStorageHandler
 from neuracore.ml.utils.dataset_utils import split_train_val_datasets
 from neuracore.ml.utils.device_utils import cpu_count, get_default_device
 from neuracore.ml.utils.preprocessing import resolve_input_output_preprocessing
+from neuracore.ml.utils.step_timer import StepTimer
 from neuracore.ml.utils.training_config import (
     resolve_to_complete_config,
     resolve_user_input_config,
@@ -142,6 +144,24 @@ def _serialize_cross_embodiment_union(
     return serializable
 
 
+def _log_sample_cache_sizes(dataset: PytorchSynchronizedDataset) -> None:
+    """Log the number and sizes of the files in the sample cache."""
+    try:
+        sample_cache = dataset._sample_cache
+        if sample_cache is None:
+            return
+        sizes = [p.stat().st_size for p in sample_cache.directory.rglob("*.pt")]
+    except Exception:
+        logger.debug("Could not read sample cache sizes", exc_info=True)
+        return
+    if sizes:
+        logger.info(
+            f"[sample-size] train sample cache: {len(sizes)} files, "
+            f"min {min(sizes)} bytes, max {max(sizes)} bytes, "
+            f"total {sum(sizes)} bytes"
+        )
+
+
 def _save_local_training_metadata(
     cfg: DictConfig,
     algorithm_name: str,
@@ -176,15 +196,17 @@ def _save_local_training_metadata(
         "output_cross_embodiment_description": _serialize_cross_embodiment_description(
             output_cross_embodiment_description
         ),
-        "frequency": getattr(cfg, "frequency", None),
-        "output_prediction_horizon": getattr(cfg, "output_prediction_horizon", None),
+        "frequency": cfg.frequency,
+        "input_observation_horizon": cfg.input_observation_horizon,
+        "input_observation_stride": cfg.input_observation_stride,
+        "output_prediction_horizon": cfg.output_prediction_horizon,
         # Align with cloud run schema for inspect output
         "epoch": -1,
         "step": -1,
         "gpu_type": None,
         "num_gpus": None,
         "synchronization_details": {
-            "frequency": getattr(cfg, "frequency", None),
+            "frequency": cfg.frequency,
             "allow_duplicates": getattr(cfg, "allow_duplicates", True),
             "max_delay_s": (
                 sys.float_info.max
@@ -310,6 +332,8 @@ def assert_valid_batch_size(
         output_dataset_statistics=dataset_statistics_by_role["output"],
         input_data_types=extract_data_types(input_cross_embodiment_description),
         output_data_types=extract_data_types(output_cross_embodiment_description),
+        input_observation_horizon=cfg.input_observation_horizon,
+        input_observation_stride=cfg.input_observation_stride,
         output_prediction_horizon=cfg.output_prediction_horizon,
         frequency=cfg.frequency,
     )
@@ -372,6 +396,8 @@ def determine_optimal_batch_size(
         output_dataset_statistics=dataset_statistics_by_role["output"],
         input_data_types=extract_data_types(input_cross_embodiment_description),
         output_data_types=extract_data_types(output_cross_embodiment_description),
+        input_observation_horizon=cfg.input_observation_horizon,
+        input_observation_stride=cfg.input_observation_stride,
         output_prediction_horizon=cfg.output_prediction_horizon,
         frequency=cfg.frequency,
     )
@@ -481,8 +507,10 @@ def run_training(
     train_output_preprocessing_config: PreprocessingConfiguration,
     dataset: PytorchSynchronizedDataset,
     device: torch.device | None = None,
+    find_unused_parameters: bool = False,
 ) -> None:
     """Run the training process for a single GPU."""
+    timer = StepTimer(f"rank{rank}/setup")
     # Setup for distributed training
     if world_size > 1:
         nc.login()  # Ensure Neuracore is logged in on this process
@@ -491,6 +519,7 @@ def run_training(
     # Setup logging (different file per process)
     setup_logging(cfg.local_output_dir, rank)
     logger = logging.getLogger(__name__)
+    timer.lap("login_distributed_and_logging")
 
     # Set random seed (different for each process to ensure different data sampling)
     torch.manual_seed(cfg.seed + rank)
@@ -513,6 +542,7 @@ def run_training(
             inference_output_preprocessing_config=inference_output_preprocessing_config,
             num_rollout_episodes=int(cfg.get("validation_rollout_episodes", 0)),
         )
+        timer.lap("split_datasets")
 
         num_train_workers = min(cfg.num_train_workers, cpu_count())
         num_val_workers = min(cfg.num_val_workers, cpu_count())
@@ -585,6 +615,7 @@ def run_training(
             f"Created data loaders with {len(train_loader.dataset)} training samples "
             f"and {len(val_loader.dataset)} validation samples"
         )
+        timer.lap("dataloaders")
 
         # Model doesn't need to know about ids or names, just data types
         input_data_types = extract_data_types(input_cross_embodiment_description)
@@ -595,6 +626,8 @@ def run_training(
             output_dataset_statistics=dataset_statistics_by_role["output"],
             input_data_types=input_data_types,
             output_data_types=output_data_types,
+            input_observation_horizon=cfg.input_observation_horizon,
+            input_observation_stride=cfg.input_observation_stride,
             output_prediction_horizon=cfg.output_prediction_horizon,
             frequency=cfg.frequency,
         )
@@ -602,6 +635,7 @@ def run_training(
         model, algorithm_config = get_model_and_algorithm_config(
             cfg, model_init_description
         )
+        timer.lap("build_model")
 
         training_id = getattr(cfg, "training_id", None)
         training_storage_handler = TrainingStorageHandler(
@@ -657,11 +691,13 @@ def run_training(
             rank=rank,
             world_size=world_size,
             device=device,
+            find_unused_parameters=find_unused_parameters,
             validation_rollout_frequency=int(
                 cfg.get("validation_rollout_frequency", 0)
             ),
             rollout_dataset=rollout_dataset,
         )
+        timer.lap("build_trainer")
 
         # A failed resume load aborts the run. Continuing would train and save
         # artifacts from unrestored state.
@@ -673,11 +709,13 @@ def run_training(
                 world_size,
             )
             logger.info(f"Resumed from checkpoint at epoch {start_epoch}")
+            timer.lap("load_checkpoint")
 
         # Start training
         try:
             logger.info(f"Training started (target {cfg.epochs} epochs).")
             trainer.train(start_epoch=start_epoch)
+            timer.lap("train")
             logger.info("Training completed successfully!")
         except Exception:
             logger.error("Training failed.", exc_info=True)
@@ -687,6 +725,8 @@ def run_training(
         # Clean up distributed process group
         if world_size > 1:
             cleanup_distributed()
+            timer.lap("cleanup_distributed")
+        timer.total()
 
         logger.info(f"Process {rank} completed")
 
@@ -727,6 +767,10 @@ def _main(cfg: DictConfig) -> None:
     Args:
         cfg: Fully resolved Hydra configuration.
     """
+    timer = StepTimer("main")
+    # Wall clock, so it includes interpreter start, imports and Hydra setup.
+    process_started_at = psutil.Process().create_time()
+    process_start_to_main_s = time.time() - process_started_at
     _raise_open_file_limit()
 
     if "algorithm" in cfg:
@@ -736,6 +780,13 @@ def _main(cfg: DictConfig) -> None:
     cfg = resolve_user_input_config(cfg)
 
     setup_logging(cfg.local_output_dir)
+    logger.info(
+        "[timing] main/process_start_to_main: %.2fs (process started at epoch %.3f)",
+        process_start_to_main_s,
+        process_started_at,
+    )
+    # One lap: anything logged before setup_logging would miss train.log.
+    timer.lap("install_requirements_and_resolve_config")
     log_streamer: CloudLogStreamer | None = None
 
     try:
@@ -761,11 +812,13 @@ def _main(cfg: DictConfig) -> None:
                 output_dir=Path(cfg.local_output_dir),
             )
             log_streamer.start()
+        timer.lap("login_and_setup")
 
         if cfg.dataset_name is not None:
             dataset = nc.get_dataset(name=cfg.dataset_name)
         else:
             dataset = nc.get_dataset(id=cfg.dataset_id)
+        timer.lap("get_dataset")
 
         cfg = resolve_to_complete_config(cfg, dataset=dataset)
         logger.info("Training configuration:")
@@ -810,8 +863,23 @@ def _main(cfg: DictConfig) -> None:
             output_cross_embodiment_description=output_cross_embodiment_description,
             cross_embodiment_union=cross_embodiment_union,
         )
+        timer.lap("resolve_full_config")
+
+        backend_sync_lapped = False
+        sync_at_pod_start_logged = False
 
         def _report_sync_progress(done: int, total: int) -> None:
+            nonlocal backend_sync_lapped, sync_at_pod_start_logged
+            if not sync_at_pod_start_logged:
+                # Recordings the backend synced before this pod started.
+                sync_at_pod_start_logged = True
+                logger.debug(
+                    "[cache] main/sync_at_pod_start: done=%s total=%s", done, total
+                )
+            if done >= total and not backend_sync_lapped:
+                # Separates waiting for the backend sync from the prefetch after it.
+                backend_sync_lapped = True
+                timer.lap("wait_for_backend_sync")
             if setup_storage_handler is None:
                 return
             if done < total:
@@ -860,6 +928,7 @@ def _main(cfg: DictConfig) -> None:
 
         if setup_storage_handler is not None:
             setup_storage_handler.wait_for_pending_progress_updates()
+        timer.lap("prefetch_recordings")
 
         if synthesize_done:
             synchronized_dataset = DoneTailDataset(synchronized_dataset, done_tail_s)
@@ -873,6 +942,10 @@ def _main(cfg: DictConfig) -> None:
         # Check if distributed training is enabled and multiple GPUs are available
         world_size = torch.cuda.device_count()
 
+        # Built-in algorithms keep DDP's faster default, which skips the
+        # per-step search for unused parameters. Custom algorithms use what
+        # validation recorded about them.
+        find_unused_parameters = False
         if cfg.algorithm_id is not None:
             # Download the algorithm so that it can be processed later
             logger.info(f"Downloading algorithm from cloud with ID: {cfg.algorithm_id}")
@@ -880,6 +953,15 @@ def _main(cfg: DictConfig) -> None:
             extract_dir = Path(cfg.local_output_dir) / "algorithm"
             storage_handler.download_algorithm(extract_dir=extract_dir)
             logger.info(f"Algorithm extracted to {extract_dir}")
+            timer.lap("download_algorithm")
+            find_unused_parameters = storage_handler.has_unused_parameters()
+            if find_unused_parameters and world_size > 1:
+                logger.warning(
+                    "Multi-GPU training will search for unused parameters on "
+                    "every step because validation found trainable parameters "
+                    "that receive no gradient. This is slower. To avoid it, "
+                    "freeze or remove them and re-upload the algorithm."
+                )
 
         device = None
         if cfg.device is not None:
@@ -901,6 +983,7 @@ def _main(cfg: DictConfig) -> None:
             cfg.get("inference_preprocessing"),
             role_name="inference_preprocessing",
         )
+        timer.lap("resolve_preprocessing")
 
         # Create a pytorch synchronized dataset
         # NOTE: we are creating it here, and not in training to access the first sample
@@ -914,11 +997,14 @@ def _main(cfg: DictConfig) -> None:
             synchronized_dataset=synchronized_dataset,
             input_cross_embodiment_description=input_cross_embodiment_description,
             output_cross_embodiment_description=output_cross_embodiment_description,
+            input_observation_horizon=cfg.input_observation_horizon,
+            input_observation_stride=cfg.input_observation_stride,
             output_prediction_horizon=cfg.output_prediction_horizon,
             input_preprocessing_config=train_input_preprocessing_config,
             output_preprocessing_config=train_output_preprocessing_config,
             sample_cache=cfg.get("dataset_sample_cache", True),
         )
+        timer.lap("build_dataset_and_stats")
 
         # Handle batch size configuration
         if isinstance(batch_size, str) and batch_size.lower() == "auto":
@@ -949,6 +1035,7 @@ def _main(cfg: DictConfig) -> None:
             )
 
             batch_size = int(batch_size)
+        timer.lap("batch_size_selection")
 
         logger.info(f"Using batch size {batch_size} per GPU.")
         if setup_storage_handler is not None:
@@ -956,6 +1043,7 @@ def _main(cfg: DictConfig) -> None:
                 TrainingProgress(status=TrainingJobStatus.TRAINING)
             )
             setup_storage_handler.wait_for_pending_progress_updates()
+        timer.lap("status_update")
 
         if world_size > 1:
             # Use multiprocessing to launch multiple processes
@@ -973,6 +1061,7 @@ def _main(cfg: DictConfig) -> None:
                     train_output_preprocessing_config,
                     pytorch_dataset,
                     device,
+                    find_unused_parameters,
                 ),
                 nprocs=world_size,
                 join=True,
@@ -992,10 +1081,16 @@ def _main(cfg: DictConfig) -> None:
                 train_output_preprocessing_config,
                 pytorch_dataset,
                 device,
+                find_unused_parameters=find_unused_parameters,
             )
+        timer.lap("run_training")
+        _log_sample_cache_sizes(pytorch_dataset)
     finally:
+        # Logged before closing the streamer, so the cloud log includes it.
+        timer.total()
         if log_streamer is not None:
             log_streamer.close()
+            timer.lap("log_streamer_close")
 
 
 @hydra.main(version_base=None, config_path="config", config_name="config")

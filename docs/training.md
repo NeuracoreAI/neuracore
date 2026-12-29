@@ -59,7 +59,13 @@ job_data = nc.start_training_run(
     gpu_type="NVIDIA_TESLA_V100",
     input_cross_embodiment_description=input_cross_embodiment_description,
     output_cross_embodiment_description=output_cross_embodiment_description,
-    algorithm_config={"batch_size": 32, "epochs": 100, "output_prediction_horizon": 50},
+    algorithm_config={
+        "batch_size": 32,
+        "epochs": 100,
+        "input_observation_horizon": 1,
+        "input_observation_stride": 1,
+        "output_prediction_horizon": 50,
+    },
 )
 # Use name_auto_increment=True to auto-use MyTrainingJob_1, MyTrainingJob_2, etc. if the name already exists.
 ```

@@ -80,6 +80,7 @@ class PytorchDummyDataset(PytorchNeuracoreDataset):
         output_cross_embodiment_description: CrossEmbodimentDescription,
         num_samples: int = 50,
         num_episodes: int = 10,
+        input_observation_horizon: int = 1,
         output_prediction_horizon: int = 5,
     ):
         """Initialize the dummy dataset with specified data types and dimensions.
@@ -91,12 +92,15 @@ class PytorchDummyDataset(PytorchNeuracoreDataset):
                 to embodiment description for model outputs.
             num_samples: Total number of training samples to generate.
             num_episodes: Number of distinct episodes in the dataset.
+            input_observation_horizon: Number of observation frames in each
+                input window.
             output_prediction_horizon: Length of output action sequences.
         """
         super().__init__(
             num_recordings=num_episodes,
             input_cross_embodiment_description=input_cross_embodiment_description,
             output_cross_embodiment_description=output_cross_embodiment_description,
+            input_observation_horizon=input_observation_horizon,
             output_prediction_horizon=output_prediction_horizon,
         )
         self.num_samples = num_samples
@@ -263,7 +267,7 @@ class PytorchDummyDataset(PytorchNeuracoreDataset):
         inputs, inputs_mask = self._build_data_section(
             robot_id=robot_id,
             cross_embodiment_description=self.input_cross_embodiment_description,
-            time_steps=1,
+            time_steps=self.input_observation_horizon,
         )
         outputs, outputs_mask = self._build_data_section(
             robot_id=robot_id,

@@ -105,6 +105,8 @@ EXPECTED_COMMON_TYPES = EXPECTED_RECORDING_TYPES
 OVERFIT_CNNMLP_CONFIG = {
     "batch_size": 64,
     "epochs": 400,
+    "input_observation_horizon": 1,
+    "input_observation_stride": 1,
     "output_prediction_horizon": 1,
     "lr": 1e-4,
 }

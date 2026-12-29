@@ -20,7 +20,6 @@ from neuracore.ml import (
     BatchedTrainingSamples,
     NeuracoreModel,
 )
-from neuracore.ml.core.neuracore_model import MAX_DONE_POS_WEIGHT
 
 
 class DoneModel(NeuracoreModel):
@@ -95,9 +94,7 @@ def test_pos_weight_balances_the_positive_rate():
 def test_pos_weight_is_capped():
     model = _model([_done_stats(0.001)])
 
-    assert model._done_pos_weight() == pytest.approx(
-        torch.tensor([MAX_DONE_POS_WEIGHT])
-    )
+    assert model._done_pos_weight() == pytest.approx(torch.tensor([50.0]))
     assert model._done_pos_weight(max_pos_weight=10.0) == pytest.approx(
         torch.tensor([10.0])
     )

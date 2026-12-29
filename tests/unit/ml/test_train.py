@@ -199,6 +199,8 @@ class MainTestSetup:
         self.mock_cuda_device_count = Mock(return_value=self.cuda_device_count)
         self.mock_storage_handler = Mock()
         self.mock_storage_handler.download_algorithm = Mock()
+        self.mock_storage_handler.algorithm_metadata = {"unused_parameter_names": []}
+        self.mock_storage_handler.has_unused_parameters = Mock(return_value=False)
         self.mock_storage_handler_class = Mock(return_value=self.mock_storage_handler)
         self.mock_training_storage_handler = Mock()
         self.mock_training_storage_handler_class = Mock(
@@ -514,7 +516,10 @@ def mock_cfg_batch_size(temp_output_dir):
         "local_output_dir": str(temp_output_dir),
         "input_cross_embodiment_description": INPUT_CROSS_EMBODIMENT_SPEC,
         "output_cross_embodiment_description": OUTPUT_CROSS_EMBODIMENT_SPEC,
+        "input_observation_horizon": 1,
+        "input_observation_stride": 1,
         "output_prediction_horizon": 5,
+        "frequency": 10,
         "max_batch_size": 32,
         "min_batch_size": 2,
         "max_prefetch_decode_workers": 4,
@@ -535,8 +540,10 @@ def mock_cfg_training(temp_output_dir) -> DictConfig:
         "validation_split": 0.2,
         "input_cross_embodiment_description": INPUT_CROSS_EMBODIMENT_SPEC,
         "output_cross_embodiment_description": OUTPUT_CROSS_EMBODIMENT_SPEC,
+        "input_observation_horizon": 1,
+        "input_observation_stride": 1,
         "output_prediction_horizon": 5,
-        "frequency": 30,
+        "frequency": 10,
         "num_train_workers": 0,
         "num_val_workers": 0,
         "epochs": 1,
@@ -2353,6 +2360,8 @@ class TestMain:
             "batch_size": 8,
             "input_cross_embodiment_description": INPUT_CROSS_EMBODIMENT_SPEC,
             "output_cross_embodiment_description": OUTPUT_CROSS_EMBODIMENT_SPEC,
+            "input_observation_horizon": 1,
+            "input_observation_stride": 1,
             "output_prediction_horizon": 5,
             "frequency": 30,
             "max_prefetch_decode_workers": 4,
@@ -2385,6 +2394,8 @@ class TestMain:
             "output_data_types": {},
             "input_cross_embodiment_description": INPUT_CROSS_EMBODIMENT_SPEC,
             "output_cross_embodiment_description": OUTPUT_CROSS_EMBODIMENT_SPEC,
+            "input_observation_horizon": 1,
+            "input_observation_stride": 1,
             "output_prediction_horizon": 5,
             "frequency": 30,
             "algorithm_params": None,
@@ -2419,6 +2430,8 @@ class TestMain:
             "output_data_types": {},
             "input_cross_embodiment_description": INPUT_CROSS_EMBODIMENT_SPEC,
             "output_cross_embodiment_description": OUTPUT_CROSS_EMBODIMENT_SPEC,
+            "input_observation_horizon": 1,
+            "input_observation_stride": 1,
             "output_prediction_horizon": 5,
             "frequency": 30,
             "algorithm_params": None,
@@ -2456,6 +2469,8 @@ class TestMain:
             "output_data_types": {},
             "input_cross_embodiment_description": INPUT_CROSS_EMBODIMENT_SPEC,
             "output_cross_embodiment_description": OUTPUT_CROSS_EMBODIMENT_SPEC,
+            "input_observation_horizon": 1,
+            "input_observation_stride": 1,
             "output_prediction_horizon": 5,
             "frequency": 30,
             "max_prefetch_decode_workers": 4,
@@ -2560,6 +2575,8 @@ class TestResolveAlgorithmNameAndSupportedDataTypes:
             "output_data_types": {},
             "input_cross_embodiment_description": INPUT_CROSS_EMBODIMENT_SPEC,
             "output_cross_embodiment_description": OUTPUT_CROSS_EMBODIMENT_SPEC,
+            "input_observation_horizon": 1,
+            "input_observation_stride": 1,
             "output_prediction_horizon": 5,
             "frequency": 30,
             "max_prefetch_decode_workers": 4,
@@ -2598,6 +2615,8 @@ class TestResolveAlgorithmNameAndSupportedDataTypes:
             "output_data_types": {},
             "input_cross_embodiment_description": INPUT_CROSS_EMBODIMENT_SPEC,
             "output_cross_embodiment_description": OUTPUT_CROSS_EMBODIMENT_SPEC,
+            "input_observation_horizon": 1,
+            "input_observation_stride": 1,
             "output_prediction_horizon": 5,
             "frequency": 30,
             "algorithm_params": None,
@@ -2632,6 +2651,8 @@ class TestResolveAlgorithmNameAndSupportedDataTypes:
             "output_data_types": {},
             "input_cross_embodiment_description": INPUT_CROSS_EMBODIMENT_SPEC,
             "output_cross_embodiment_description": OUTPUT_CROSS_EMBODIMENT_SPEC,
+            "input_observation_horizon": 1,
+            "input_observation_stride": 1,
             "output_prediction_horizon": 5,
             "frequency": 30,
             "algorithm_params": None,
@@ -2668,6 +2689,8 @@ class TestResolveAlgorithmNameAndSupportedDataTypes:
             "output_data_types": {},
             "input_cross_embodiment_description": INPUT_CROSS_EMBODIMENT_SPEC,
             "output_cross_embodiment_description": OUTPUT_CROSS_EMBODIMENT_SPEC,
+            "input_observation_horizon": 1,
+            "input_observation_stride": 1,
             "output_prediction_horizon": 5,
             "frequency": 30,
             "algorithm_params": None,
@@ -2705,6 +2728,8 @@ class TestResolveAlgorithmNameAndSupportedDataTypes:
             "output_data_types": {},
             "input_cross_embodiment_description": INPUT_CROSS_EMBODIMENT_SPEC,
             "output_cross_embodiment_description": OUTPUT_CROSS_EMBODIMENT_SPEC,
+            "input_observation_horizon": 1,
+            "input_observation_stride": 1,
             "output_prediction_horizon": 5,
             "frequency": 30,
             "algorithm_params": None,
@@ -2742,6 +2767,8 @@ class TestResolveAlgorithmNameAndSupportedDataTypes:
             "output_data_types": {},
             "input_cross_embodiment_description": INPUT_CROSS_EMBODIMENT_SPEC,
             "output_cross_embodiment_description": OUTPUT_CROSS_EMBODIMENT_SPEC,
+            "input_observation_horizon": 1,
+            "input_observation_stride": 1,
             "output_prediction_horizon": 5,
             "frequency": 30,
             "algorithm_params": None,
@@ -2782,6 +2809,8 @@ class TestResolveAlgorithmNameAndSupportedDataTypes:
             "output_data_types": {},
             "input_cross_embodiment_description": INPUT_CROSS_EMBODIMENT_SPEC,
             "output_cross_embodiment_description": OUTPUT_CROSS_EMBODIMENT_SPEC,
+            "input_observation_horizon": 1,
+            "input_observation_stride": 1,
             "output_prediction_horizon": 5,
             "frequency": 30,
             "algorithm_params": None,
@@ -2815,6 +2844,8 @@ class TestResolveAlgorithmNameAndSupportedDataTypes:
             "output_data_types": {},
             "input_cross_embodiment_description": INPUT_CROSS_EMBODIMENT_SPEC,
             "output_cross_embodiment_description": OUTPUT_CROSS_EMBODIMENT_SPEC,
+            "input_observation_horizon": 1,
+            "input_observation_stride": 1,
             "output_prediction_horizon": 5,
             "frequency": 30,
             "algorithm_params": None,
@@ -2856,6 +2887,8 @@ class TestResolveAlgorithmNameAndSupportedDataTypes:
             "output_data_types": {},
             "input_cross_embodiment_description": INPUT_CROSS_EMBODIMENT_SPEC,
             "output_cross_embodiment_description": OUTPUT_CROSS_EMBODIMENT_SPEC,
+            "input_observation_horizon": 1,
+            "input_observation_stride": 1,
             "output_prediction_horizon": 5,
             "frequency": 30,
             "algorithm_params": None,
@@ -2892,6 +2925,54 @@ class TestResolveAlgorithmNameAndSupportedDataTypes:
             assert setup.mock_run_training.call_args[0][0] == 0  # rank
             assert setup.mock_run_training.call_args[0][1] == 1  # world_size
 
+    @pytest.mark.parametrize("world_size", [1, 2])
+    @pytest.mark.parametrize("has_unused_parameters", [True, False])
+    def test_main_passes_unused_parameter_search_from_algorithm_metadata(
+        self, monkeypatch, temp_output_dir, world_size, has_unused_parameters
+    ):
+        cfg = OmegaConf.create({
+            "algorithm_id": "test-algorithm-id",
+            "dataset_id": "test-dataset-id",
+            "dataset_name": None,
+            "org_id": None,
+            "device": None,
+            "local_output_dir": str(temp_output_dir),
+            "batch_size": 8,
+            "input_data_types": {},
+            "output_data_types": {},
+            "input_cross_embodiment_description": INPUT_CROSS_EMBODIMENT_SPEC,
+            "output_cross_embodiment_description": OUTPUT_CROSS_EMBODIMENT_SPEC,
+            "output_prediction_horizon": 5,
+            "frequency": 30,
+            "algorithm_params": None,
+            "max_prefetch_decode_workers": 4,
+            "max_delay_s": 0.5,
+            "allow_duplicates": True,
+            "trim_start_end": True,
+            "train_preprocessing": MINIMAL_ROLE_PREPROCESSING_CFG,
+            "inference_preprocessing": MINIMAL_ROLE_PREPROCESSING_CFG,
+        })
+
+        setup = MainTestSetup(monkeypatch, cuda_device_count=world_size)
+        setup.mock_storage_handler.has_unused_parameters.return_value = (
+            has_unused_parameters
+        )
+        setup.mock_storage_handler.algorithm_metadata = {
+            "unused_parameter_names": (["head.weight"] if has_unused_parameters else [])
+        }
+        setup.setup_mocks(include_mp_spawn=True)
+
+        main(cfg)
+
+        if world_size > 1:
+            spawned_args = setup.mock_mp_spawn.call_args[1]["args"]
+            assert spawned_args[-1] is has_unused_parameters
+        else:
+            run_training_kwargs = setup.mock_run_training.call_args[1]
+            assert (
+                run_training_kwargs["find_unused_parameters"] is has_unused_parameters
+            )
+
     def test_main_calls_setup_logging(self, monkeypatch, temp_output_dir):
         cfg = OmegaConf.create({
             "algorithm_id": "test-algorithm-id",
@@ -2905,6 +2986,8 @@ class TestResolveAlgorithmNameAndSupportedDataTypes:
             "output_data_types": {},
             "input_cross_embodiment_description": INPUT_CROSS_EMBODIMENT_SPEC,
             "output_cross_embodiment_description": OUTPUT_CROSS_EMBODIMENT_SPEC,
+            "input_observation_horizon": 1,
+            "input_observation_stride": 1,
             "output_prediction_horizon": 5,
             "frequency": 30,
             "algorithm_params": None,
@@ -2939,6 +3022,8 @@ class TestResolveAlgorithmNameAndSupportedDataTypes:
             "output_data_types": {},
             "input_cross_embodiment_description": INPUT_CROSS_EMBODIMENT_SPEC,
             "output_cross_embodiment_description": OUTPUT_CROSS_EMBODIMENT_SPEC,
+            "input_observation_horizon": 1,
+            "input_observation_stride": 1,
             "output_prediction_horizon": 5,
             "frequency": 30,
             "algorithm_params": None,
@@ -2983,6 +3068,8 @@ class TestResolveAlgorithmNameAndSupportedDataTypes:
             "output_data_types": {},
             "input_cross_embodiment_description": INPUT_CROSS_EMBODIMENT_SPEC,
             "output_cross_embodiment_description": OUTPUT_CROSS_EMBODIMENT_SPEC,
+            "input_observation_horizon": 1,
+            "input_observation_stride": 1,
             "output_prediction_horizon": 5,
             "frequency": 30,
             "algorithm_params": None,
@@ -3025,6 +3112,8 @@ class TestResolveAlgorithmNameAndSupportedDataTypes:
             "output_data_types": {},
             "input_cross_embodiment_description": INPUT_CROSS_EMBODIMENT_SPEC,
             "output_cross_embodiment_description": OUTPUT_CROSS_EMBODIMENT_SPEC,
+            "input_observation_horizon": 1,
+            "input_observation_stride": 1,
             "output_prediction_horizon": 5,
             "frequency": 30,
             "algorithm_params": None,
@@ -3073,6 +3162,8 @@ class TestResolveAlgorithmNameAndSupportedDataTypes:
             "output_data_types": {},
             "input_cross_embodiment_description": INPUT_CROSS_EMBODIMENT_SPEC,
             "output_cross_embodiment_description": OUTPUT_CROSS_EMBODIMENT_SPEC,
+            "input_observation_horizon": 1,
+            "input_observation_stride": 1,
             "output_prediction_horizon": 5,
             "frequency": 30,
             "algorithm_params": None,
@@ -3106,6 +3197,8 @@ class TestResolveAlgorithmNameAndSupportedDataTypes:
             "output_data_types": {},
             "input_cross_embodiment_description": INPUT_CROSS_EMBODIMENT_SPEC,
             "output_cross_embodiment_description": OUTPUT_CROSS_EMBODIMENT_SPEC,
+            "input_observation_horizon": 1,
+            "input_observation_stride": 1,
             "output_prediction_horizon": 5,
             "frequency": 30,
             "algorithm_params": None,
@@ -3140,6 +3233,8 @@ class TestResolveAlgorithmNameAndSupportedDataTypes:
             "output_data_types": {},
             "input_cross_embodiment_description": INPUT_CROSS_EMBODIMENT_SPEC,
             "output_cross_embodiment_description": OUTPUT_CROSS_EMBODIMENT_SPEC,
+            "input_observation_horizon": 1,
+            "input_observation_stride": 1,
             "output_prediction_horizon": 5,
             "frequency": 30,
             "algorithm_params": None,
@@ -3195,6 +3290,8 @@ class TestMainErrorReporting:
             "output_data_types": {},
             "input_cross_embodiment_description": INPUT_CROSS_EMBODIMENT_SPEC,
             "output_cross_embodiment_description": OUTPUT_CROSS_EMBODIMENT_SPEC,
+            "input_observation_horizon": 1,
+            "input_observation_stride": 1,
             "output_prediction_horizon": 5,
             "frequency": 30,
             "algorithm_params": None,

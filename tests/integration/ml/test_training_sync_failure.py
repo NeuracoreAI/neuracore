@@ -92,6 +92,8 @@ SYNC_FAILURE_TIMEOUT_MINUTES = 30
 SYNC_FAILURE_CNNMLP_CONFIG = {
     "batch_size": "auto",
     "epochs": 1,
+    "input_observation_horizon": 1,
+    "input_observation_stride": 1,
     "output_prediction_horizon": 5,
 }
 

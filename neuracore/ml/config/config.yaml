@@ -23,6 +23,10 @@ algorithm_params: null
 # Core training parameters
 seed: 42
 epochs: 100
+input_observation_horizon: 1
+# Ticks between neighboring frames in the input observation window.
+# 1 keeps every tick.
+input_observation_stride: 1
 output_prediction_horizon: 100
 validation_split: 0.2
 # How many validation episodes to roll out and save. 0 disables rollout

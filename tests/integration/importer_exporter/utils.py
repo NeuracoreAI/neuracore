@@ -6,6 +6,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import time
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -16,6 +17,8 @@ import yaml
 
 import neuracore as nc
 from neuracore.core.config.get_current_org import get_current_org
+from neuracore.core.data.dataset import Dataset
+from neuracore.core.organizations import list_my_orgs
 from neuracore.core.robot import Robot, list_organization_robots
 from tests.integration.importer_exporter.conftest import (
     ROBOTS_REPO_COMMIT,
@@ -23,6 +26,9 @@ from tests.integration.importer_exporter.conftest import (
 )
 from tests.integration.platform.data_daemon.shared.test_case.build_test_case import (
     has_configured_org,
+)
+from tests.integration.platform.data_daemon.shared.test_infrastructure import (
+    delete_cloud_robot,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -372,3 +378,65 @@ def build_importer_command(
         "--no-validation-warnings",
         *extra_args,
     ]
+
+
+def select_org_id(org_name: str) -> str:
+    """Return the unique organization id matching ``org_name``."""
+    matches = [org for org in list_my_orgs() if org.name == org_name]
+    assert (
+        len(matches) == 1
+    ), f"Expected one organization named {org_name!r}, found {len(matches)}"
+    return matches[0].id
+
+
+def write_synthetic_urdf(joint_names: set[str], path: Path, *, robot_name: str) -> None:
+    """Write a throwaway serial-chain URDF so joints have a robot model.
+
+    This fixture's joints have no real kinematics or limits; a minimal
+    continuous-joint chain is enough for the importer to accept them.
+    """
+    links = ['  <link name="link_0"/>']
+    joints = []
+    for i, name in enumerate(sorted(joint_names)):
+        links.append(f'  <link name="link_{i + 1}"/>')
+        joints.append(
+            f'  <joint name="{name}" type="continuous">\n'
+            f'    <parent link="link_{i}"/>\n'
+            f'    <child link="link_{i + 1}"/>\n'
+            f'    <axis xyz="0 0 1"/>\n'
+            "  </joint>"
+        )
+    urdf = (
+        f'<robot name="{robot_name}">\n'
+        + "\n".join(links)
+        + "\n"
+        + "\n".join(joints)
+        + "\n</robot>\n"
+    )
+    path.write_text(urdf)
+
+
+def wait_for_recording_count(
+    dataset_name: str, expected_count: int, timeout_s: float = 300
+) -> Dataset:
+    """Wait until ``dataset_name`` contains ``expected_count`` recordings."""
+    deadline = time.monotonic() + timeout_s
+    dataset = Dataset.get_by_name(dataset_name)
+    uploaded_count = len(dataset)
+    while uploaded_count != expected_count and time.monotonic() < deadline:
+        time.sleep(2)
+        dataset = Dataset.get_by_name(dataset_name)
+        uploaded_count = len(dataset)
+    assert uploaded_count == expected_count, (
+        f"Expected {expected_count} uploaded recordings, "
+        f"found {uploaded_count} after {timeout_s:.0f}s"
+    )
+    return dataset
+
+
+def cleanup_imported_roundtrip(dataset_name: str, robot_name: str) -> None:
+    """Delete a round-trip output dataset and the robot created for it."""
+    target = Dataset.get_by_name(dataset_name, non_exist_ok=True)
+    if target is not None:
+        target.delete()
+    delete_cloud_robot(robot_name)

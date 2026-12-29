@@ -13,6 +13,7 @@ from neuracore_types import (
     BatchedNCData,
     CrossEmbodimentDescription,
     DataType,
+    EmbodimentDescription,
     NCDataStats,
     SynchronizedDatasetStatistics,
     SynchronizedPoint,
@@ -35,6 +36,7 @@ from neuracore.ml.datasets.pytorch_neuracore_dataset import (
 from neuracore.ml.preprocessing.base import PreprocessingConfiguration
 from neuracore.ml.utils.json_serialization import JsonValue, to_json_serializable
 from neuracore.ml.utils.memory_monitor import MemoryMonitor
+from neuracore.ml.utils.observation_history import observation_offsets
 from neuracore.ml.utils.preprocessing import apply_preprocessing_methods
 
 logger = logging.getLogger(__name__)
@@ -64,8 +66,10 @@ class PytorchSynchronizedDataset(PytorchNeuracoreDataset):
         output_cross_embodiment_description: CrossEmbodimentDescription,
         input_preprocessing_config: PreprocessingConfiguration,
         output_preprocessing_config: PreprocessingConfiguration,
+        input_observation_horizon: int,
         output_prediction_horizon: int,
         sample_cache: bool = True,
+        input_observation_stride: int = 1,
     ):
         """Initialize the dataset.
 
@@ -79,10 +83,19 @@ class PytorchSynchronizedDataset(PytorchNeuracoreDataset):
                 to input slots.
             output_preprocessing_config: Preprocessing configuration applied
                 to output slots.
+            input_observation_horizon: Number of past-and-current observation
+                frames in each input window, including the current timestep.
             output_prediction_horizon: Number of future timesteps to predict.
             sample_cache: Reuse fully built samples from an on-disk cache
                 across epochs and runs, rebuilding on a miss.
+            input_observation_stride: Ticks between neighboring input frames.
+                1 keeps every tick.
         """
+        if input_observation_stride < 1:
+            raise ValueError(
+                "input_observation_stride must be >= 1, "
+                f"got {input_observation_stride}"
+            )
         self._validate_cross_embodiment_specs(
             synchronized_dataset,
             input_cross_embodiment_description,
@@ -92,9 +105,11 @@ class PytorchSynchronizedDataset(PytorchNeuracoreDataset):
         super().__init__(
             input_cross_embodiment_description=input_cross_embodiment_description,
             output_cross_embodiment_description=output_cross_embodiment_description,
+            input_observation_horizon=input_observation_horizon,
             output_prediction_horizon=output_prediction_horizon,
             num_recordings=len(synchronized_dataset),
         )
+        self.input_observation_stride = int(input_observation_stride)
         self.synchronized_dataset = synchronized_dataset
 
         # Try cached stats first; fall back to server computation if missing/unreadable.
@@ -232,6 +247,8 @@ class PytorchSynchronizedDataset(PytorchNeuracoreDataset):
             output_cross_embodiment_description=(
                 self.output_cross_embodiment_description
             ),
+            input_observation_horizon=self.input_observation_horizon,
+            input_observation_stride=self.input_observation_stride,
             output_prediction_horizon=self.output_prediction_horizon,
             # Worker-side halves only; the dataset already discarded the rest.
             input_preprocessing_config=self.input_preprocessing_config,
@@ -386,6 +403,34 @@ class PytorchSynchronizedDataset(PytorchNeuracoreDataset):
 
         return aligned_output_sync_points
 
+    def _strided_input_sync_points(
+        self,
+        synced_recording: SynchronizedRecording,
+        timestep: int,
+        observation_horizon: int,
+        embodiment: EmbodimentDescription,
+    ) -> list[SynchronizedPoint]:
+        """Load input frames ``stride`` ticks apart, ending at ``timestep``.
+
+        Indexes before the episode repeat the first frame. Each selected
+        timestep is loaded once.
+        """
+        indices = [
+            max(0, timestep + offset)
+            for offset in observation_offsets(
+                observation_horizon, self.input_observation_stride
+            )
+        ]
+        loaded: dict[int, SynchronizedPoint] = {}
+        points: list[SynchronizedPoint] = []
+        for index in indices:
+            point = loaded.get(index)
+            if point is None:
+                point = synced_recording.get_sync_point(index, embodiment)
+                loaded[index] = point
+            points.append(point)
+        return points
+
     def load_sample(
         self, episode_idx: int, timestep: int | None = None
     ) -> TrainingSample:
@@ -414,8 +459,18 @@ class PytorchSynchronizedDataset(PytorchNeuracoreDataset):
             timestep = self._get_timestep(episode_length)
 
         robot_id = synced_recording.robot_id
-        input_sync_point = synced_recording.get_sync_point(
-            timestep, self.input_cross_embodiment_description[robot_id]
+        observation_horizon = self.input_observation_horizon
+        embodiment = self.input_cross_embodiment_description[robot_id]
+        if episode_length == 0:
+            raise ValueError(
+                f"No input sync points available at timestep {timestep} "
+                f"in recording '{getattr(synced_recording, 'name', 'recording')}'"
+            )
+        input_sync_points = self._strided_input_sync_points(
+            synced_recording,
+            timestep,
+            observation_horizon,
+            embodiment,
         )
         output_sync_points = synced_recording.get_sync_points(
             timestep,
@@ -440,15 +495,20 @@ class PytorchSynchronizedDataset(PytorchNeuracoreDataset):
                 )
 
                 if name is None:
-                    # Pad missing data with zeros.
+                    # This robot has no sensor in this slot. Pad the window.
                     batched_nc_data = batched_nc_data_class.sample(
-                        batch_size=1, time_steps=1
+                        batch_size=1, time_steps=observation_horizon
                     )
                 else:
                     # If the current robot has a name for this index, use it to
                     # get the data.
-                    nc_data = input_sync_point.data[data_type][name]
-                    batched_nc_data = batched_nc_data_class.from_nc_data(nc_data)
+                    observations = [
+                        sync_point.data[data_type][name]
+                        for sync_point in input_sync_points
+                    ]
+                    batched_nc_data = batched_nc_data_class.from_nc_data_list(
+                        observations
+                    )
                     input_mask_values[index] = 1.0
 
                 batched_nc_data = apply_preprocessing_methods(

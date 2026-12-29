@@ -454,6 +454,7 @@ class TestTrainingDatasetOverDoneTail:
                     _description(DataType.JOINT_POSITIONS)
                 )
             ),
+            input_observation_horizon=1,
             output_prediction_horizon=horizon,
             input_preprocessing_config=PreprocessingConfiguration(),
             output_preprocessing_config=PreprocessingConfiguration(),

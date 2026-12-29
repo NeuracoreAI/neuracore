@@ -10,6 +10,9 @@ The suite is split into two phases so CI runners are not held idle during traini
 Algorithm names, hyperparameters, and thresholds all live in algorithm_configs.yaml.
 To add or remove an algorithm, edit only that file.
 
+Each algorithm trains with input horizon 3 and stride 5. Open-loop eval records
+every env tick and predicts with that strided window.
+
 Running locally
 ---------------
     # Phase 1 — kick off training (job ID is printed in the log output)
@@ -31,6 +34,7 @@ from typing import cast
 import pytest
 import torch
 from neuracore_types import (
+    BatchedDoneData,
     BatchedJointData,
     DataType,
     JointData,
@@ -41,6 +45,7 @@ from neuracore_types.training.training import GPUType
 
 import neuracore as nc
 from neuracore.core.endpoint import Policy
+from neuracore.ml.utils.observation_history import ObservationHistory
 from tests.integration.ml.shared.training import (
     get_training_failure_context,
     wait_for_training,
@@ -49,6 +54,7 @@ from tests.integration.ml.shared.training import (
 THIS_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.append(os.path.join(THIS_DIR, "..", "..", "..", "examples"))
 # ruff: noqa: E402
+from common.base_env import Observation
 from common.transfer_cube import (
     BOX_POSE,
     BimanualViperXTask,
@@ -59,7 +65,15 @@ from common.transfer_cube import (
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-EPISODE_LENGTH: int = 400
+# Each rollout ends when the policy predicts done. A rollout that reaches
+# MAX_EPISODE_STEPS (the env's 20 s time limit) without predicting done counts
+# as a failure, so a policy that never stops cannot hang the run.
+DONE_THRESHOLD = 0.8
+MAX_EPISODE_STEPS: int = 1000
+DONE_NAME = "done"
+# The dataset does not log a done flag, so training synthesizes one: each
+# episode is extended by this many seconds of its last frame, labelled done.
+DONE_TAIL_S = 0.5
 NC_CAM_NAME = "rgb_angle"
 MJ_CAM_NAME = "angle"
 MAX_REWARD = 4.0
@@ -90,42 +104,92 @@ INPUT_EMBODIMENT_DESCRIPTION = {
     DataType.RGB_IMAGES: _indexed_names([NC_CAM_NAME]),
     DataType.JOINT_POSITIONS: _indexed_names(JOINT_NAMES),
 }
-OUTPUT_EMBODIMENT_DESCRIPTION = {
+# Training is asked for the joint targets only; it adds the synthesized DONE
+# output itself, because the dataset has no DONE stream to synchronize.
+TRAINING_OUTPUT_EMBODIMENT_DESCRIPTION = {
     DataType.JOINT_TARGET_POSITIONS: _indexed_names(BimanualViperXTask.ACTION_KEYS),
 }
+# The trained model outputs both, so the endpoint is deployed with DONE.
+OUTPUT_EMBODIMENT_DESCRIPTION = {
+    **TRAINING_OUTPUT_EMBODIMENT_DESCRIPTION,
+    DataType.DONE: _indexed_names([DONE_NAME]),
+}
+
+
+def _done_probability(predictions: dict) -> float:
+    """Return the predicted done probability for the current step."""
+    assert DataType.DONE in predictions, (
+        f"Expected {DataType.DONE.value} in the policy output, "
+        f"got: {[k.value for k in predictions]}"
+    )
+    done_data = cast(BatchedDoneData, predictions[DataType.DONE][DONE_NAME])
+    # (B, T, 1): first batch item, current step.
+    return float(done_data.done[0, 0, 0])
+
+
+def _sync_point_from_observation(obs: Observation) -> SynchronizedPoint:
+    """Build the policy observation for one env tick."""
+    return SynchronizedPoint(
+        data={
+            DataType.JOINT_POSITIONS: {
+                name: JointData(value=obs.qpos[name]) for name in JOINT_NAMES
+            },
+            DataType.RGB_IMAGES: {
+                NC_CAM_NAME: RGBCameraData(frame=obs.cameras[MJ_CAM_NAME].rgb),
+            },
+        },
+    )
 
 
 def eval_model(
     policy: Policy,
     env: TransferCubeTask,
     num_rollouts: int,
+    observation_horizon: int,
+    observation_stride: int,
 ) -> float:
+    """Roll out the policy and return the fraction of successful episodes.
+
+    Records every env tick in an ``ObservationHistory`` and predicts with
+    ``observation_horizon`` frames sampled ``observation_stride`` ticks apart,
+    ending at the current tick. Until the buffer is full, the oldest frame is
+    repeated. A prediction at a chunk boundary can see frames from inside the
+    previous chunk. Episodes do not share frames.
+
+    Args:
+        policy: Deployed policy. Its observation horizon must match
+            ``observation_horizon``.
+        env: Transfer Cube environment.
+        num_rollouts: Number of episodes to run.
+        observation_horizon: Frames passed to each predict.
+        observation_stride: Env ticks between neighboring frames.
+
+    Returns:
+        The success rate.
+    """
     success = 0
     for episode_idx in range(num_rollouts):
         logger.info(f"Starting rollout {episode_idx + 1} / {num_rollouts}")
         BOX_POSE[0] = env.sample_box_pose()
         obs = env.reset()
+        history = ObservationHistory(observation_horizon, observation_stride)
         episode_max = 0
-        horizon = 1
+        action_horizon = 1
         actions = []
-        for i in range(EPISODE_LENGTH):
-            idx_in_horizon = i % horizon
+        predicted_done = False
+        for i in range(MAX_EPISODE_STEPS):
+            history.append(_sync_point_from_observation(obs))
+            idx_in_horizon = i % action_horizon
             if idx_in_horizon == 0:
-                obs = env.get_observation()
-                sync_point = SynchronizedPoint(
-                    data={
-                        DataType.JOINT_POSITIONS: {
-                            name: JointData(value=obs.qpos[name])
-                            for name in JOINT_NAMES
-                        },
-                        DataType.RGB_IMAGES: {
-                            NC_CAM_NAME: RGBCameraData(
-                                frame=obs.cameras[MJ_CAM_NAME].rgb
-                            ),
-                        },
-                    },
-                )
-                predictions = policy.predict(sync_point=sync_point, timeout=10)
+                predictions = policy.predict(sync_points=history.window(), timeout=10)
+                done_prob = _done_probability(predictions)
+                if done_prob >= DONE_THRESHOLD:
+                    logger.info(
+                        f"Rollout {episode_idx + 1} predicted done at step {i} "
+                        f"(p={done_prob:.3f})"
+                    )
+                    predicted_done = True
+                    break
                 joint_target_positions = cast(
                     dict[str, BatchedJointData],
                     predictions[DataType.JOINT_TARGET_POSITIONS],
@@ -158,14 +222,18 @@ def eval_model(
                     .numpy()
                 )
                 actions = batched_actions[0]
-                horizon = len(actions)
+                action_horizon = len(actions)
 
             a = actions[idx_in_horizon]
-            # To save on rendering time during action sequences,
-            # we do an explicit get_observation() every prediction step
-            obs, reward, done = env.step(a, no_obs=True)
+            obs, reward, _done = env.step(a)
             episode_max = max(episode_max, reward)
 
+        if not predicted_done:
+            logger.info(
+                f"Rollout {episode_idx + 1} reached {MAX_EPISODE_STEPS} steps without "
+                "predicting done; counted as a failure"
+            )
+            continue
         if episode_max >= MAX_REWARD:
             success += 1
 
@@ -198,10 +266,13 @@ class TestAlgorithmPerformance:
             frequency=FREQUENCY,
             algorithm_name=algorithm_name,
             dataset_name=DATASET_NAME,
-            algorithm_config=algorithm_config_entry["algorithm_config"],
+            algorithm_config={
+                **algorithm_config_entry["algorithm_config"],
+                "synthesize_done_tail_s": DONE_TAIL_S,
+            },
             input_cross_embodiment_description={robot_id: INPUT_EMBODIMENT_DESCRIPTION},
             output_cross_embodiment_description={
-                robot_id: OUTPUT_EMBODIMENT_DESCRIPTION
+                robot_id: TRAINING_OUTPUT_EMBODIMENT_DESCRIPTION
             },
         )
         training_job_id = job_data["id"]
@@ -278,10 +349,15 @@ class TestAlgorithmPerformance:
 
             policy = nc.policy_remote_server(endpoint_name)
             env = make_sim_env(seed=42)
+            algorithm_config = algorithm_config_entry["algorithm_config"]
+            observation_horizon = int(algorithm_config["input_observation_horizon"])
+            observation_stride = int(algorithm_config["input_observation_stride"])
             success_rate = eval_model(
                 policy=policy,
                 env=env,
                 num_rollouts=NUM_ROLLOUTS,
+                observation_horizon=observation_horizon,
+                observation_stride=observation_stride,
             )
             policy.disconnect()
         except Exception:

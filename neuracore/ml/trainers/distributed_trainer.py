@@ -3,6 +3,7 @@
 import logging
 import os
 import time
+from dataclasses import replace
 from functools import partial
 from pathlib import Path
 from typing import cast
@@ -29,6 +30,7 @@ from neuracore.ml.trainers.metric_accumulator import MetricAccumulator
 from neuracore.ml.utils.device_utils import get_default_device
 from neuracore.ml.utils.memory_monitor import MemoryMonitor, OutOfMemoryError
 from neuracore.ml.utils.preprocessing import apply_device_preprocessing
+from neuracore.ml.utils.step_timer import StepTimer
 from neuracore.ml.utils.training_storage_handler import TrainingStorageHandler
 from neuracore.ml.utils.validation_rollouts import (
     rollout_root_dir,
@@ -67,10 +69,22 @@ class NestedModule(nn.Module):
     def forward(self, batch: BatchedTrainingSamples) -> BatchedTrainingOutputs:
         """Forward pass for the nested module.
 
+        Metrics are detached. DDP finds the parameters a step used by searching
+        back from every tensor this returns, so a metric that still carried a
+        graph could mark a parameter as used when no gradient reaches it from
+        the loss. Metrics are only logged, so they never need a gradient.
+
         Args:
             batch: A batch of training samples
         """
-        return self.neuracore_model.training_step(batch)
+        outputs = self.neuracore_model.training_step(batch)
+        return replace(
+            outputs,
+            metrics={
+                name: value.detach() if isinstance(value, torch.Tensor) else value
+                for name, value in outputs.metrics.items()
+            },
+        )
 
 
 class DistributedTrainer:
@@ -103,6 +117,7 @@ class DistributedTrainer:
         rank: int = 0,
         world_size: int = 1,
         device: torch.device | None = None,
+        find_unused_parameters: bool = False,
     ):
         """Initialize the distributed trainer.
 
@@ -138,6 +153,11 @@ class DistributedTrainer:
             rank: Rank of this process
             world_size: Total number of processes/GPUs
             device: Optional device to use for training
+            find_unused_parameters: Whether multi-GPU training searches the
+                autograd graph on every step for parameters that got no
+                gradient. Needed when the model has trainable parameters the
+                loss does not reach, otherwise DDP fails; slower, so off by
+                default. Ignored on a single GPU.
 
         """
         if keep_last_n_checkpoints <= 0:
@@ -159,8 +179,15 @@ class DistributedTrainer:
 
         if torch.cuda.is_available() and world_size > 1:
             self.model = NestedModule(self.model).to(self.device)
+            if find_unused_parameters:
+                logger.info(
+                    "Searching for unused parameters on every step "
+                    "(find_unused_parameters=True). Training is slower."
+                )
             self.model = DDP(
-                self.model, device_ids=[rank], find_unused_parameters=False
+                self.model,
+                device_ids=[rank],
+                find_unused_parameters=find_unused_parameters,
             )
 
         self.train_loader = train_loader
@@ -242,7 +269,19 @@ class DistributedTrainer:
         for optimizer in self.optimizers:
             optimizer.zero_grad()
 
+        data_wait_s = compute_s = 0.0
+        batch_requested_at = time.monotonic()
         for batch_idx, batch in enumerate(pbar):
+            batch_received_at = time.monotonic()
+            data_wait_s += batch_received_at - batch_requested_at
+            if batch_idx == 0:
+                # Includes starting the DataLoader workers.
+                logger.info(
+                    "[timing] rank%s/epoch%s/train_loop: first_batch_wait=%.2fs",
+                    self.rank,
+                    epoch,
+                    batch_received_at - batch_requested_at,
+                )
             if batch_idx % CHECK_MEMORY_INTERVAL == 0:
                 memory_monitor.check_memory()
 
@@ -318,6 +357,19 @@ class DistributedTrainer:
                 optimizer.zero_grad()
 
             del batch, batch_output, loss
+            batch_requested_at = time.monotonic()
+            compute_s += batch_requested_at - batch_received_at
+
+        # No CUDA sync, so async GPU work can land in the next batch's data wait.
+        logger.info(
+            "[timing] rank%s/epoch%s/train_loop: data_wait=%.2fs compute=%.2fs "
+            "batches=%s",
+            self.rank,
+            epoch,
+            data_wait_s,
+            compute_s,
+            len(self.train_loader),
+        )
 
         avg_epoch_losses, avg_epoch_metrics = accumulator.averages()
         self._log_scalars(avg_epoch_losses, epoch, prefix="train/epoch/loss")
@@ -445,6 +497,7 @@ class DistributedTrainer:
         # A resumed run saves the input points again. Same seed, same points.
         self._input_points_saved = False
 
+        run_timer = StepTimer(f"rank{self.rank}/train")
         try:
             start_epoch = max(start_epoch, 1)
             if self._run_rollout_validation:
@@ -457,8 +510,10 @@ class DistributedTrainer:
                         exc_info=True,
                     )
                     self._run_rollout_validation = False
+            run_timer.lap("rollout_setup")
 
             for epoch in range(start_epoch, self.num_epochs + 1):
+                epoch_timer = StepTimer(f"rank{self.rank}/epoch{epoch}")
                 # Set epoch for distributed sampler to
                 # ensure different shuffling each epoch
                 if isinstance(self.train_loader.sampler, DistributedSampler):
@@ -475,6 +530,7 @@ class DistributedTrainer:
                 epoch_t0 = time.perf_counter()
                 train_loss_metrics = self.train_epoch(epoch)
                 train_elapsed = time.perf_counter() - epoch_t0
+                epoch_timer.lap("train")
 
                 # Save checkpoint and artifacts periodically (only from rank 0)
                 checkpoint_saved = False
@@ -493,15 +549,18 @@ class DistributedTrainer:
                         time.perf_counter() - save_t0,
                         SECONDS_PER_EPOCH_EMA_ALPHA,
                     )
+                    epoch_timer.lap("checkpoint_and_artifacts")
 
                 validate_t0 = time.perf_counter()
                 with torch.no_grad():
                     self.validate(epoch)
+                    epoch_timer.lap("validate")
                     if (
                         self._run_rollout_validation
                         and epoch % self.validation_rollout_frequency == 0
                     ):
                         self._save_validation_rollouts(epoch)
+                        epoch_timer.lap("rollouts")
 
                 train_val_seconds = train_elapsed + (time.perf_counter() - validate_t0)
 
@@ -526,6 +585,8 @@ class DistributedTrainer:
                     # Flush logger to ensure data is written
                     if hasattr(self.training_logger, "flush"):
                         self.training_logger.flush()
+                epoch_timer.lap("progress_update")
+                epoch_timer.total()
 
         except OutOfMemoryError:
             logger.error(
@@ -538,6 +599,7 @@ class DistributedTrainer:
             logger.error("Error during training.", exc_info=True)
             raise
         finally:
+            run_timer.lap("epochs")
             if self.rank == 0:
                 # Checkpoint/artifact uploads run in the background (see
                 # TrainingStorageHandler); block here until they've all
@@ -545,10 +607,13 @@ class DistributedTrainer:
                 # VM/container be torn down — while the final checkpoint is
                 # still mid-upload.
                 self.storage_handler.wait_for_rollout_saves()
+                run_timer.lap("wait_rollout_saves")
                 self.storage_handler.wait_for_pending_uploads()
+                run_timer.lap("wait_pending_uploads")
                 # Progress updates are also sent off-thread, so flush the last
                 # one rather than letting it die with the worker.
                 self.storage_handler.wait_for_pending_progress_updates()
+                run_timer.lap("wait_progress_updates")
                 # Close the logger
                 self.training_logger.close()
 

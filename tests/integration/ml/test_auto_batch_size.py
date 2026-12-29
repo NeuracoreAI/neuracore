@@ -176,11 +176,15 @@ def build_algorithm_config(algorithm_config_entry: dict) -> dict:
         "batch_size": "auto",
         "epochs": 1,
     }
-    output_prediction_horizon = algorithm_config_entry["algorithm_config"].get(
-        "output_prediction_horizon"
-    )
-    if output_prediction_horizon is not None:
-        algorithm_config["output_prediction_horizon"] = output_prediction_horizon
+    source_config = algorithm_config_entry["algorithm_config"]
+    for key in (
+        "input_observation_horizon",
+        "input_observation_stride",
+        "output_prediction_horizon",
+    ):
+        value = source_config.get(key)
+        if value is not None:
+            algorithm_config[key] = value
     return algorithm_config
 
 

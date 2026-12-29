@@ -2,7 +2,7 @@
 
 import re
 from typing import cast
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import numpy as np
 import pytest
@@ -14,7 +14,7 @@ from neuracore_types.training.training import GPUType
 
 import neuracore as nc
 from neuracore.core.const import API_URL
-from neuracore.core.endpoint import EndpointError, Policy
+from neuracore.core.endpoint import EndpointError, Policy, ServerPolicy
 from neuracore.core.utils.image_string_encoder import ImageStringEncoder
 from tests.unit.conftest import TEST_API_KEY
 from tests.unit.ml.conftest import (
@@ -99,6 +99,12 @@ def _assert_deployed_embodiments_from_job_metadata(request_body: dict) -> None:
 
 def _local_server_url(port: int) -> str:
     return f"http://127.0.0.1:{port}"
+
+
+def _last_predict_sync_points(mock_auth_requests) -> list[dict]:
+    body = mock_auth_requests.request_history[-1].json()
+    assert isinstance(body, list) and body
+    return body
 
 
 def _mock_local_server_http(
@@ -301,9 +307,10 @@ def test_remote_endpoint_filters_sync_point_from_endpoint_input_description(
 
     endpoint.predict()
 
-    request_body = mock_auth_requests.request_history[-1].json()
-    assert set(request_body["data"]) == {"JOINT_POSITIONS"}
-    assert set(request_body["data"]["JOINT_POSITIONS"]) == {
+    request_body = _last_predict_sync_points(mock_auth_requests)
+    assert len(request_body) == 1
+    assert set(request_body[0]["data"]) == {"JOINT_POSITIONS"}
+    assert set(request_body[0]["data"]["JOINT_POSITIONS"]) == {
         "joint1",
         "joint2",
         "joint3",
@@ -571,9 +578,10 @@ def test_local_endpoint_filters_sync_point_from_input_description(
     _log_default_inputs()
     local_endpoint.predict()
 
-    request_body = mock_auth_requests.request_history[-1].json()
-    assert set(request_body["data"]) == {"JOINT_POSITIONS"}
-    assert set(request_body["data"]["JOINT_POSITIONS"]) == {
+    request_body = _last_predict_sync_points(mock_auth_requests)
+    assert len(request_body) == 1
+    assert set(request_body[0]["data"]) == {"JOINT_POSITIONS"}
+    assert set(request_body[0]["data"]["JOINT_POSITIONS"]) == {
         "joint1",
         "joint2",
         "joint3",
@@ -1017,23 +1025,259 @@ def test_remote_endpoint_sends_remote_node_data_in_predict_request(
 
     _assert_joint_prediction_matches_expected(endpoint.predict())
 
-    request_body = mock_auth_requests.request_history[-1].json()
-    assert set(request_body["data"]) == {
+    request_body = _last_predict_sync_points(mock_auth_requests)
+    assert len(request_body) == 1
+    point = request_body[0]
+    assert set(point["data"]) == {
         "JOINT_POSITIONS",
         "RGB_IMAGES",
         "PARALLEL_GRIPPER_OPEN_AMOUNTS",
     }
-    assert set(request_body["data"]["JOINT_POSITIONS"]) == {
+    assert set(point["data"]["JOINT_POSITIONS"]) == {
         "joint1",
         "joint2",
         "joint3",
     }
-    assert set(request_body["data"]["PARALLEL_GRIPPER_OPEN_AMOUNTS"]) == set(
+    assert set(point["data"]["PARALLEL_GRIPPER_OPEN_AMOUNTS"]) == set(
         REMOTE_GRIPPER_NAMES
     )
     # Frames are transmitted as PNG data URIs, not raw arrays.
-    encoded_frame = request_body["data"]["RGB_IMAGES"][REMOTE_CAMERA_NAME]["frame"]
+    encoded_frame = point["data"]["RGB_IMAGES"][REMOTE_CAMERA_NAME]["frame"]
     assert encoded_frame.startswith("data:image/png;base64,")
     np.testing.assert_array_equal(
         ImageStringEncoder.decode_image(encoded_frame), REMOTE_FRAME
     )
+
+
+def _joint_sync_point(timestamp: float, value: float = 0.0) -> SynchronizedPoint:
+    from neuracore_types import JointData
+
+    return SynchronizedPoint(
+        timestamp=timestamp,
+        data={
+            DataType.JOINT_POSITIONS: {
+                "joint1": JointData(timestamp=timestamp, value=value),
+            }
+        },
+    )
+
+
+def test_remote_endpoint_posts_a_json_array_when_horizon_is_greater_than_one(
+    temp_config_dir, mock_auth_requests, reset_neuracore, mocked_org_id
+):
+    nc.login(TEST_API_KEY)
+    endpoint = _connect_test_remote_endpoint(mock_auth_requests, mocked_org_id)
+    mock_auth_requests.get(
+        f"{API_URL}/org/{mocked_org_id}/models/endpoints/test_endpoint_id/model_info",
+        json={"input_observation_horizon": 3, "frequency": 10.0},
+        status_code=200,
+    )
+    mock_auth_requests.post(
+        f"{API_URL}/org/{mocked_org_id}/models/endpoints/test_endpoint_id/predict",
+        json=FAKE_PREDICTED_DATA_JSON,
+        status_code=200,
+    )
+    points = [_joint_sync_point(0.1 * index) for index in range(3)]
+
+    endpoint.predict(sync_points=points)
+
+    request_body = _last_predict_sync_points(mock_auth_requests)
+    assert len(request_body) == 3
+
+
+def test_remote_endpoint_errors_on_single_point_when_horizon_requires_list(
+    temp_config_dir, mock_auth_requests, reset_neuracore, mocked_org_id
+):
+    nc.login(TEST_API_KEY)
+    endpoint = _connect_test_remote_endpoint(mock_auth_requests, mocked_org_id)
+    mock_auth_requests.get(
+        f"{API_URL}/org/{mocked_org_id}/models/endpoints/test_endpoint_id/model_info",
+        json={"input_observation_horizon": 3, "frequency": 10.0},
+        status_code=200,
+    )
+    mock_auth_requests.post(
+        f"{API_URL}/org/{mocked_org_id}/models/endpoints/test_endpoint_id/predict",
+        json=FAKE_PREDICTED_DATA_JSON,
+        status_code=200,
+    )
+
+    with pytest.raises(ValueError, match="input_observation_horizon"):
+        endpoint.predict(sync_point=_joint_sync_point(0.0))
+    posted = [
+        request
+        for request in mock_auth_requests.request_history
+        if request.method == "POST" and request.url.rstrip("/").endswith("/predict")
+    ]
+    assert posted == []
+
+
+def test_remote_endpoint_cache_observation_history_posts_assembled_window(
+    temp_config_dir, mock_auth_requests, reset_neuracore, mocked_org_id
+):
+    nc.login(TEST_API_KEY)
+    mock_auth_requests.get(
+        f"{API_URL}/org/{mocked_org_id}/models/endpoints",
+        json=[{"id": "test_endpoint_id", "name": "test_endpoint", "status": "active"}],
+        status_code=200,
+    )
+    endpoint = nc.policy_remote_server("test_endpoint", cache_observation_history=True)
+    mock_auth_requests.get(
+        f"{API_URL}/org/{mocked_org_id}/models/endpoints/test_endpoint_id/model_info",
+        json={"input_observation_horizon": 3, "frequency": 10.0},
+        status_code=200,
+    )
+    mock_auth_requests.post(
+        f"{API_URL}/org/{mocked_org_id}/models/endpoints/test_endpoint_id/predict",
+        json=FAKE_PREDICTED_DATA_JSON,
+        status_code=200,
+    )
+
+    endpoint.predict(sync_point=_joint_sync_point(0.0, 1.0))
+    request_body = _last_predict_sync_points(mock_auth_requests)
+    assert len(request_body) == 3
+    assert all(point["timestamp"] == 0.0 for point in request_body)
+
+
+def test_remote_clients_share_horizon_and_keep_separate_histories(
+    temp_config_dir, mock_auth_requests, reset_neuracore, mocked_org_id
+):
+    nc.login(TEST_API_KEY)
+    mock_auth_requests.get(
+        f"{API_URL}/org/{mocked_org_id}/models/endpoints",
+        json=[{"id": "test_endpoint_id", "name": "test_endpoint", "status": "active"}],
+        status_code=200,
+    )
+    mock_auth_requests.get(
+        f"{API_URL}/org/{mocked_org_id}/models/endpoints/test_endpoint_id/model_info",
+        json={"input_observation_horizon": 3, "frequency": 10.0},
+        status_code=200,
+    )
+    mock_auth_requests.post(
+        f"{API_URL}/org/{mocked_org_id}/models/endpoints/test_endpoint_id/predict",
+        json=FAKE_PREDICTED_DATA_JSON,
+        status_code=200,
+    )
+    client_a = nc.policy_remote_server("test_endpoint", cache_observation_history=True)
+    client_b = nc.policy_remote_server("test_endpoint", cache_observation_history=True)
+
+    client_a.predict(sync_point=_joint_sync_point(0.0, 1.0))
+    client_b.predict(sync_point=_joint_sync_point(1.0, 2.0))
+
+    assert client_a._input_observation_horizon == 3
+    assert client_b._input_observation_horizon == 3
+    assert client_a._observation_history is not client_b._observation_history
+    assert all(
+        point.timestamp == 0.0 for point in client_a._observation_history.window()
+    )
+    assert all(
+        point.timestamp == 1.0 for point in client_b._observation_history.window()
+    )
+    model_info_gets = [
+        request
+        for request in mock_auth_requests.request_history
+        if request.method == "GET" and request.url.rstrip("/").endswith("/model_info")
+    ]
+    assert len(model_info_gets) == 2
+
+
+def test_policy_remote_server_connects_by_url_without_cloud_lookup(
+    mock_auth_requests, reset_neuracore
+):
+    base_url = "http://192.168.1.10:8080"
+    mock_auth_requests.get(
+        f"{base_url}/model_info",
+        json={"input_observation_horizon": 3, "frequency": 10.0},
+        status_code=200,
+    )
+    mock_auth_requests.post(
+        f"{base_url}/predict",
+        json=FAKE_PREDICTED_DATA_JSON,
+        status_code=200,
+    )
+    client_a = nc.policy_remote_server(
+        base_url=base_url + "/", cache_observation_history=True
+    )
+    client_b = nc.policy_remote_server(
+        base_url=base_url, cache_observation_history=True
+    )
+    assert client_a._base_url == base_url
+    assert client_b._base_url == base_url
+
+    client_a.predict(sync_point=_joint_sync_point(0.0, 1.0))
+    request_body = _last_predict_sync_points(mock_auth_requests)
+    assert len(request_body) == 3
+    assert all(point["timestamp"] == 0.0 for point in request_body)
+
+    client_b.predict(sync_point=_joint_sync_point(1.0, 2.0))
+
+    assert client_a._input_observation_horizon == 3
+    assert client_b._input_observation_horizon == 3
+    assert client_a._observation_history is not client_b._observation_history
+    assert all(
+        point.timestamp == 0.0 for point in client_a._observation_history.window()
+    )
+    assert all(
+        point.timestamp == 1.0 for point in client_b._observation_history.window()
+    )
+    model_info_gets = [
+        request
+        for request in mock_auth_requests.request_history
+        if request.method == "GET" and request.url.rstrip("/").endswith("/model_info")
+    ]
+    endpoint_lists = [
+        request
+        for request in mock_auth_requests.request_history
+        if request.url.rstrip("/").endswith("/models/endpoints")
+    ]
+    assert len(model_info_gets) == 2
+    assert endpoint_lists == []
+
+
+def _model_info_response(
+    status_code: int, payload: bytes | None = None
+) -> requests.Response:
+    """Build a model_info HTTP response for a direct ServerPolicy test."""
+    response = requests.Response()
+    response.status_code = status_code
+    response.url = "http://endpoint.test/model_info"
+    response.reason = "status"
+    if payload is not None:
+        response._content = payload
+        response.headers["Content-Type"] = "application/json"
+    return response
+
+
+@patch("neuracore.core.endpoint.thread_local_session")
+def test_model_info_outage_is_retried_and_a_missing_route_is_cached(mock_session):
+    """Only a 404 is remembered as one observation. A 5xx is tried again."""
+    session = MagicMock()
+    mock_session.return_value = session
+    session.get.side_effect = [
+        _model_info_response(500),
+        _model_info_response(
+            200,
+            b'{"input_observation_horizon": 3, "input_observation_stride": 2}',
+        ),
+    ]
+    policy = ServerPolicy(base_url="http://endpoint.test", include_remote=False)
+
+    policy._ensure_observation_horizon()
+    assert policy._horizon_loaded is False
+
+    policy._ensure_observation_horizon()
+    assert policy._horizon_loaded is True
+    assert policy._input_observation_horizon == 3
+    assert policy._input_observation_stride == 2
+    assert session.get.call_count == 2
+
+    policy._ensure_observation_horizon()
+    assert session.get.call_count == 2
+
+    missing = ServerPolicy(base_url="http://endpoint.test", include_remote=False)
+    session.get.side_effect = [_model_info_response(404)]
+    session.get.reset_mock()
+    missing._ensure_observation_horizon()
+    assert missing._horizon_loaded is True
+    assert missing._input_observation_horizon == 1
+    missing._ensure_observation_horizon()
+    assert session.get.call_count == 1
