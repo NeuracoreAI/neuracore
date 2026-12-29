@@ -290,7 +290,33 @@ class PaliGemmaWithExpertModel(nn.Module):
         self.paligemma = PaliGemmaForConditionalGeneration(config=paligemma_config)
         self.gemma_expert = GemmaForCausalLM(config=action_expert_config_gemma)
         self.gemma_expert.model.embed_tokens = None
+        self._freeze_parameters_without_gradient()
         self.to_bfloat16_for_selected_params(precision)
+
+    def _freeze_parameters_without_gradient(self) -> None:
+        """Freeze the parameters that no output of the policy depends on.
+
+        Actions come only from the expert's hidden states. The expert reads the
+        VLM's keys and values at every layer, but nothing reads the VLM's own
+        hidden states after its last attention, so the rest of that last layer
+        (attention output projection, post-attention norm and MLP) and the
+        final norm never receive a gradient. Neither does the expert's
+        ``lm_head``, as the expert never predicts tokens.
+
+        Multi-GPU training with DistributedDataParallel fails on trainable
+        parameters that receive no gradient, so these are frozen. The weights
+        are kept, so checkpoints still load.
+        """
+        language_model = self.paligemma.language_model
+        last_layer = language_model.layers[-1]
+        for module in (
+            last_layer.self_attn.o_proj,
+            last_layer.post_attention_layernorm,
+            last_layer.mlp,
+            language_model.norm,
+            self.gemma_expert.lm_head,
+        ):
+            module.requires_grad_(False)
 
     def to_bfloat16_for_selected_params(
         self, precision: Literal["bfloat16", "float32"] = "bfloat16"
