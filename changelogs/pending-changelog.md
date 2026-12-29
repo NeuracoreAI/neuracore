@@ -12,3 +12,5 @@ Example: "This release adds support for multi-GPU training and improves streamin
 <!-- Append your summary here -->
 
 ACT and CNNMLP now default `done_use_proprio` to true, so their done head also reads the current joint positions and gripper opening, not only the images. A model with images as its only input must set `done_use_proprio: false`. Diffusion Policy, Pi0, Pi05 and GR00T keep the default of false.
+
+Algorithm validation now lists the trainable parameters that receive no gradient from the loss, logs them as a warning, and reports them to the backend. They do not fail validation. Multi-GPU training of a custom algorithm then turns on DDP's `find_unused_parameters` only when validation found some; otherwise it keeps the faster default. Before, a custom algorithm with an unused trainable parameter passed validation and then failed multi-GPU training. Algorithms validated before this release count as having none, so they keep today's behaviour until they are re-uploaded. Built-in algorithms are unchanged. `DistributedTrainer` takes a new `find_unused_parameters` argument (default `False`), and under DDP it now detaches the metrics a training step returns.
