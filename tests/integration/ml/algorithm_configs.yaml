@@ -5,8 +5,8 @@ algorithms:
     algorithm_config:
       batch_size: 64
       epochs: 50
-      input_observation_horizon: 1
-      input_observation_stride: 1
+      input_observation_horizon: 3
+      input_observation_stride: 5
       output_prediction_horizon: 100
       lr: 1.4e-4
       lr_backbone: 1.4e-5
@@ -15,10 +15,10 @@ algorithms:
     # 0 until the done head predicts done in the simulator, then 0.5.
     min_success_rate: 0.0
     algorithm_config:
-      batch_size: 64
+      batch_size: 32
       epochs: 50
-      input_observation_horizon: 1
-      input_observation_stride: 1
+      input_observation_horizon: 3
+      input_observation_stride: 5
       output_prediction_horizon: 100
       lr: 1.4e-4
       lr_backbone: 1.4e-5
@@ -28,8 +28,8 @@ algorithms:
     algorithm_config:
       batch_size: 64
       epochs: 40
-      input_observation_horizon: 1
-      input_observation_stride: 1
+      input_observation_horizon: 3
+      input_observation_stride: 5
       output_prediction_horizon: 64
       lr: 2.0e-4
       lr_backbone: 2.0e-4
@@ -39,8 +39,8 @@ algorithms:
     algorithm_config:
       batch_size: 2
       epochs: 1
-      input_observation_horizon: 1
-      input_observation_stride: 1
+      input_observation_horizon: 3
+      input_observation_stride: 5
       output_prediction_horizon: 64
       optimizer_lr: 2.0e-4
       paligemma_variant: gemma_tiny
@@ -57,8 +57,8 @@ algorithms:
     algorithm_config:
       batch_size: 2
       epochs: 1
-      input_observation_horizon: 1
-      input_observation_stride: 1
+      input_observation_horizon: 3
+      input_observation_stride: 5
       output_prediction_horizon: 64
       optimizer_lr: 2.0e-4
       paligemma_variant: gemma_tiny
@@ -76,8 +76,8 @@ algorithms:
     algorithm_config:
       batch_size: 2
       epochs: 1
-      input_observation_horizon: 1
-      input_observation_stride: 1
+      input_observation_horizon: 3
+      input_observation_stride: 5
       output_prediction_horizon: 64
       lr: 1.0e-4
       use_pretrained_weights: false
