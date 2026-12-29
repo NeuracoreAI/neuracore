@@ -2395,7 +2395,9 @@ class TestRunTraining:
             )
 
         mock_autotuner_instance = MagicMock()
-        mock_autotuner_instance.find_optimal_batch_size.return_value = 4
+        mock_autotuner_instance.estimate_optimal_batch_size.return_value = 4
+        mock_autotuner_instance.chosen_peak_reserved_bytes = 0
+        mock_autotuner_instance.chosen_total_bytes = 0
 
         with (
             patch("torch.cuda.is_available", return_value=True),
@@ -2407,6 +2409,10 @@ class TestRunTraining:
             patch(
                 "neuracore.ml.trainers.batch_autotuner.split_train_val_datasets",
                 side_effect=fake_split_autotune,
+            ),
+            patch(
+                "neuracore.ml.trainers.batch_autotuner._gpu_cache_identity",
+                return_value=None,
             ),
             patch(
                 "neuracore.ml.trainers.batch_autotuner.BatchSizeAutotuner",

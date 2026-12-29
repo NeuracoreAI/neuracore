@@ -1,5 +1,11 @@
 cases:
   - algorithm: CNNMLP
     gpu_type: NVIDIA_TESLA_T4
+    num_gpus: 1
+    replay_fixed_batch: true
   - algorithm: ACT
     gpu_type: NVIDIA_TESLA_V100
+    num_gpus: 1
+  - algorithm: ACT
+    gpu_type: NVIDIA_TESLA_V100
+    num_gpus: 2

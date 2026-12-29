@@ -3,6 +3,7 @@
 import functools
 import logging
 import pickle
+import queue
 from unittest.mock import MagicMock, Mock, patch
 
 import pytest
@@ -16,14 +17,19 @@ from neuracore.ml.datasets.pytorch_synchronized_dataset import (
 )
 from neuracore.ml.trainers.batch_autotuner import (
     _WORKER_RESULT_FAILURE,
+    MEMORY_TARGET,
     BatchProbeResult,
     BatchSizeAutotuner,
     BatchSizeValidator,
+    ProbeSession,
     _BatchSizeEstimationError,
-    _estimate_max_batch_size,
+    _calibration_pair,
     _fits_within_budget,
+    _memory_budget_bytes,
+    _predict_batch_size,
     _probe_batch_size,
-    _run_batch_size_probe_worker,
+    _probe_session_worker,
+    _resolve_batch_size_under_ddp,
     find_optimal_batch_size,
     is_valid_batch_size,
 )
@@ -119,6 +125,10 @@ def test_find_optimal_batch_size_passes_default_min_max_to_batch_size_autotuner(
             side_effect=fake_split_train_val,
         ),
         patch(
+            "neuracore.ml.trainers.batch_autotuner._gpu_cache_identity",
+            return_value=None,
+        ),
+        patch(
             "neuracore.ml.trainers.batch_autotuner.BatchSizeAutotuner",
             return_value=mock_autotuner_instance,
         ) as mock_autotuner_cls,
@@ -176,6 +186,10 @@ def test_find_optimal_batch_size_default_max_allows():
             side_effect=fake_split_train_val,
         ),
         patch(
+            "neuracore.ml.trainers.batch_autotuner._gpu_cache_identity",
+            return_value=None,
+        ),
+        patch(
             "neuracore.ml.trainers.batch_autotuner.BatchSizeAutotuner",
             return_value=mock_autotuner_instance,
         ) as mock_autotuner_cls,
@@ -200,11 +214,14 @@ def test_batch_size_validator_test_batch_size_success():
             num_iterations=2,
         )
 
-    with patch.object(
-        BatchSizeValidator,
-        "_run_in_subprocess",
-        return_value=BatchProbeResult(fitted=True),
-    ) as mock_run:
+    expected = BatchProbeResult(
+        fitted=True, peak_reserved_bytes=1, total_bytes=100, budget_bytes=95
+    )
+    with (
+        patch.object(ProbeSession, "probe", return_value=expected) as mock_run,
+        patch.object(ProbeSession, "start"),
+        patch.object(ProbeSession, "close"),
+    ):
         result = validator.test_batch_size(batch_size=4)
 
     assert result is True
@@ -225,11 +242,13 @@ def test_batch_size_validator_test_batch_size_returns_false_on_subprocess_failur
             num_iterations=2,
         )
 
-    with patch.object(
-        BatchSizeValidator,
-        "_run_in_subprocess",
-        return_value=BatchProbeResult(fitted=False),
-    ) as mock_run:
+    with (
+        patch.object(
+            ProbeSession, "probe", return_value=BatchProbeResult(fitted=False)
+        ) as mock_run,
+        patch.object(ProbeSession, "start"),
+        patch.object(ProbeSession, "close"),
+    ):
         result = validator.test_batch_size(batch_size=4)
 
     assert result is False
@@ -251,7 +270,12 @@ def test_batch_size_validator_spawns_subprocess_and_returns_worker_result():
         )
 
     fake_queue = MagicMock()
-    fake_queue.get_nowait.return_value = ("ok", BatchProbeResult(fitted=True))
+    fake_queue.get.return_value = (
+        "ok",
+        BatchProbeResult(
+            fitted=True, peak_reserved_bytes=1, total_bytes=100, budget_bytes=95
+        ),
+    )
 
     fake_proc = MagicMock()
     fake_proc.exitcode = 0
@@ -274,8 +298,8 @@ def test_batch_size_validator_spawns_subprocess_and_returns_worker_result():
     fake_proc.join.assert_called()
 
 
-def test_batch_size_validator_treats_nonzero_exit_code_as_failure():
-    """A subprocess that exits abnormally is treated as a batch-size failure."""
+def test_batch_size_validator_raises_when_worker_crashes():
+    """A worker that dies is a crash, not a "too big" batch."""
     train_dataset = DummyDataset(length=16)
     device = torch.device("cuda:0")
 
@@ -297,14 +321,16 @@ def test_batch_size_validator_treats_nonzero_exit_code_as_failure():
     fake_ctx.Queue.return_value = fake_queue
     fake_ctx.Process.return_value = fake_proc
 
-    with patch(
-        "neuracore.ml.trainers.batch_autotuner.multiprocessing.get_context",
-        return_value=fake_ctx,
-    ):
-        result = validator.test_batch_size(batch_size=4)
+    fake_queue.get.side_effect = queue.Empty
 
-    assert result is False
-    fake_queue.get_nowait.assert_not_called()
+    with (
+        patch(
+            "neuracore.ml.trainers.batch_autotuner.multiprocessing.get_context",
+            return_value=fake_ctx,
+        ),
+        pytest.raises(RuntimeError, match="probe worker crashed"),
+    ):
+        validator.test_batch_size(batch_size=4)
 
 
 def test_batch_size_validator_raises_on_worker_failure_result():
@@ -322,7 +348,7 @@ def test_batch_size_validator_raises_on_worker_failure_result():
         )
 
     fake_queue = MagicMock()
-    fake_queue.get_nowait.return_value = ("fail", "ValueError('shape mismatch')")
+    fake_queue.get.return_value = ("fail", "ValueError('shape mismatch')")
 
     fake_proc = MagicMock()
     fake_proc.exitcode = 0
@@ -332,14 +358,16 @@ def test_batch_size_validator_raises_on_worker_failure_result():
     fake_ctx.Queue.return_value = fake_queue
     fake_ctx.Process.return_value = fake_proc
 
-    with patch(
-        "neuracore.ml.trainers.batch_autotuner.multiprocessing.get_context",
-        return_value=fake_ctx,
-    ):
-        with pytest.raises(
+    with (
+        patch(
+            "neuracore.ml.trainers.batch_autotuner.multiprocessing.get_context",
+            return_value=fake_ctx,
+        ),
+        pytest.raises(
             RuntimeError, match="Unexpected failure while probing batch size 4"
-        ):
-            validator.test_batch_size(batch_size=4)
+        ),
+    ):
+        validator.test_batch_size(batch_size=4)
 
 
 def test_batch_size_validator_returns_false_on_worker_oom_failure():
@@ -357,7 +385,7 @@ def test_batch_size_validator_returns_false_on_worker_oom_failure():
         )
 
     fake_queue = MagicMock()
-    fake_queue.get_nowait.return_value = ("ok", BatchProbeResult(fitted=False))
+    fake_queue.get.return_value = ("ok", BatchProbeResult(fitted=False))
 
     fake_proc = MagicMock()
     fake_proc.exitcode = 0
@@ -401,6 +429,8 @@ def test_probe_worker_routes_logs_by_level(capsys):
         probe_logger.warning("probe warning")
         raise ValueError("probe exploded")
 
+    command_queue = queue.Queue()
+    command_queue.put(("probe", 8))
     result_queue = Mock()
     root = logging.getLogger()
     # A spawned worker starts with no root handlers, unlike the pytest process.
@@ -412,14 +442,14 @@ def test_probe_worker_routes_logs_by_level(capsys):
             side_effect=probe,
         ),
     ):
-        _run_batch_size_probe_worker(
-            result_queue=result_queue,
-            model_factory=MagicMock(),
-            train_dataset=MagicMock(),
-            train_dataloader_kwargs={},
-            num_iterations=1,
-            batch_size=8,
-            device_str="cpu",
+        _probe_session_worker(
+            command_queue,
+            result_queue,
+            MagicMock(),
+            MagicMock(),
+            {},
+            1,
+            "cpu",
         )
 
     result_queue.put.assert_called_once_with(
@@ -564,7 +594,12 @@ def test_batch_size_validator_handles_non_picklable_model_attributes():
         )
 
     fake_queue = MagicMock()
-    fake_queue.get_nowait.return_value = ("ok", BatchProbeResult(fitted=True))
+    fake_queue.get.return_value = (
+        "ok",
+        BatchProbeResult(
+            fitted=True, peak_reserved_bytes=1, total_bytes=100, budget_bytes=95
+        ),
+    )
     fake_proc = MagicMock()
     fake_proc.exitcode = 0
     fake_proc.is_alive.return_value = False
@@ -578,7 +613,8 @@ def test_batch_size_validator_handles_non_picklable_model_attributes():
         # the subprocess. Skip args[0] (the result_queue IPC object) since it is
         # always an OS primitive, not a plain Python value. Check all remaining
         # args: none of them should be a model instance.
-        for arg in fake_ctx.Process.call_args.kwargs["args"][1:]:
+        # args[0] and args[1] are the command and result queues.
+        for arg in fake_ctx.Process.call_args.kwargs["args"][2:]:
             pickle.dumps(arg)
 
     fake_proc.start.side_effect = start_that_pickles_args
@@ -643,12 +679,11 @@ def test_is_valid_batch_size_clamps_when_exceeding_train_dataset_size():
     mock_probe_batch_size.assert_called_once_with(80)
 
 
-def test_is_valid_batch_size_rejects_batch_that_fits_without_headroom():
-    """A batch that fits the probe but exceeds budget * safety is INVALID.
+def test_is_valid_batch_size_rejects_batch_above_shared_target():
+    """A batch whose peak is above 95% of VRAM is invalid.
 
-    This is the regression guard: previously any batch that merely avoided OOM in
-    the short probe passed validation and then OOM'd once real training added
-    DDP/fragmentation overhead. It must now be rejected for lack of headroom.
+    The old check rejected anything above 0.9 * 0.6 = 54%, which refused the
+    batch the autotuner had just chosen. The shared target is 95%.
     """
     cfg = OmegaConf.create({
         "validation_split": 0.2,
@@ -670,8 +705,8 @@ def test_is_valid_batch_size_rejects_batch_that_fits_without_headroom():
         val_size = n - train_size
         return (DummyDataset(train_size), DummyDataset(val_size), None)
 
-    # Fits (no OOM) but peak reserved is 92% of total -- above the 0.9 * 0.7 =
-    # 63% budget * safety threshold, so it leaves no headroom for real training.
+    # Fits the probe process but peak reserved is 96% of total, above the
+    # 95% shared target.
     with (
         patch("torch.cuda.is_available", return_value=True),
         patch(
@@ -685,7 +720,7 @@ def test_is_valid_batch_size_rejects_batch_that_fits_without_headroom():
         patch(
             "neuracore.ml.trainers.batch_autotuner.BatchSizeValidator.probe_batch_size",
             return_value=BatchProbeResult(
-                fitted=True, peak_reserved_bytes=92 * GB, total_bytes=100 * GB
+                fitted=True, peak_reserved_bytes=96 * GB, total_bytes=100 * GB
             ),
         ),
     ):
@@ -700,8 +735,8 @@ def test_is_valid_batch_size_rejects_batch_that_fits_without_headroom():
     assert result is False
 
 
-def test_is_valid_batch_size_accepts_batch_within_headroom():
-    """A batch whose peak reserved is within budget * safety is valid."""
+def test_is_valid_batch_size_accepts_batch_within_shared_target():
+    """A batch whose peak reserved is within 95% of VRAM is valid."""
     cfg = OmegaConf.create({
         "validation_split": 0.2,
         "seed": 42,
@@ -722,7 +757,7 @@ def test_is_valid_batch_size_accepts_batch_within_headroom():
         val_size = n - train_size
         return (DummyDataset(train_size), DummyDataset(val_size), None)
 
-    # Fits at 50% of total, comfortably under the 63% budget * safety threshold.
+    # Fits at 50% of total, under the 95% shared target.
     with (
         patch("torch.cuda.is_available", return_value=True),
         patch(
@@ -799,26 +834,100 @@ def test_is_valid_batch_size_rejects_when_probe_ooms():
     assert result is False
 
 
-def test_fits_within_budget_true_when_under_threshold():
-    """peak 60GB <= 100GB * 0.9 * 0.7 = 63GB -> fits with headroom."""
-    result = BatchProbeResult(
-        fitted=True, peak_reserved_bytes=60 * GB, total_bytes=100 * GB
+def _fitting_result(peak: int, total: int) -> BatchProbeResult:
+    budget = int(MEMORY_TARGET * total)
+    return BatchProbeResult(
+        fitted=peak <= budget,
+        peak_reserved_bytes=peak,
+        total_bytes=total,
+        budget_bytes=budget,
     )
-    assert _fits_within_budget(result, max_gpu_utilization=0.9, safety_factor=0.7)
 
 
-def test_fits_within_budget_false_when_over_threshold():
-    """peak 70GB > 63GB budget * safety -> no headroom, not valid."""
+def test_fits_within_budget_true_when_under_target():
+    """peak 90GB <= 95GB (95% of 100GB) fits the shared target."""
     result = BatchProbeResult(
-        fitted=True, peak_reserved_bytes=70 * GB, total_bytes=100 * GB
+        fitted=True, peak_reserved_bytes=90 * GB, total_bytes=100 * GB
     )
-    assert not _fits_within_budget(result, max_gpu_utilization=0.9, safety_factor=0.7)
+    assert _fits_within_budget(result)
+
+
+def test_fits_within_budget_false_when_over_target():
+    """peak 96GB > 95GB shared target is not valid."""
+    result = BatchProbeResult(
+        fitted=True, peak_reserved_bytes=96 * GB, total_bytes=100 * GB
+    )
+    assert not _fits_within_budget(result)
+
+
+def test_fits_within_budget_false_when_allocator_retried():
+    """A probe that needed allocator retries does not fit."""
+    result = BatchProbeResult(
+        fitted=True,
+        peak_reserved_bytes=50 * GB,
+        total_bytes=100 * GB,
+        alloc_retries=1,
+    )
+    assert not _fits_within_budget(result)
 
 
 def test_fits_within_budget_false_when_not_fitted():
     """An OOM'd probe is never within budget."""
-    result = BatchProbeResult(fitted=False)
-    assert not _fits_within_budget(result, max_gpu_utilization=0.9, safety_factor=0.7)
+    result = BatchProbeResult(fitted=False, total_bytes=100 * GB)
+    assert not _fits_within_budget(result)
+
+
+def test_memory_budget_subtracts_memory_outside_pytorch():
+    """95% of total minus memory the caching allocator does not own."""
+    device = torch.device("cuda:0")
+    with (
+        patch("torch.cuda.mem_get_info", return_value=(20 * GB, 100 * GB)),
+        patch("torch.cuda.memory_reserved", return_value=70 * GB),
+    ):
+        budget, total, outside = _memory_budget_bytes(device)
+    assert total == 100 * GB
+    assert outside == 10 * GB
+    assert budget == int(MEMORY_TARGET * 100 * GB) - 10 * GB
+
+
+def test_calibration_pair_prefers_8_and_16():
+    assert _calibration_pair(2, 512) == (8, 16)
+
+
+def test_calibration_pair_uses_two_smallest_when_16_is_out_of_range():
+    assert _calibration_pair(2, 10) == (2, 3)
+
+
+def test_calibration_pair_single_legal_size():
+    assert _calibration_pair(4, 4) == (4, None)
+
+
+def test_predict_batch_size_from_two_points():
+    """Fixed 10GB and 1GB/sample against a 95GB budget predicts batch 85."""
+    budget = int(MEMORY_TARGET * 100 * GB)
+    out = _predict_batch_size(
+        low=8,
+        low_peak=18 * GB,
+        high=16,
+        high_peak=26 * GB,
+        budget_bytes=budget,
+        min_batch_size=2,
+        max_batch_size=512,
+    )
+    assert out == 85
+
+
+def test_predict_batch_size_raises_on_flat_slope():
+    with pytest.raises(_BatchSizeEstimationError):
+        _predict_batch_size(
+            low=8,
+            low_peak=8 * GB,
+            high=16,
+            high_peak=8 * GB,
+            budget_bytes=95 * GB,
+            min_batch_size=2,
+            max_batch_size=512,
+        )
 
 
 def test_batch_probe_result_defaults():
@@ -826,12 +935,12 @@ def test_batch_probe_result_defaults():
     result = BatchProbeResult(fitted=True)
     assert result.peak_reserved_bytes == 0
     assert result.total_bytes == 0
-    # Sent across a spawn Queue, so it must round-trip through pickle.
+    assert result.alloc_retries == 0
     assert pickle.loads(pickle.dumps(result)) == result
 
 
 def test_measure_batch_size_returns_probe_result():
-    """probe_batch_size surfaces the BatchProbeResult from the subprocess."""
+    """probe_batch_size surfaces the BatchProbeResult from the session."""
     device = torch.device("cuda:0")
     with patch("torch.cuda.is_available", return_value=True):
         validator = BatchSizeValidator(
@@ -841,10 +950,14 @@ def test_measure_batch_size_returns_probe_result():
             train_dataloader_kwargs={},
         )
 
-    expected = BatchProbeResult(fitted=True, peak_reserved_bytes=5, total_bytes=10)
-    with patch.object(
-        BatchSizeValidator, "_run_in_subprocess", return_value=expected
-    ) as mock_run:
+    expected = BatchProbeResult(
+        fitted=True, peak_reserved_bytes=5, total_bytes=10, budget_bytes=9
+    )
+    with (
+        patch.object(ProbeSession, "start"),
+        patch.object(ProbeSession, "close"),
+        patch.object(ProbeSession, "probe", return_value=expected) as mock_run,
+    ):
         result = validator.probe_batch_size(16)
         assert validator.test_batch_size(16) is True
 
@@ -852,79 +965,37 @@ def test_measure_batch_size_returns_probe_result():
     assert mock_run.call_args_list[0][0][0] == 16
 
 
-def test_estimate_max_batch_size_linear_fit():
-    """Affine fit solves (budget - intercept) / slope. slope=1GB, intercept=0."""
-    out = _estimate_max_batch_size(
-        measurements=[(2, 2 * GB), (8, 8 * GB)],
-        total_bytes=23 * GB,
-        max_gpu_utilization=1.0,
-        safety_factor=1.0,
-        min_batch_size=1,
-        max_batch_size=512,
-    )
-    assert out == 23
-
-
-def test_estimate_max_batch_size_applies_budget_and_safety():
-    """budget = 24GB*0.9 = 21.6GB; (21.6-0)/1 = 21.6; *0.5 -> 10."""
-    out = _estimate_max_batch_size(
-        measurements=[(2, 2 * GB), (8, 8 * GB)],
-        total_bytes=24 * GB,
-        max_gpu_utilization=0.9,
-        safety_factor=0.5,
-        min_batch_size=1,
-        max_batch_size=512,
-    )
-    assert out == 10
-
-
-def test_estimate_max_batch_size_clamps_to_max():
-    out = _estimate_max_batch_size(
-        measurements=[(2, 2 * GB), (8, 8 * GB)],
-        total_bytes=10_000 * GB,
-        max_gpu_utilization=1.0,
-        safety_factor=1.0,
-        min_batch_size=1,
-        max_batch_size=64,
-    )
-    assert out == 64
-
-
-def test_estimate_max_batch_size_clamps_up_to_min():
-    # predicted 23 < min 32 -> clamp up to 32.
-    out = _estimate_max_batch_size(
-        measurements=[(2, 2 * GB), (8, 8 * GB)],
-        total_bytes=23 * GB,
-        max_gpu_utilization=1.0,
-        safety_factor=1.0,
-        min_batch_size=32,
-        max_batch_size=512,
-    )
-    assert out == 32
-
-
-def test_estimate_max_batch_size_raises_on_flat_slope():
-    with pytest.raises(_BatchSizeEstimationError):
-        _estimate_max_batch_size(
-            measurements=[(2, 8 * GB), (8, 8 * GB)],  # slope 0
-            total_bytes=24 * GB,
-            max_gpu_utilization=1.0,
-            safety_factor=1.0,
-            min_batch_size=1,
-            max_batch_size=512,
+def test_probe_batch_size_rejects_allocator_retries():
+    """A completed probe that retried allocations is not a fit."""
+    model = MagicMock()
+    model.configure_optimizers.return_value = []
+    device = torch.device("cuda:0")
+    with (
+        patch("neuracore.ml.trainers.batch_autotuner.MemoryMonitor"),
+        patch("neuracore.ml.trainers.batch_autotuner.DataLoader"),
+        patch("neuracore.ml.trainers.batch_autotuner._train_probe"),
+        patch("torch.cuda.is_available", return_value=True),
+        patch("torch.cuda.reset_accumulated_memory_stats"),
+        patch("torch.cuda.reset_peak_memory_stats"),
+        patch("torch.cuda.memory_stats", return_value={"num_alloc_retries": 2}),
+        patch("torch.cuda.max_memory_reserved", return_value=10 * GB),
+        patch(
+            "neuracore.ml.trainers.batch_autotuner._memory_budget_bytes",
+            return_value=(90 * GB, 100 * GB, 0),
+        ),
+        patch("torch.cuda.synchronize"),
+        patch("torch.cuda.empty_cache"),
+    ):
+        result = _probe_batch_size(
+            model=model,
+            train_dataset=DummyDataset(length=32),
+            train_dataloader_kwargs={},
+            num_iterations=2,
+            batch_size=8,
+            device=device,
         )
-
-
-def test_estimate_max_batch_size_raises_on_too_few_points():
-    with pytest.raises(_BatchSizeEstimationError):
-        _estimate_max_batch_size(
-            measurements=[(2, 1)],
-            total_bytes=24 * GB,
-            max_gpu_utilization=1.0,
-            safety_factor=1.0,
-            min_batch_size=1,
-            max_batch_size=512,
-        )
+    assert result.fitted is False
+    assert result.alloc_retries == 2
 
 
 @pytest.fixture
@@ -962,7 +1033,7 @@ def dummy_cfg_and_dataset():
         yield cfg, dataset, model_factory, device
 
 
-def _make_autotuner(device, max_batch_size=512, min_batch_size=2, safety_factor=0.7):
+def _make_autotuner(device, max_batch_size=512, min_batch_size=2):
     with patch("torch.cuda.is_available", return_value=True):
         return BatchSizeAutotuner(
             model_factory=functools.partial(DummyModel, device=device),
@@ -971,7 +1042,6 @@ def _make_autotuner(device, max_batch_size=512, min_batch_size=2, safety_factor=
             train_dataloader_kwargs={},
             min_batch_size=min_batch_size,
             max_batch_size=max_batch_size,
-            safety_factor=safety_factor,
         )
 
 
@@ -980,164 +1050,275 @@ def test_estimate_optimal_raises_when_min_batch_oom():
     device = torch.device("cuda:0")
     autotuner = _make_autotuner(device)
 
-    with patch.object(
-        BatchSizeValidator,
-        "probe_batch_size",
-        return_value=BatchProbeResult(fitted=False),
-    ):
-        with pytest.raises(OutOfMemoryError):
-            autotuner.estimate_optimal_batch_size()
-
-
-def test_estimate_optimal_downscales_when_high_ooms():
-    """If the second anchor OOMs (but min fits), downscale from it until it fits."""
-    device = torch.device("cuda:0")
-    # min=2, high=16; only batch sizes <= 13 fit. high OOMs -> downscale from
-    # int(16 * 0.9) = 14 (OOM) -> int(14 * 0.9) = 12 (fits). safety 1.0 keeps it.
-    autotuner = _make_autotuner(device, max_batch_size=512, safety_factor=1.0)
-
-    def fits(b):
-        return b <= 13
-
-    def fake_probe(b):
-        return BatchProbeResult(
-            fitted=fits(b),
-            peak_reserved_bytes=(b * GB if fits(b) else 0),
-            total_bytes=100 * GB,
-        )
-
     with (
-        patch.object(BatchSizeValidator, "probe_batch_size", side_effect=fake_probe),
-        patch.object(BatchSizeValidator, "test_batch_size", side_effect=fits),
-    ):
-        result = autotuner.estimate_optimal_batch_size(max_gpu_utilization=1.0)
-
-    assert result == 12
-
-
-def test_estimate_optimal_returns_high_when_fit_unusable():
-    """A non-positive 2-point slope (flat memory) falls back to the largest probe."""
-    device = torch.device("cuda:0")
-    # min=2, high=16, safety 0.7 -> int(16 * 0.7) = 11.
-    autotuner = _make_autotuner(device, max_batch_size=512, safety_factor=0.7)
-
-    # Both probes fit but report identical memory -> slope 0 -> unusable fit.
-    with patch.object(
-        BatchSizeValidator,
-        "probe_batch_size",
-        side_effect=lambda b: BatchProbeResult(
-            fitted=True, peak_reserved_bytes=5 * GB, total_bytes=100 * GB
+        patch.object(
+            BatchSizeValidator,
+            "probe_batch_size",
+            return_value=BatchProbeResult(fitted=False),
         ),
+        pytest.raises(OutOfMemoryError),
     ):
-        result = autotuner.estimate_optimal_batch_size(max_gpu_utilization=1.0)
-
-    assert result == 11  # int(high=16 * safety=0.7)
+        autotuner.estimate_optimal_batch_size()
 
 
-def test_estimate_optimal_uses_2nd_3rd_slope_and_downscales_on_convex_memory():
-    """Third probe fits -> slope(2nd,3rd) predicts -> downscale to a fitting batch.
-
-    Memory is convex, so the prediction still overshoots a little; the geometric
-    downscale (no bisection) brings it back to a batch that fits.
-    """
+def test_estimate_optimal_bisects_when_second_calibration_ooms():
+    """Batch 16 OOMs and 8 fits, so bisection lands on the largest fit below 16."""
     device = torch.device("cuda:0")
-    autotuner = _make_autotuner(device, max_batch_size=512, safety_factor=0.7)
+    autotuner = _make_autotuner(device)
 
-    total = 10 * GB
-    true_max = 269  # peak(269) ~ total
-
-    def peak_bytes(b):
-        # Mildly convex: the third probe (rough // 2) fits.
-        return int((1.0 + 0.02 * b + 0.00005 * b * b) * GB)
-
-    def fits(b):
-        return peak_bytes(b) <= total
-
-    def fake_probe(b):
+    def fake_probe(batch_size):
+        fits = batch_size <= 13
         return BatchProbeResult(
-            fitted=fits(b),
-            peak_reserved_bytes=peak_bytes(b) if fits(b) else 0,
-            total_bytes=total,
+            fitted=fits,
+            peak_reserved_bytes=(batch_size * GB if fits else 0),
+            total_bytes=100 * GB,
+            budget_bytes=int(MEMORY_TARGET * 100 * GB),
         )
 
-    with (
-        patch.object(
-            BatchSizeValidator, "probe_batch_size", side_effect=fake_probe
-        ) as mock_probe,
-        patch.object(
-            BatchSizeValidator, "test_batch_size", side_effect=fits
-        ) as mock_confirm,
-    ):
-        result = autotuner.estimate_optimal_batch_size(max_gpu_utilization=1.0)
+    with patch.object(BatchSizeValidator, "probe_batch_size", side_effect=fake_probe):
+        result = autotuner.estimate_optimal_batch_size()
 
-    assert 16 < result <= true_max  # used the estimate, above the probes
-    assert peak_bytes(result) <= total  # the chosen batch genuinely fits
-
-    # Prove the slope(2nd, 3rd) extrapolation was actually used, not just the
-    # third anchor returned: the third anchor is the last affine probe, and the
-    # prediction must have extended ABOVE it (a "return the anchor" bug would
-    # never probe past it).
-    affine_probes = [c.args[0] for c in mock_probe.call_args_list]
-    confirm_probes = [c.args[0] for c in mock_confirm.call_args_list]
-    third_anchor = affine_probes[-1]  # low < high < third (no retry on this curve)
-    assert confirm_probes, "expected a confirmation/downscale probe above the anchor"
-    assert max(confirm_probes) > third_anchor
-    # ...and the chosen batch reflects a fit found above the anchor.
-    assert result > int(third_anchor * 0.7)
+    assert result == 13
 
 
-def test_estimate_optimal_retries_third_anchor_when_it_ooms():
-    """Strongly convex: rough//2 OOMs, so the third anchor is shrunk until it fits.
-
-    The retry yields a real large-batch measurement for the slope(2nd, 3rd) refit
-    instead of crawling down one downscale step at a time.
-    """
+def test_estimate_optimal_uses_max_when_slope_is_flat():
+    """Flat memory cannot be extrapolated, so a fitting max batch is kept whole."""
     device = torch.device("cuda:0")
-    autotuner = _make_autotuner(device, max_batch_size=512, safety_factor=0.7)
+    autotuner = _make_autotuner(device, max_batch_size=64)
 
-    total = 10 * GB
-    true_max = 119  # peak(119) ~ total under the steeper curve
+    with patch.object(
+        BatchSizeValidator,
+        "probe_batch_size",
+        side_effect=lambda batch_size: _fitting_result(5 * GB, 100 * GB),
+    ):
+        result = autotuner.estimate_optimal_batch_size()
 
-    def peak_bytes(b):
-        # Strongly convex: rough // 2 lands above the true max and OOMs.
-        return int((1.0 + 0.03 * b + 0.0005 * b * b) * GB)
+    assert result == 64
 
-    def fits(b):
-        return peak_bytes(b) <= total
 
-    def fake_probe(b):
+def test_estimate_optimal_confirms_linear_prediction_without_shrinking():
+    """8 and 16 give 1GB/sample; the predicted batch is kept when it fits."""
+    device = torch.device("cuda:0")
+    autotuner = _make_autotuner(device, max_batch_size=512)
+    total = 100 * GB
+    budget = int(MEMORY_TARGET * total)
+
+    def peak_bytes(batch_size):
+        return 10 * GB + batch_size * GB
+
+    def fake_probe(batch_size):
+        peak = peak_bytes(batch_size)
         return BatchProbeResult(
-            fitted=fits(b),
-            peak_reserved_bytes=peak_bytes(b) if fits(b) else 0,
+            fitted=peak <= budget,
+            peak_reserved_bytes=peak,
             total_bytes=total,
+            budget_bytes=budget,
         )
 
-    with (
-        patch.object(
-            BatchSizeValidator, "probe_batch_size", side_effect=fake_probe
-        ) as mock_probe,
-        patch.object(BatchSizeValidator, "test_batch_size", side_effect=fits),
-    ):
-        result = autotuner.estimate_optimal_batch_size(max_gpu_utilization=1.0)
+    with patch.object(
+        BatchSizeValidator, "probe_batch_size", side_effect=fake_probe
+    ) as mock_probe:
+        result = autotuner.estimate_optimal_batch_size()
 
-    assert 16 < result <= true_max
-    assert peak_bytes(result) <= total  # the chosen batch genuinely fits
-    # low, high, an OOM'd anchor, then a shrunk anchor -> at least 4 probes.
-    probed = [c.args[0] for c in mock_probe.call_args_list]
-    assert len(probed) >= 4
-    assert any(not fits(b) for b in probed)  # at least one anchor OOM'd (retried)
+    assert result == 85
+    assert autotuner.chosen_peak_reserved_bytes == peak_bytes(85)
+    probed = [call.args[0] for call in mock_probe.call_args_list]
+    assert probed[:2] == [8, 16]
+    assert 85 in probed
 
 
-def test_find_optimal_uses_affine_estimate(dummy_cfg_and_dataset):
-    """find_optimal_batch_size returns the affine estimate (no separate search)."""
+def test_estimate_optimal_bisects_when_prediction_does_not_fit():
+    """A convex curve makes the linear prediction overshoot; bisection corrects it."""
+    device = torch.device("cuda:0")
+    autotuner = _make_autotuner(device, max_batch_size=512)
+    total = 10 * GB
+    budget = int(MEMORY_TARGET * total)
+
+    def peak_bytes(batch_size):
+        return int((1.0 + 0.02 * batch_size + 0.0002 * batch_size * batch_size) * GB)
+
+    def fake_probe(batch_size):
+        peak = peak_bytes(batch_size)
+        fits = peak <= budget
+        return BatchProbeResult(
+            fitted=fits,
+            peak_reserved_bytes=peak if fits else 0,
+            total_bytes=total,
+            budget_bytes=budget,
+        )
+
+    with patch.object(BatchSizeValidator, "probe_batch_size", side_effect=fake_probe):
+        result = autotuner.estimate_optimal_batch_size()
+
+    assert peak_bytes(result) <= budget
+    assert peak_bytes(result + 1) > budget
+
+
+def test_estimate_optimal_bisects_down_when_batch_8_ooms():
+    """If batch 8 does not fit, search between min_batch_size and 8."""
+    device = torch.device("cuda:0")
+    autotuner = _make_autotuner(device, min_batch_size=2)
+
+    def fake_probe(batch_size):
+        fits = batch_size <= 5
+        return BatchProbeResult(
+            fitted=fits,
+            peak_reserved_bytes=(batch_size * GB if fits else 0),
+            total_bytes=100 * GB,
+            budget_bytes=int(MEMORY_TARGET * 100 * GB),
+        )
+
+    with patch.object(BatchSizeValidator, "probe_batch_size", side_effect=fake_probe):
+        result = autotuner.estimate_optimal_batch_size()
+
+    assert result == 5
+
+
+def test_find_optimal_uses_estimate_and_logs_peak(dummy_cfg_and_dataset, caplog):
+    """find_optimal_batch_size returns the estimate and logs its peak percent."""
     cfg, dataset, model_factory, device = dummy_cfg_and_dataset
+
+    def estimate(self):
+        self.chosen_peak_reserved_bytes = 80 * GB
+        self.chosen_total_bytes = 100 * GB
+        return 123
+
     with (
         patch("torch.cuda.is_available", return_value=True),
-        patch.object(
-            BatchSizeAutotuner, "estimate_optimal_batch_size", return_value=123
-        ) as mock_estimate,
+        patch(
+            "neuracore.ml.trainers.batch_autotuner._gpu_cache_identity",
+            return_value=None,
+        ),
+        patch.object(BatchSizeAutotuner, "estimate_optimal_batch_size", estimate),
+        caplog.at_level(logging.INFO),
     ):
         result = find_optimal_batch_size(cfg, model_factory, dataset, device)
 
     assert result == 123
+    assert "chosen batch size=123" in caplog.text
+    assert "peak 80.0%" in caplog.text
+
+
+def test_find_optimal_verifies_under_ddp_when_world_size_exceeds_one(
+    dummy_cfg_and_dataset,
+):
+    """Multi-GPU jobs replace the single-GPU candidate with the DDP result."""
+    cfg, dataset, model_factory, device = dummy_cfg_and_dataset
+
+    def estimate(self):
+        self.chosen_peak_reserved_bytes = 80 * GB
+        self.chosen_total_bytes = 100 * GB
+        return 64
+
+    with (
+        patch("torch.cuda.is_available", return_value=True),
+        patch(
+            "neuracore.ml.trainers.batch_autotuner._gpu_cache_identity",
+            return_value=None,
+        ),
+        patch.object(BatchSizeAutotuner, "estimate_optimal_batch_size", estimate),
+        patch(
+            "neuracore.ml.trainers.batch_autotuner._resolve_batch_size_under_ddp",
+            return_value=(32, 90 * GB, 100 * GB),
+        ) as mock_ddp,
+    ):
+        result = find_optimal_batch_size(
+            cfg, model_factory, dataset, device, world_size=2
+        )
+
+    assert result == 32
+    assert mock_ddp.call_args.kwargs["candidate"] == 64
+    assert mock_ddp.call_args.kwargs["world_size"] == 2
+    assert mock_ddp.call_args.kwargs["search"] is True
+
+
+def test_find_optimal_reuses_cache(dummy_cfg_and_dataset, tmp_path, caplog):
+    """A second call with the same GPU, model, and config skips probing."""
+    cfg, dataset, model_factory, device = dummy_cfg_and_dataset
+
+    def estimate(self):
+        self.chosen_peak_reserved_bytes = 80 * GB
+        self.chosen_total_bytes = 100 * GB
+        return 40
+
+    with (
+        patch("torch.cuda.is_available", return_value=True),
+        patch("neuracore.ml.trainers.batch_autotuner.BATCH_SIZE_CACHE_DIR", tmp_path),
+        patch(
+            "neuracore.ml.trainers.batch_autotuner._gpu_cache_identity",
+            return_value=("Tesla T4", 16 * GB),
+        ),
+        patch.object(
+            BatchSizeAutotuner,
+            "estimate_optimal_batch_size",
+            side_effect=estimate,
+            autospec=True,
+        ) as mock_estimate,
+        caplog.at_level(logging.INFO),
+    ):
+        first = find_optimal_batch_size(cfg, model_factory, dataset, device)
+        second = find_optimal_batch_size(cfg, model_factory, dataset, device)
+
+    assert first == 40
+    assert second == 40
     mock_estimate.assert_called_once()
+    assert "cache hit" in caplog.text
+    assert list(tmp_path.glob("*.json"))
+
+
+def test_is_valid_batch_size_requires_ddp_agreement(dummy_cfg_and_dataset):
+    """A fixed batch that fits on one GPU is still rejected when DDP does not."""
+    cfg, dataset, model_factory, device = dummy_cfg_and_dataset
+    with (
+        patch("torch.cuda.is_available", return_value=True),
+        patch(
+            "neuracore.ml.trainers.batch_autotuner.BatchSizeValidator.probe_batch_size",
+            return_value=_fitting_result(50 * GB, 100 * GB),
+        ),
+        patch(
+            "neuracore.ml.trainers.batch_autotuner._resolve_batch_size_under_ddp",
+            return_value=(None, 0, 0),
+        ) as mock_ddp,
+    ):
+        result = is_valid_batch_size(
+            cfg=cfg,
+            model_factory=model_factory,
+            dataset=dataset,
+            batch_size=32,
+            device=device,
+            world_size=2,
+        )
+
+    assert result is False
+    assert mock_ddp.call_args.kwargs["search"] is False
+
+
+def test_resolve_batch_size_under_ddp_reads_spawn_result():
+    """The parent returns the batch the DDP ranks agreed on."""
+    device = torch.device("cuda:0")
+
+    def spawn(entry, args, nprocs, join):
+        assert nprocs == 2
+        assert join is True
+        result_queue = args[1]
+        result_queue.put(("ok", 16, 70 * GB, 100 * GB))
+
+    with (
+        patch("torch.cuda.is_available", return_value=True),
+        patch(
+            "neuracore.ml.trainers.batch_autotuner.torch_mp.spawn", side_effect=spawn
+        ),
+    ):
+        batch_size, peak, total = _resolve_batch_size_under_ddp(
+            model_factory=functools.partial(DummyModel, device=device),
+            train_dataset=DummyDataset(length=64),
+            train_dataloader_kwargs={},
+            candidate=32,
+            min_batch_size=2,
+            world_size=2,
+            search=True,
+        )
+
+    assert batch_size == 16
+    assert peak == 70 * GB
+    assert total == 100 * GB

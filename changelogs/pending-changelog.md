@@ -22,3 +22,5 @@ A local training run now registers with Neuracore before data synchronization, s
 A local training run that registers again after a lost answer from Neuracore now gets its own training job back, and does not stop with a `ComputeLicenseError` caused by that job.
 
 Dataset import now keeps mapped `JOINT_TARGET_POSITIONS` by default, including when those values match the next step's joint positions. Pass `--skip-joint-targets-matching-next-state` to restore the previous behaviour of omitting those copied targets.
+
+`batch_size: auto` now trains at the largest per-GPU batch that fills 95% of GPU memory after subtracting memory held outside PyTorch. A fixed `batch_size` is accepted or rejected against that same target. Multi-GPU jobs recheck the chosen size under DistributedDataParallel, and the result is cached for the same GPU, model, and config.

@@ -31,7 +31,18 @@ jobs:
         with open("tests/integration/ml/auto_batch_size_cases.yaml") as f:
             matrix = yaml.safe_load(f)["cases"]
 
+        def pytest_id(case):
+            num_gpus = int(case.get("num_gpus") or 1)
+            case_id = f"{case['algorithm']}_{case['gpu_type']}"
+            if num_gpus != 1:
+                case_id = f"{case_id}_{num_gpus}gpu"
+            return case_id
+
         for case in matrix:
+            num_gpus = int(case.get("num_gpus") or 1)
+            case["num_gpus"] = num_gpus
+            case["pytest_id"] = pytest_id(case)
+            case["timeout_minutes"] = 360 if case.get("replay_fixed_batch") else 180
             case["environment"] = "staging"
             case["python-version"] = "3.11"
             case["test-harness-ref"] = staging_branch
@@ -43,8 +54,8 @@ jobs:
     needs: [discover-algorithms]
     runs-on: ubuntu-24.04
     # The harness polls for up to 60 minutes while the server waits for a GPU,
-    # then the training run itself.
-    timeout-minutes: 180
+    # then the training run itself. The fixed-batch replay case waits twice.
+    timeout-minutes: ${{ matrix.timeout_minutes }}
     strategy:
       fail-fast: false
       matrix:
@@ -104,7 +115,7 @@ jobs:
           --log-cli-format="%(asctime)s %(levelname)-8s [%(name)s] %(message)s" \
           --log-cli-date-format="%H:%M:%S" \
           -vv \
-          "$TEST_HARNESS_PATH::TestAutoBatchSize::test_start_training[${{ matrix.algorithm }}_${{ matrix.gpu_type }}]"
+          "$TEST_HARNESS_PATH::TestAutoBatchSize::test_start_training[${{ matrix.pytest_id }}]"
 
     - name: Wait for training terminal status
       env:
@@ -119,7 +130,7 @@ jobs:
           --log-cli-format="%(asctime)s %(levelname)-8s [%(name)s] %(message)s" \
           --log-cli-date-format="%H:%M:%S" \
           -vv \
-          "$TEST_HARNESS_PATH::TestAutoBatchSize::test_wait_for_training_terminal_status[${{ matrix.algorithm }}_${{ matrix.gpu_type }}]"
+          "$TEST_HARNESS_PATH::TestAutoBatchSize::test_wait_for_training_terminal_status[${{ matrix.pytest_id }}]"
 
     - name: Show disk space after tests
       if: always()
