@@ -42,6 +42,7 @@ from __future__ import annotations
 
 import logging
 import math
+import time
 from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
@@ -52,6 +53,7 @@ import neuracore as nc
 from neuracore.core.data.recording import Recording
 from neuracore.data_daemon.helpers import get_daemon_pid_path
 from tests.integration.platform.data_daemon.shared.db_helpers import (
+    assert_no_qa_failures_until,
     wait_for_dataset_ready,
     wait_for_recordings_finalized,
 )
@@ -114,6 +116,10 @@ from tests.integration.platform.data_daemon.shared.test_case.constants import (
 logger = logging.getLogger(__name__)
 
 RECORDING_DURATION_TOLERANCE_S = 2.0
+# How long after the recordings finalize to keep watching for QA tags. The
+# backend's QA Cloud Task normally lands within seconds; the frontend's QA
+# integration test allows 120 s for a tag to appear.
+QA_SETTLE_S = 60.0
 
 
 # ---------------------------------------------------------------------------
@@ -966,6 +972,10 @@ def verify_cloud_results(
     Both passes assert that the set of recording IDs is exactly equal to the
     expected set — no missing, no extras.
 
+    Finally, a **QA pass** fails if any recording gets a QA tag within
+    ``QA_SETTLE_S`` of the recordings finalizing, using
+    :func:`~db_helpers.assert_no_qa_failures_until`.
+
     Args:
         results: List of per-context result dicts.  The first entry must
             contain ``"dataset_name"``.
@@ -973,7 +983,8 @@ def verify_cloud_results(
 
     Raises:
         AssertionError: When any recording fails structural or data verification,
-            or when expected recording IDs are not present in the dataset.
+            fails a backend QA check, or when expected recording IDs are not
+            present in the dataset.
     """
     dataset_name = results[0].dataset_name
     expected_count = case.recording_count
@@ -998,6 +1009,7 @@ def verify_cloud_results(
         timeout_s=case_timeout_seconds(case),
         poll_interval_s=2.0,
     )
+    qa_deadline = time.monotonic() + QA_SETTLE_S
 
     dataset: Dataset = nc.get_dataset(dataset_name)
 
@@ -1099,3 +1111,6 @@ def verify_cloud_results(
         f"({len(verified_ids)} checked, {len(missing)} missing, "
         f"{len(unexpected_ids)} unexpected):\n" + "\n".join(data_errors)
     )
+
+    # --- QA pass ---
+    assert_no_qa_failures_until(dataset_name, all_recording_ids, deadline=qa_deadline)

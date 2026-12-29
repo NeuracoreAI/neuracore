@@ -38,6 +38,8 @@ if TYPE_CHECKING:
         ContextResult,
     )
 
+from neuracore_types import RecordingTagSource
+
 import neuracore as nc
 from neuracore.data_daemon.helpers import get_daemon_db_path
 from tests.integration.platform.data_daemon.shared.db_constants import (
@@ -180,7 +182,7 @@ class DaemonDbStore:
         correlation_column = COLUMN_RECORDING_INDEX
         with closing(self.connect()) as conn:
             row = conn.execute(
-                f"SELECT * FROM {RECORDINGS_TABLE} " f"WHERE {correlation_column} = ?",
+                f"SELECT * FROM {RECORDINGS_TABLE} WHERE {correlation_column} = ?",
                 (recording_key,),
             ).fetchone()
         return dict(row) if row is not None else None
@@ -842,6 +844,62 @@ def wait_for_recordings_finalized(
         f"{timeout_s}s. Missing: {sorted(last_missing)}. "
         f"Without end_time: {sorted(last_without_end_time)}"
     )
+
+
+def assert_no_qa_failures_until(
+    dataset_name: str,
+    recording_ids: set[str],
+    *,
+    deadline: float,
+    poll_interval_s: float = 5.0,
+) -> None:
+    """Fail as soon as any recording in ``recording_ids`` gets a QA tag.
+
+    The backend runs QA as an asynchronous task after a recording is saved and
+    writes one QA tag per failed check. It marks nothing when QA has finished,
+    so this re-fetches the dataset until ``deadline`` and fails on the first
+    QA tag seen. The dataset is always read at least once, even when
+    ``deadline`` has already passed.
+
+    Args:
+        dataset_name: Name of the dataset to poll.
+        recording_ids: IDs of the recordings that must not fail QA.
+        deadline: ``time.monotonic()`` value at which to stop polling.
+        poll_interval_s: Seconds between successive polls.
+
+    Raises:
+        AssertionError: If any recording has a QA tag.
+    """
+    while True:
+        dataset = nc.get_dataset(dataset_name)
+        failures = {
+            str(recording.id): [
+                f"{tag.name} ({finding.description}"
+                + (
+                    f", {finding.trace.data_type.value}/{finding.trace.sensor_name}"
+                    if finding.trace is not None
+                    else ""
+                )
+                + ")"
+                for tag in recording.tags
+                if tag.source == RecordingTagSource.QA
+                for finding in tag.findings
+            ]
+            for recording in dataset
+            if str(recording.id) in recording_ids
+        }
+        failures = {rec_id: found for rec_id, found in failures.items() if found}
+        assert not failures, (
+            f"{len(failures)} recording(s) in dataset '{dataset_name}' failed QA:\n"
+            + "\n".join(
+                f"  Recording {rec_id}:\n" + "\n".join(f"    - {f}" for f in found)
+                for rec_id, found in failures.items()
+            )
+        )
+        remaining_s = deadline - time.monotonic()
+        if remaining_s <= 0:
+            return
+        time.sleep(min(poll_interval_s, remaining_s))
 
 
 def wait_for_offline_db_ready(
