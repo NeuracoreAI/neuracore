@@ -33,7 +33,11 @@ if TYPE_CHECKING:
     from neuracore.ml.utils.observation_history import ObservationHistory
 
 from neuracore.core.config.get_current_org import get_current_org
-from neuracore.core.exceptions import InsufficientSynchronizedPointError, RobotError
+from neuracore.core.exceptions import (
+    InsufficientSynchronizedPointError,
+    RobotError,
+    StaleSynchronizedPointError,
+)
 from neuracore.core.get_latest_sync_point import get_latest_sync_point
 from neuracore.core.utils.download import download_to_cache
 from neuracore.ml.logging.endpoint_log_streamer import EndpointLogStreamer
@@ -92,7 +96,7 @@ class Policy:
         self._observation_history: ObservationHistory | None = None
         # Start the p2p robot consumer so remote nodes connect while the model loads.
         if include_remote and GlobalSingleton()._active_robot is not None:
-            get_latest_sync_point(include_remote=True)
+            get_latest_sync_point(include_remote=True, max_age_s=None)
 
     def _configure_observation_horizon(self, horizon: int, stride: int = 1) -> None:
         """Record ``H_obs`` and stride, and build this client's history."""
@@ -145,14 +149,15 @@ class Policy:
 
         Sends robot sensor data to the model and receives action predictions.
         If no sync point is provided, polls the robot's latest data until every
-        trace in the input embodiment description is present or the timeout is reached.
+        trace in the input embodiment description is present and fresh, or the
+        timeout is reached.
 
         Args:
             sync_point: One SynchronizedPoint. If None, creates a new sync point
                 from the robot's current sensor data.
             timeout: Maximum time to wait (in seconds) to accumulate asynchronous
                 sensor data. Raises error if timeout is reached without sufficient
-                data. Zero fails immediately if any data is missing.
+                fresh data. Zero fails immediately if any data is missing or stale.
             sync_points: Explicit observation window of length ``H_obs``.
                 Mutually exclusive with ``sync_point``. Does not update the
                 history buffer.
@@ -162,7 +167,8 @@ class Policy:
 
         Raises:
             InsufficientSynchronizedPointError:
-                If the sync point doesn't contain required data.
+                If the sync point doesn't contain required data, or continuous
+                traces stay stale until the timeout.
             RobotError: If no sync point is given and no robot is connected.
             EndpointError: If prediction request fails or response is invalid.
             ValueError: If ``H_obs > 1`` and a single point is passed without
@@ -214,36 +220,48 @@ class Policy:
         return
 
     def _wait_for_expected_traces(self, timeout: float) -> SynchronizedPoint:
-        """Poll the robot's latest data until every expected input trace is present.
+        """Poll latest data until every expected input trace is present and fresh.
 
         Args:
             timeout: Maximum time to wait, in seconds. Zero checks once and
-                fails immediately if any trace is missing.
+                fails immediately if any trace is missing or stale.
 
         Returns:
             SynchronizedPoint holding every trace in the input embodiment.
 
         Raises:
             InsufficientSynchronizedPointError: If the timeout elapses with
-                traces still missing.
+                traces still missing or continuous traces still stale.
         """
         deadline = time.time() + timeout
+        stale_error: StaleSynchronizedPointError | None = None
         while True:
-            sync_point = get_latest_sync_point(include_remote=self._include_remote)
-            missing = [
-                f"{data_type.value}:{name}"
-                for data_type, names in (
-                    self._input_embodiment_description or {}
-                ).items()
-                for name in names.values()
-                if name not in sync_point.data.get(data_type, {})
-            ]
-            if not missing:
-                return sync_point
+            try:
+                sync_point = get_latest_sync_point(include_remote=self._include_remote)
+            except StaleSynchronizedPointError as exc:
+                stale_error = exc
+            else:
+                stale_error = None
+                missing = [
+                    f"{data_type.value}:{name}"
+                    for data_type, names in (
+                        self._input_embodiment_description or {}
+                    ).items()
+                    for name in names.values()
+                    if name not in sync_point.data.get(data_type, {})
+                ]
+                if not missing:
+                    return sync_point
+                if time.time() >= deadline:
+                    raise InsufficientSynchronizedPointError(
+                        f"Timed out waiting for traces: {', '.join(missing)}"
+                    )
+                time.sleep(TRACE_POLL_INTERVAL)
+                continue
             if time.time() >= deadline:
                 raise InsufficientSynchronizedPointError(
-                    f"Timed out waiting for traces: {', '.join(missing)}"
-                )
+                    f"Timed out waiting for fresh traces: {stale_error}"
+                ) from stale_error
             time.sleep(TRACE_POLL_INTERVAL)
 
     def disconnect(self) -> None:

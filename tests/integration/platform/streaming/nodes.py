@@ -22,6 +22,8 @@ REMOTE_JOINT_NAME = "joint_from_remote"
 REMOTE_JOINT_VALUE = 0.5
 SIGNALLING_URL_VARIABLE = "NEURACORE_SIGNALLING_URL"
 STOP_SECONDS = 15
+# Stay inside the default 1s sync-point freshness window.
+REPUBLISH_INTERVAL_S = 0.1
 
 
 @dataclass
@@ -59,30 +61,35 @@ def remote_node_logger(robot_name: str, instance: int, ready_event: Event):
         # Connect to the same robot instance. The main process has already created it.
         nc_remote.connect_robot(robot_name, instance=instance)
 
-        # Log specific joint positions.
-        joint_positions = {"joint_from_remote": 0.5}
-        nc_remote.log_joint_positions(
-            joint_positions, robot_name=robot_name, instance=instance
-        )
+        def publish() -> None:
+            joint_positions = {"joint_from_remote": 0.5}
+            nc_remote.log_joint_positions(
+                joint_positions, robot_name=robot_name, instance=instance
+            )
+            nc_remote.log_rgb(
+                "cam_from_remote",
+                rgb_test_image,
+                robot_name=robot_name,
+                instance=instance,
+            )
+            nc_remote.log_custom_1d(
+                "custom_data_from_remote", np.array([42.0], dtype=np.float32)
+            )
+            nc_remote.log_parallel_gripper_open_amounts(
+                {"left_gripper": 0.5, "right_gripper": 0.5}
+            )
+            nc_remote.log_joint_target_positions({"joint_from_remote": 0.5})
+            nc_remote.log_joint_velocities({"joint_from_remote": 0.5})
+            nc_remote.log_joint_torques({"joint_from_remote": 0.5})
 
-        nc_remote.log_rgb(
-            "cam_from_remote", rgb_test_image, robot_name=robot_name, instance=instance
-        )
-        nc_remote.log_custom_1d(
-            "custom_data_from_remote", np.array([42.0], dtype=np.float32)
-        )
-        nc_remote.log_parallel_gripper_open_amounts(
-            {"left_gripper": 0.5, "right_gripper": 0.5}
-        )
-        nc_remote.log_joint_target_positions({"joint_from_remote": 0.5})
-        nc_remote.log_joint_velocities({"joint_from_remote": 0.5})
-        nc_remote.log_joint_torques({"joint_from_remote": 0.5})
+        publish()
         # Signal that the remote node is ready and has logged data.
         ready_event.set()
 
-        # Keep the process alive for a while so the main process can fetch data.
+        # Keep republishing so the consumer still sees fresh continuous traces.
         while True:
-            time.sleep(1)
+            time.sleep(REPUBLISH_INTERVAL_S)
+            publish()
 
     except Exception:
         logger.error("Remote node process failed.", exc_info=True)
@@ -116,11 +123,18 @@ def regional_node(
     try:
         nc_remote.login()
         nc_remote.connect_robot(robot_name, instance=instance)
-        nc_remote.log_joint_positions(
-            {joint_name: REMOTE_JOINT_VALUE}, robot_name=robot_name, instance=instance
-        )
+
+        def publish() -> None:
+            nc_remote.log_joint_positions(
+                {joint_name: REMOTE_JOINT_VALUE},
+                robot_name=robot_name,
+                instance=instance,
+            )
+
+        publish()
         ready_event.set()
-        stop_event.wait()
+        while not stop_event.wait(REPUBLISH_INTERVAL_S):
+            publish()
     except Exception:
         logger.error("Regional node process failed.", exc_info=True)
         raise

@@ -7,7 +7,6 @@ connection management, and automatic reconnection with exponential backoff.
 
 import asyncio
 import logging
-import time
 
 from aiohttp import ClientSession
 from neuracore_types import (
@@ -38,9 +37,6 @@ from neuracore.core.streaming.p2p.signalling_endpoint import (
 )
 
 logger = logging.getLogger(__name__)
-
-# A renegotiated link delivers again well inside a minute.
-RETAINED_SAMPLE_KEEP_S = 60.0
 
 
 class ClientConsumerStreamManager(BaseP2PStreamManager):
@@ -89,7 +85,6 @@ class ClientConsumerStreamManager(BaseP2PStreamManager):
         # Last samples per remote node. A replacement connection starts empty,
         # so this keeps data already received when a link is renegotiated.
         self._retained_data: dict[str, SynchronizedPoint] = {}
-        self._retained_at: dict[str, float] = {}
         # Each signalling stream has its own TURN credentials.
         self.ice_configs: dict[str, IceConfig] = {}
 
@@ -160,7 +155,7 @@ class ClientConsumerStreamManager(BaseP2PStreamManager):
             data: Samples to merge into the retained sync point. Keys absent
                 from ``data`` are left as they were. An empty sync point is
                 ignored, so a replacement that has not received anything yet
-                cannot extend how long the saved samples are kept.
+                cannot wipe samples already received.
         """
         if not data.data:
             return
@@ -170,19 +165,6 @@ class ClientConsumerStreamManager(BaseP2PStreamManager):
             if previous is None
             else merge_sync_points(previous, data)
         )
-        self._retained_at[remote_stream_id] = time.monotonic()
-
-    def _drop_expired(self) -> None:
-        """Drop samples a node has not refreshed within the keep window."""
-        expired_before = time.monotonic() - RETAINED_SAMPLE_KEEP_S
-        expired = [
-            remote_stream_id
-            for remote_stream_id, received_at in self._retained_at.items()
-            if received_at <= expired_before
-        ]
-        for remote_stream_id in expired:
-            self._retained_data.pop(remote_stream_id, None)
-            del self._retained_at[remote_stream_id]
 
     def _detach(self, connection_id: str) -> None:
         """Drop a connection from the live map, keeping samples it received.
@@ -199,13 +181,11 @@ class ClientConsumerStreamManager(BaseP2PStreamManager):
         """Gets a sync point of the latest data from every remote node.
 
         Includes samples from connections that were replaced, until that
-        node disconnects, sends a newer value for the same key, or sends
-        nothing for ``RETAINED_SAMPLE_KEEP_S`` seconds.
+        node is forgotten or sends a newer value for the same key.
 
         Returns:
             The latest data from all remote nodes.
         """
-        self._drop_expired()
         for connection in self.connections.values():
             self._remember(connection.remote_stream_id, connection.get_latest_data())
         return merge_sync_points(*self._retained_data.values())
@@ -315,7 +295,6 @@ class ClientConsumerStreamManager(BaseP2PStreamManager):
             remote_stream_id: Remote node that is no longer available.
         """
         self._retained_data.pop(remote_stream_id, None)
-        self._retained_at.pop(remote_stream_id, None)
         for connection_id, connection in list(self.connections.items()):
             if connection.remote_stream_id != remote_stream_id:
                 continue
@@ -346,4 +325,3 @@ class ClientConsumerStreamManager(BaseP2PStreamManager):
 
         self.connections.clear()
         self._retained_data.clear()
-        self._retained_at.clear()

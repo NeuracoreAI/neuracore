@@ -8,6 +8,7 @@ calls it. The helpers below stub that remote-node seam so the merge-into-predict
 path can be exercised without a real WebRTC connection.
 """
 
+import time
 from collections.abc import Callable
 from types import SimpleNamespace
 
@@ -24,7 +25,6 @@ from neuracore_types import (
 
 from neuracore.ml.datasets import batch_sample_cache
 
-REMOTE_TIMESTAMP = 1234567890.0
 REMOTE_JOINT_NAMES = ("joint1", "joint2")
 REMOTE_CAMERA_NAME = "top_camera"
 REMOTE_GRIPPER_NAMES = ("left_arm", "right_arm")
@@ -35,9 +35,10 @@ RemoteData = dict[DataType, dict[str, NCData]]
 
 def remote_joint_data() -> RemoteData:
     """The payload a joints-only remote node contributes."""
+    timestamp = time.time()
     return {
         DataType.JOINT_POSITIONS: {
-            name: JointData(timestamp=REMOTE_TIMESTAMP, value=0.5)
+            name: JointData(timestamp=timestamp, value=0.5)
             for name in REMOTE_JOINT_NAMES
         }
     }
@@ -45,22 +46,20 @@ def remote_joint_data() -> RemoteData:
 
 def remote_camera_data() -> RemoteData:
     """The payload a camera-only remote node contributes."""
+    timestamp = time.time()
     return {
         DataType.RGB_IMAGES: {
-            REMOTE_CAMERA_NAME: RGBCameraData(
-                timestamp=REMOTE_TIMESTAMP, frame=REMOTE_FRAME
-            )
+            REMOTE_CAMERA_NAME: RGBCameraData(timestamp=timestamp, frame=REMOTE_FRAME)
         }
     }
 
 
 def remote_gripper_data() -> RemoteData:
     """The payload a gripper-only remote node contributes."""
+    timestamp = time.time()
     return {
         DataType.PARALLEL_GRIPPER_OPEN_AMOUNTS: {
-            name: ParallelGripperOpenAmountData(
-                timestamp=REMOTE_TIMESTAMP, open_amount=0.5
-            )
+            name: ParallelGripperOpenAmountData(timestamp=timestamp, open_amount=0.5)
             for name in REMOTE_GRIPPER_NAMES
         }
     }
@@ -71,7 +70,7 @@ def remote_sync_point(*payloads: RemoteData) -> SynchronizedPoint:
     data: RemoteData = {}
     for payload in payloads:
         data.update(payload)
-    return SynchronizedPoint(timestamp=REMOTE_TIMESTAMP, data=data)
+    return SynchronizedPoint(timestamp=time.time(), data=data)
 
 
 @pytest.fixture(autouse=True)

@@ -3,6 +3,7 @@
 This module tests the DirectPolicy and other core endpoint classes.
 """
 
+import time
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -22,7 +23,11 @@ import neuracore as nc
 import neuracore.api.endpoints as endpoints
 from neuracore.core.const import API_URL
 from neuracore.core.endpoint import DirectPolicy
-from neuracore.core.exceptions import InsufficientSynchronizedPointError, RobotError
+from neuracore.core.exceptions import (
+    InsufficientSynchronizedPointError,
+    RobotError,
+    StaleSynchronizedPointError,
+)
 from tests.unit.conftest import TEST_API_KEY
 from tests.unit.ml.conftest import (
     REMOTE_CAMERA_NAME,
@@ -1115,6 +1120,92 @@ def test_predict_times_out_when_trace_never_arrives(
 def test_predict_rejects_negative_timeout():
     with pytest.raises(ValueError, match="non-negative"):
         DirectPolicy.predict(MagicMock(), timeout=-1)
+
+
+@patch("neuracore.ml.utils.policy_inference.PolicyInference")
+def test_predict_waits_until_stale_traces_are_refreshed(
+    mock_policy_inference_class,
+    temp_config_dir,
+    mock_auth_requests,
+    reset_neuracore,
+    mocked_org_id,
+    monkeypatch,
+    mock_model_path,
+):
+    """predict() keeps polling while continuous traces are stale, then succeeds."""
+    _login_and_connect_robot(mock_auth_requests, mocked_org_id)
+    mock_policy = MagicMock()
+    mock_policy.input_embodiment_description = {
+        DataType.JOINT_POSITIONS: _indexed_names(*REMOTE_JOINT_NAMES),
+    }
+    mock_policy.output_embodiment_description = MULTI_NODE_OUTPUT_EMBODIMENT_DESCRIPTION
+    mock_policy.return_value = _mock_policy_output(
+        MULTI_NODE_OUTPUT_EMBODIMENT_DESCRIPTION
+    )
+    mock_policy_inference_class.return_value = mock_policy
+    policy = DirectPolicy(
+        input_embodiment_description=mock_policy.input_embodiment_description,
+        output_embodiment_description=MULTI_NODE_OUTPUT_EMBODIMENT_DESCRIPTION,
+        model_path=mock_model_path,
+        org_id="test_org",
+        include_remote=False,
+    )
+
+    nc.log_joint_positions(
+        positions={name: 0.5 for name in REMOTE_JOINT_NAMES},
+        timestamp=time.time() - 2.0,
+    )
+
+    def refresh(_seconds: float) -> None:
+        nc.log_joint_positions(positions={name: 0.5 for name in REMOTE_JOINT_NAMES})
+
+    monkeypatch.setattr("neuracore.core.endpoint.time.sleep", refresh)
+
+    predictions = policy.predict(timeout=5)
+
+    assert DataType.JOINT_TARGET_POSITIONS in predictions
+    mock_policy.assert_called_once()
+
+
+@patch("neuracore.ml.utils.policy_inference.PolicyInference")
+def test_predict_times_out_when_traces_stay_stale(
+    mock_policy_inference_class,
+    temp_config_dir,
+    mock_auth_requests,
+    reset_neuracore,
+    mocked_org_id,
+    mock_model_path,
+):
+    """A zero timeout fails immediately when continuous traces are already stale."""
+    _login_and_connect_robot(mock_auth_requests, mocked_org_id)
+    mock_policy = MagicMock()
+    mock_policy.input_embodiment_description = {
+        DataType.JOINT_POSITIONS: _indexed_names(*REMOTE_JOINT_NAMES),
+    }
+    mock_policy.output_embodiment_description = MULTI_NODE_OUTPUT_EMBODIMENT_DESCRIPTION
+    mock_policy.return_value = _mock_policy_output(
+        MULTI_NODE_OUTPUT_EMBODIMENT_DESCRIPTION
+    )
+    mock_policy_inference_class.return_value = mock_policy
+    policy = DirectPolicy(
+        input_embodiment_description=mock_policy.input_embodiment_description,
+        output_embodiment_description=MULTI_NODE_OUTPUT_EMBODIMENT_DESCRIPTION,
+        model_path=mock_model_path,
+        org_id="test_org",
+        include_remote=False,
+    )
+
+    nc.log_joint_positions(
+        positions={name: 0.5 for name in REMOTE_JOINT_NAMES},
+        timestamp=time.time() - 2.0,
+    )
+
+    with pytest.raises(InsufficientSynchronizedPointError, match="fresh traces"):
+        policy.predict(timeout=0)
+
+    mock_policy.assert_not_called()
+    with pytest.raises(StaleSynchronizedPointError):
+        nc.get_latest_sync_point(include_remote=False)
 
 
 @patch("neuracore.ml.utils.policy_inference.PolicyInference")

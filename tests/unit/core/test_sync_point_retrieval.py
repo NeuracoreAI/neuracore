@@ -1,4 +1,5 @@
 import re
+import time
 import warnings
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -13,7 +14,7 @@ import neuracore as nc
 import neuracore.core.get_latest_sync_point as sync_point_module
 from neuracore.api.logging import ExperimentalPointCloudWarning
 from neuracore.core.const import API_URL
-from neuracore.core.exceptions import RobotError
+from neuracore.core.exceptions import RobotError, StaleSynchronizedPointError
 from neuracore.core.get_latest_sync_point import (
     get_latest_sync_point as core_get_latest_sync_point,
 )
@@ -412,3 +413,91 @@ def test_sync_point_without_a_connected_robot_raises_robot_error(reset_neuracore
     """Test collecting a sync point with no connected robot raises RobotError."""
     with pytest.raises(RobotError, match="No active robot"):
         core_get_latest_sync_point(include_remote=False)
+
+
+def _connect_robot_for_sync_point(mock_auth_requests) -> None:
+    nc.login("test_api_key")
+    mock_auth_requests.post(
+        re.compile(f"{API_URL}/org/[^/]+/robots(\\?.*)?"),
+        json={"robot_id": "mock_robot_id", "has_urdf": False, "archived": False},
+        status_code=200,
+    )
+    nc.connect_robot("test-robot")
+
+
+def test_fresh_continuous_samples_are_returned(
+    temp_config_dir,
+    mock_auth_requests,
+    reset_neuracore,
+    mocked_org_id,
+):
+    """A just-logged joint sample is inside the default freshness window."""
+    _connect_robot_for_sync_point(mock_auth_requests)
+    nc.log_joint_positions({"joint1": 0.4})
+
+    sync_point = nc.get_latest_sync_point(include_remote=False)
+
+    assert sync_point.data[DataType.JOINT_POSITIONS]["joint1"].value == 0.4
+
+
+def test_stale_continuous_samples_raise(
+    temp_config_dir,
+    mock_auth_requests,
+    reset_neuracore,
+    mocked_org_id,
+):
+    """A continuous sample older than the window is rejected."""
+    _connect_robot_for_sync_point(mock_auth_requests)
+    nc.log_joint_positions({"joint1": 0.4}, timestamp=time.time() - 2.0)
+
+    with pytest.raises(StaleSynchronizedPointError, match="JOINT_POSITIONS:joint1"):
+        nc.get_latest_sync_point(include_remote=False)
+
+
+def test_old_language_and_done_are_returned(
+    temp_config_dir,
+    mock_auth_requests,
+    reset_neuracore,
+    mocked_org_id,
+):
+    """One-shot traces stay available after the continuous window has passed."""
+    _connect_robot_for_sync_point(mock_auth_requests)
+    stale_at = time.time() - 5.0
+    nc.log_joint_positions({"joint1": 0.4})
+    nc.log_language(name="instruction", language="pick", timestamp=stale_at)
+    nc.log_done(False, timestamp=stale_at)
+
+    sync_point = nc.get_latest_sync_point(include_remote=False)
+
+    assert sync_point.data[DataType.LANGUAGE]["instruction"].text == "pick"
+    assert sync_point.data[DataType.DONE]["done"].done is False
+    assert sync_point.data[DataType.JOINT_POSITIONS]["joint1"].value == 0.4
+
+
+def test_max_age_none_returns_stale_continuous_samples(
+    temp_config_dir,
+    mock_auth_requests,
+    reset_neuracore,
+    mocked_org_id,
+):
+    """Disabling the window restores last-sample retrieval."""
+    _connect_robot_for_sync_point(mock_auth_requests)
+    nc.log_joint_positions({"joint1": 0.4}, timestamp=time.time() - 2.0)
+
+    sync_point = nc.get_latest_sync_point(include_remote=False, max_age_s=None)
+
+    assert sync_point.data[DataType.JOINT_POSITIONS]["joint1"].value == 0.4
+
+
+def test_negative_max_age_raises_value_error(
+    temp_config_dir,
+    mock_auth_requests,
+    reset_neuracore,
+    mocked_org_id,
+):
+    """A negative window is rejected before samples are inspected."""
+    _connect_robot_for_sync_point(mock_auth_requests)
+    nc.log_joint_positions({"joint1": 0.4})
+
+    with pytest.raises(ValueError, match="max_age_s"):
+        nc.get_latest_sync_point(include_remote=False, max_age_s=-0.1)
