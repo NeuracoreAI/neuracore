@@ -325,7 +325,7 @@ class TestAlgorithmPerformance:
                 name=endpoint_name,
                 input_embodiment_description=INPUT_EMBODIMENT_DESCRIPTION,
                 output_embodiment_description=OUTPUT_EMBODIMENT_DESCRIPTION,
-                ttl=60 * 30,
+                ttl=60 * 90,
                 gpu_type=GPUType(
                     algorithm_config_entry.get("gpu_type", DEFAULT_GPU_TYPE)
                 ),
