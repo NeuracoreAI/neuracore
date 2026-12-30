@@ -29,6 +29,7 @@ from neuracore.ml.trainers.batch_autotuner import (
     _predict_batch_size,
     _probe_batch_size,
     _probe_session_worker,
+    _rebuild_probe_optimizers,
     _resolve_batch_size_under_ddp,
     find_optimal_batch_size,
     is_valid_batch_size,
@@ -464,6 +465,18 @@ def test_probe_worker_routes_logs_by_level(capsys):
     assert "Unhandled exception while probing batch size 8" in err_lines[1]
     assert err_lines[2] == "Traceback (most recent call last):"
     assert err_lines[-1] == "ValueError: probe exploded"
+
+
+def test_rebuild_probe_optimizers_drops_previous_state():
+    """Each probe starts with a new optimizer so Adam state is built at that batch."""
+    model = DummyModel(torch.device("cpu"))
+    first = _rebuild_probe_optimizers(model, None, torch.device("cpu"))
+    first[0].state[model.weight]["momentum_buffer"] = torch.tensor(1.0)
+
+    second = _rebuild_probe_optimizers(model, first, torch.device("cpu"))
+
+    assert second[0] is not first[0]
+    assert second[0].state == {}
 
 
 def test_probe_batch_size_returns_false_on_torch_cuda_oom():
@@ -966,7 +979,7 @@ def test_measure_batch_size_returns_probe_result():
 
 
 def test_probe_batch_size_rejects_allocator_retries():
-    """A completed probe that retried allocations is not a fit."""
+    """A completed probe that retried allocations after warmup is not a fit."""
     model = MagicMock()
     model.configure_optimizers.return_value = []
     device = torch.device("cuda:0")
@@ -977,7 +990,13 @@ def test_probe_batch_size_rejects_allocator_retries():
         patch("torch.cuda.is_available", return_value=True),
         patch("torch.cuda.reset_accumulated_memory_stats"),
         patch("torch.cuda.reset_peak_memory_stats"),
-        patch("torch.cuda.memory_stats", return_value={"num_alloc_retries": 2}),
+        patch(
+            "torch.cuda.memory_stats",
+            side_effect=[
+                {"num_alloc_retries": 1},
+                {"num_alloc_retries": 3},
+            ],
+        ),
         patch("torch.cuda.max_memory_reserved", return_value=10 * GB),
         patch(
             "neuracore.ml.trainers.batch_autotuner._memory_budget_bytes",
@@ -996,6 +1015,45 @@ def test_probe_batch_size_rejects_allocator_retries():
         )
     assert result.fitted is False
     assert result.alloc_retries == 2
+
+
+def test_probe_batch_size_ignores_warmup_allocator_retries():
+    """Retries that happen only while warmup builds one-off state still fit."""
+    model = MagicMock()
+    model.configure_optimizers.return_value = []
+    device = torch.device("cuda:0")
+    with (
+        patch("neuracore.ml.trainers.batch_autotuner.MemoryMonitor"),
+        patch("neuracore.ml.trainers.batch_autotuner.DataLoader"),
+        patch("neuracore.ml.trainers.batch_autotuner._train_probe"),
+        patch("torch.cuda.is_available", return_value=True),
+        patch("torch.cuda.reset_accumulated_memory_stats"),
+        patch("torch.cuda.reset_peak_memory_stats"),
+        patch(
+            "torch.cuda.memory_stats",
+            side_effect=[
+                {"num_alloc_retries": 2},
+                {"num_alloc_retries": 2},
+            ],
+        ),
+        patch("torch.cuda.max_memory_reserved", return_value=10 * GB),
+        patch(
+            "neuracore.ml.trainers.batch_autotuner._memory_budget_bytes",
+            return_value=(90 * GB, 100 * GB, 0),
+        ),
+        patch("torch.cuda.synchronize"),
+        patch("torch.cuda.empty_cache"),
+    ):
+        result = _probe_batch_size(
+            model=model,
+            train_dataset=DummyDataset(length=32),
+            train_dataloader_kwargs={},
+            num_iterations=2,
+            batch_size=8,
+            device=device,
+        )
+    assert result.fitted is True
+    assert result.alloc_retries == 0
 
 
 @pytest.fixture
@@ -1264,6 +1322,25 @@ def test_find_optimal_reuses_cache(dummy_cfg_and_dataset, tmp_path, caplog):
     mock_estimate.assert_called_once()
     assert "cache hit" in caplog.text
     assert list(tmp_path.glob("*.json"))
+
+
+def test_cache_key_changes_with_cuda_alloc_conf(dummy_cfg_and_dataset, monkeypatch):
+    """Allocator settings belong in the cache key so old measurements are unused."""
+    from neuracore.ml.trainers.batch_autotuner import _cache_key
+
+    cfg, _, _, device = dummy_cfg_and_dataset
+    with patch(
+        "neuracore.ml.trainers.batch_autotuner._gpu_cache_identity",
+        return_value=("Tesla T4", 16 * GB),
+    ):
+        monkeypatch.setenv("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+        with_expandable = _cache_key(cfg, device, 1, 2, 512)
+        monkeypatch.setenv("PYTORCH_CUDA_ALLOC_CONF", "")
+        without_expandable = _cache_key(cfg, device, 1, 2, 512)
+
+    assert with_expandable is not None
+    assert without_expandable is not None
+    assert with_expandable != without_expandable
 
 
 def test_is_valid_batch_size_requires_ddp_agreement(dummy_cfg_and_dataset):

@@ -24,3 +24,5 @@ A local training run that registers again after a lost answer from Neuracore now
 Dataset import now keeps mapped `JOINT_TARGET_POSITIONS` by default, including when those values match the next step's joint positions. Pass `--skip-joint-targets-matching-next-state` to restore the previous behaviour of omitting those copied targets.
 
 `batch_size: auto` now trains at the largest per-GPU batch that fills 95% of GPU memory after subtracting memory held outside PyTorch. A fixed `batch_size` is accepted or rejected against that same target. Multi-GPU jobs recheck the chosen size under DistributedDataParallel, and the result is cached for the same GPU, model, and config.
+
+Batch-size probes now count allocator retries only after warmup, rebuild the optimizer for every probe so Adam state is created at the probed batch size, and run with `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`. The batch-size cache key includes that allocator setting.

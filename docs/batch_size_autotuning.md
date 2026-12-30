@@ -33,18 +33,26 @@ Memory outside PyTorch is whatever the driver and other processes hold beyond
 the PyTorch caching allocator. There is no second shrink of the batch.
 
 One subprocess builds the model once and runs every single-GPU probe, so an
-out-of-memory error in a probe does not kill the parent. A probe counts as a
-fit only when it avoids an out-of-memory error, the caching allocator does not
-retry, and the peak reserved memory stays within the budget. If the worker
-crashes, tuning raises instead of treating the crash as "batch too big".
+out-of-memory error in a probe does not kill the parent. Each probe builds a
+fresh optimizer, so Adam state is created on the warmup step at the probed
+batch size, matching a fresh training process. A probe counts as a fit only
+when it avoids an out-of-memory error, the caching allocator does not retry
+during the measured steps, and the peak reserved memory stays within the
+budget. Retries during warmup do not count: that step builds Adam state and
+other one-off allocations that later steps reuse. If the worker crashes,
+tuning raises instead of treating the crash as "batch too big".
+
+Training sets `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` so reserved
+memory stays close to allocated memory and depends less on allocation
+history. The batch-size cache key includes that allocator setting.
 
 Multi-GPU jobs take that candidate and run it again under
 DistributedDataParallel: three optimizer steps on every GPU, with
 `all_reduce(MAX)` of an out-of-memory flag so the ranks agree. If that probe
 does not fit, the same process group bisects down to the last size that does.
 
-The chosen size is cached per GPU, model, and config under
-`~/.neuracore/training/batch_size_cache`.
+The chosen size is cached per GPU, model, config, and CUDA allocator
+setting under `~/.neuracore/training/batch_size_cache`.
 
 ## The algorithm
 
@@ -60,7 +68,8 @@ The chosen size is cached per GPU, model, and config under
    candidate. If it does not, bisect between the last size that fit and the
    failed size.
 5. **On more than one GPU**, repeat the candidate under DDP for three steps. If
-   any rank runs out of memory, retries an allocation, or exceeds the budget,
+   any rank runs out of memory, retries an allocation after warmup, or exceeds
+   the budget,
    bisect inside that process group. The probe uses port `12356` so training
    can still open its process group on `12355`.
 
@@ -89,7 +98,8 @@ against the same budget.
   on this GPU.
 - **Batch 8 does not fit** → bisect between `min_batch_size` and 8.
 - **Flat memory** (slope ≤ 0) → probe `max_batch_size`, then bisect if needed.
-- **Allocator retries** → the probe does not fit, even if it returned.
+- **Allocator retries after warmup** → the probe does not fit, even if it
+  returned. Retries during warmup are ignored.
 - **Worker crash** → raise. The search does not step down.
 - **RAM** is still checked. A host-memory failure counts as not fitting.
 

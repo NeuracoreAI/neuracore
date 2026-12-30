@@ -39,6 +39,10 @@ from neuracore.ml.utils.preprocessing import resolve_input_output_preprocessing
 
 logger = logging.getLogger(__name__)
 
+# expandable_segments must be set before the CUDA caching allocator starts.
+# Training sets this in the process environment; keep a default here so a
+# probe worker that imported this module first still gets the same allocator.
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
 # Fraction of GPU memory the chosen batch may fill. Memory held outside
 # PyTorch (driver, other processes, NCCL once it exists) is subtracted.
@@ -69,13 +73,14 @@ class BatchProbeResult:
     """Result of probing a single batch size.
 
     Attributes:
-        fitted: True when the batch ran without OOM, without allocator retries,
-            and with peak reserved memory at or below the budget.
+        fitted: True when the batch ran without OOM, without allocator retries
+            after warmup, and with peak reserved memory at or below the budget.
         peak_reserved_bytes: Steady-state peak reserved GPU memory after warmup.
         total_bytes: Total VRAM of the probe device.
         outside_bytes: Memory held outside the PyTorch caching allocator.
         budget_bytes: ``MEMORY_TARGET * total - outside``.
-        alloc_retries: Caching-allocator retries observed during the probe.
+        alloc_retries: Caching-allocator retries observed during the measured
+            steps. Warmup retries are excluded.
     """
 
     fitted: bool
@@ -376,7 +381,7 @@ def _probe_session_worker(
     try:
         device = torch.device(device_str)
         model = model_factory().to(device)
-        optimizers = model.configure_optimizers()
+        optimizers: list[torch.optim.Optimizer] | None = None
     except BaseException as exc:
         worker_logger.exception("Unhandled exception while building the probe model")
         try:
@@ -393,6 +398,7 @@ def _probe_session_worker(
             return
         batch_size = int(command[1])
         try:
+            optimizers = _rebuild_probe_optimizers(model, optimizers, device)
             result = _probe_batch_size(
                 model=model,
                 train_dataset=train_dataset,
@@ -415,6 +421,29 @@ def _probe_session_worker(
             return
 
 
+def _rebuild_probe_optimizers(
+    model: NeuracoreModel,
+    optimizers: list[torch.optim.Optimizer] | None,
+    device: torch.device,
+) -> list[torch.optim.Optimizer]:
+    """Drop previous optimizer state so this probe builds it at the new batch.
+
+    Adam allocates its state on the first ``step()``. Reusing that state from
+    an earlier, smaller probe would measure a layout that validation and
+    training never have. Building a new optimizer allocates no GPU memory
+    until that first step, which warmup then runs at the probed batch size.
+    """
+    model.zero_grad(set_to_none=True)
+    if optimizers is not None:
+        for optimizer in optimizers:
+            optimizer.state.clear()
+        del optimizers
+    gc.collect()
+    if torch.cuda.is_available() and "cuda" in device.type:
+        torch.cuda.empty_cache()
+    return model.configure_optimizers()
+
+
 def _probe_batch_size(
     model: NeuracoreModel,
     train_dataset: Dataset,
@@ -427,15 +456,15 @@ def _probe_batch_size(
 ) -> BatchProbeResult:
     """Run one probe and measure steady-state reserved memory.
 
-    ``fitted`` is False for CUDA OOM, RAM OOM, allocator retries, or a peak
-    above the shared budget. Any other exception propagates.
+    ``fitted`` is False for CUDA OOM, RAM OOM, allocator retries after warmup,
+    or a peak above the shared budget. Any other exception propagates.
     """
     train_loader = None
     try:
         # RAM only. The GPU decision is the shared budget, not a second cap.
         memory_monitor = MemoryMonitor(max_ram_utilization=0.8, gpu_id=None)
         if optimizers is None:
-            optimizers = model.configure_optimizers()
+            optimizers = _rebuild_probe_optimizers(model, None, device)
 
         train_loader = DataLoader(
             train_dataset,
@@ -465,7 +494,11 @@ def _probe_batch_size(
                 forward_batch=forward_batch,
             )
 
+        retries_after_warmup = 0
         if torch.cuda.is_available():
+            retries_after_warmup = int(
+                torch.cuda.memory_stats(device).get("num_alloc_retries", 0)
+            )
             torch.cuda.reset_peak_memory_stats(device)
 
         _train_probe(
@@ -481,7 +514,10 @@ def _probe_batch_size(
         if not torch.cuda.is_available():
             return BatchProbeResult(fitted=False)
 
-        alloc_retries = int(torch.cuda.memory_stats(device).get("num_alloc_retries", 0))
+        alloc_retries = (
+            int(torch.cuda.memory_stats(device).get("num_alloc_retries", 0))
+            - retries_after_warmup
+        )
         peak_reserved_bytes = int(torch.cuda.max_memory_reserved(device))
         budget_bytes, total_bytes, outside_bytes = _memory_budget_bytes(device)
         fitted = alloc_retries == 0 and peak_reserved_bytes <= budget_bytes
@@ -884,7 +920,7 @@ def _ddp_probe_entry(
     device = torch.device("cuda", rank)
     try:
         model = model_factory().to(device)
-        optimizers = model.configure_optimizers()
+        optimizers: list[torch.optim.Optimizer] | None = None
         wrapped = DDP(
             NestedModule(model).to(device),
             device_ids=[rank],
@@ -892,11 +928,13 @@ def _ddp_probe_entry(
         )
 
         def fits(batch_size: int) -> tuple[bool, int, int]:
+            nonlocal optimizers
             local_bad = 0
             local_crash = 0
             peak = 0
             total = 0
             try:
+                optimizers = _rebuild_probe_optimizers(model, optimizers, device)
                 result = _probe_batch_size(
                     model=model,
                     train_dataset=train_dataset,
@@ -1097,6 +1135,7 @@ def _cache_key(
         "algorithm_id": cfg.get("algorithm_id"),
         "train_preprocessing": _config_fragment(cfg, "train_preprocessing"),
         "inference_preprocessing": _config_fragment(cfg, "inference_preprocessing"),
+        "cuda_alloc_conf": os.environ.get("PYTORCH_CUDA_ALLOC_CONF", ""),
     }
     blob = json.dumps(payload, sort_keys=True, default=str)
     return hashlib.sha256(blob.encode()).hexdigest()

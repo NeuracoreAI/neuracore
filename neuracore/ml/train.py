@@ -89,6 +89,9 @@ from neuracore.ml.utils.training_storage_handler import TrainingStorageHandler
 
 # Environment setup
 os.environ["PJRT_DEVICE"] = "GPU"
+# Must be set before the CUDA caching allocator starts. Spawned probe and DDP
+# workers inherit the value. Importing torch does not start that allocator.
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
 # Configure logging
 logger = logging.getLogger(__name__)
