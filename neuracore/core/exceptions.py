@@ -93,6 +93,12 @@ class InsufficientSynchronizedPointError(Exception):
     pass
 
 
+class StaleSynchronizedPointError(Exception):
+    """A continuous trace in a sync point is older than the allowed window."""
+
+    pass
+
+
 class TrainingRunError(Exception):
     """Exception raised for errors related to training runs."""
 

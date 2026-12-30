@@ -77,6 +77,8 @@ FRAME_SHAPE = (64, 64, 3)
 NODE_READY_TIMEOUT_S = 180
 NODE_JOIN_TIMEOUT_S = 15
 PREDICT_TIMEOUT_S = 60
+# Stay inside the default 1s sync-point freshness window.
+REPUBLISH_INTERVAL_S = 0.1
 
 DUMMY_DATASET_SAMPLES = 5
 TRAIN_BATCH_SIZE = 2
@@ -169,12 +171,17 @@ def _joint_node_worker(
     try:
         nc_remote.login()
         nc_remote.connect_robot(robot_name, instance=instance, overwrite=False)
-        nc_remote.log_joint_positions(
-            joint_positions, robot_name=robot_name, instance=instance
-        )
+
+        def publish() -> None:
+            nc_remote.log_joint_positions(
+                joint_positions, robot_name=robot_name, instance=instance
+            )
+
+        publish()
         result_queue.put({"ok": True, "node": "joints"})
         ready_event.set()
-        stop_event.wait()
+        while not stop_event.wait(REPUBLISH_INTERVAL_S):
+            publish()
     except BaseException:
         result_queue.put({
             "ok": False,
@@ -198,13 +205,18 @@ def _camera_node_worker(
     try:
         nc_remote.login()
         nc_remote.connect_robot(robot_name, instance=instance, overwrite=False)
-        for name, frame in frames.items():
-            nc_remote.log_rgb(
-                name=name, rgb=frame, robot_name=robot_name, instance=instance
-            )
+
+        def publish() -> None:
+            for name, frame in frames.items():
+                nc_remote.log_rgb(
+                    name=name, rgb=frame, robot_name=robot_name, instance=instance
+                )
+
+        publish()
         result_queue.put({"ok": True, "node": "camera"})
         ready_event.set()
-        stop_event.wait()
+        while not stop_event.wait(REPUBLISH_INTERVAL_S):
+            publish()
     except BaseException:
         result_queue.put({
             "ok": False,

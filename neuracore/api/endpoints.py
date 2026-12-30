@@ -24,6 +24,7 @@ from neuracore.core.endpoint import DirectPolicy, LocalServerPolicy, RemoteServe
 from neuracore.core.endpoint import policy as _policy
 from neuracore.core.endpoint import policy_local_server as _policy_local_server
 from neuracore.core.endpoint import policy_remote_server as _policy_remote_server
+from neuracore.core.get_latest_sync_point import DEFAULT_SYNC_POINT_MAX_AGE_S
 from neuracore.core.get_latest_sync_point import (
     check_remote_nodes_connected as _check_remote_nodes_connected,
 )
@@ -422,9 +423,17 @@ def delete_endpoint(endpoint_id: str) -> None:
 
 
 def get_latest_sync_point(
-    robot_name: str | None = None, instance: int = 0, include_remote: bool = True
+    robot_name: str | None = None,
+    instance: int = 0,
+    include_remote: bool = True,
+    max_age_s: float | None = DEFAULT_SYNC_POINT_MAX_AGE_S,
 ) -> SynchronizedPoint:
     """Creates a sync point from gathering data logged by a robot.
+
+    Continuous traces such as joints and cameras must have a sample no older
+    than ``max_age_s`` (1 second by default). Language and done flags are
+    one-shot and are returned regardless of age. Pass ``max_age_s=None`` to
+    return the last sample of every trace.
 
     Note after instantiation it can take time before data is available from
     all remote nodes as it sets up all the necessary connections. to get this
@@ -435,6 +444,8 @@ def get_latest_sync_point(
         instance: Optional instance number of the robot
         include_remote: whether to connect to remote nodes to gather their
             data. This is ignored if NEURACORE_CONSUME_LIVE_DATA is disabled.
+        max_age_s: Maximum age in seconds for continuous samples. Defaults
+            to 1.0. ``None`` disables the age check.
 
     Returns:
         The SynchronizedPoint consisting of the latest data recorded for each of the
@@ -442,9 +453,14 @@ def get_latest_sync_point(
 
     Raises:
         RobotError: If the robot is not initialized.
+        ValueError: If ``max_age_s`` is negative.
+        StaleSynchronizedPointError: If a continuous sample is older than
+            ``max_age_s``.
     """
     return _get_latest_sync_point(
-        robot=_get_robot(robot_name, instance), include_remote=include_remote
+        robot=_get_robot(robot_name, instance),
+        include_remote=include_remote,
+        max_age_s=max_age_s,
     )
 
 

@@ -49,13 +49,21 @@ def test_get_latest_data_from_multiple_nodes(execution_number: int):
 
     # 3. Log data from main process while waiting for the remote node.
     main_joint_velocities = {"j_vel_from_main": -0.5}
-    nc.log_joint_velocities(
-        main_joint_velocities, robot_name=robot_name, instance=instance
-    )
+
+    def publish_local() -> None:
+        nc.log_joint_velocities(
+            main_joint_velocities, robot_name=robot_name, instance=instance
+        )
+
+    publish_local()
 
     # Wait for the remote node to be up and to have logged its data.
-    is_ready = remote_ready_event.wait(timeout=MAXIMUM_WAITING_TIME_S)
-    assert is_ready, "Remote node process did not signal readiness in time."
+    ready_deadline = time.time() + MAXIMUM_WAITING_TIME_S
+    while not remote_ready_event.wait(timeout=0.1):
+        publish_local()
+        assert (
+            time.time() < ready_deadline
+        ), "Remote node process did not signal readiness in time."
 
     # 4. Fetch and verify data: Call get_latest_data and check the SynchronizedPoint.
     try:
@@ -65,7 +73,9 @@ def test_get_latest_data_from_multiple_nodes(execution_number: int):
         ):
             if time.time() - start_connection_time > MAXIMUM_WAITING_TIME_S:
                 assert False, "Timed out waiting for remote nodes to fully connect."
+            publish_local()
             time.sleep(0.25)
+        publish_local()
 
         sync_point = nc.get_latest_sync_point(
             robot_name=robot_name, instance=instance, include_remote=True

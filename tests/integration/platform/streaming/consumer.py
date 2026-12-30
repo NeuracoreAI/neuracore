@@ -12,6 +12,7 @@ from neuracore_types import DataType
 import neuracore as nc
 from neuracore.core.auth import get_auth
 from neuracore.core.const import API_URL
+from neuracore.core.exceptions import StaleSynchronizedPointError
 from neuracore.core.robot import Robot
 
 WAIT_SECONDS = 60
@@ -119,9 +120,12 @@ def wait_for_joint_positions(robot: Robot, joint_names: list[str]) -> dict[str, 
     """Wait until the consumer has the named joint positions and return them."""
 
     def poll() -> dict[str, float] | None:
-        sync_point = nc.get_latest_sync_point(
-            robot_name=robot.name, instance=robot.instance, include_remote=True
-        )
+        try:
+            sync_point = nc.get_latest_sync_point(
+                robot_name=robot.name, instance=robot.instance, include_remote=True
+            )
+        except StaleSynchronizedPointError:
+            return None
         if DataType.JOINT_POSITIONS not in sync_point.data:
             return None
         positions = sync_point[DataType.JOINT_POSITIONS]

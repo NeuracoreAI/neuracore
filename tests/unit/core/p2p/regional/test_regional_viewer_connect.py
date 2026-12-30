@@ -424,7 +424,6 @@ def _consumer_manager(session: Any) -> ClientConsumerStreamManager:
     manager.auth = MagicMock()
     manager.connections = {}
     manager._retained_data = {}
-    manager._retained_at = {}
     return manager
 
 
