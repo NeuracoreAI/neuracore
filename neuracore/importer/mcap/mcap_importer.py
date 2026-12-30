@@ -62,6 +62,7 @@ class MCAPDatasetImporter(NeuracoreDatasetImporter):
         debug_target_ee_frame: str | None = None,
         robot_id: str | None = None,
         new_session_label: str | None = None,
+        skip_joint_targets_matching_next_state: bool = False,
     ) -> None:
         """Initialize the MCAP dataset importer."""
         super().__init__(
@@ -81,6 +82,9 @@ class MCAPDatasetImporter(NeuracoreDatasetImporter):
             debug_target_ee_frame=debug_target_ee_frame,
             robot_id=robot_id,
             new_session_label=new_session_label,
+            skip_joint_targets_matching_next_state=(
+                skip_joint_targets_matching_next_state
+            ),
         )
         if max_workers is not None and max_workers > 1:
             self.logger.warning(

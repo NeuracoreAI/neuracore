@@ -52,6 +52,7 @@ neuracore importer import \
 - `--random-sample`: If set, import only this many episodes, chosen at random (useful for sampling subsets). A rerun samples the same episodes
 - `--new-session LABEL`: Import into a new import session with this label instead of resuming an earlier import of the same episodes
 - `--storage-limit`: Pause the import when disk usage reaches this limit. Accepts a size with unit: `kb`, `mb`, or `gb` (for example `10gb`, `500mb`). Default: `5gb`
+- `--skip-joint-targets-matching-next-state`: Skip importing `JOINT_TARGET_POSITIONS` when they match the next step's joint positions. Use this for datasets whose actions are copies of the next observation rather than commanded targets. By default, mapped joint target positions are imported.
 
 #### Resuming an Import
 
@@ -239,7 +240,7 @@ The importer supports the following data types:
         inverted: true
   ```
 
-- **JOINT_TARGET_POSITIONS**: Target joint positions issued to the robot (if action type is relative, the action values will be added on top of the current joint positions)
+- **JOINT_TARGET_POSITIONS**: Target joint positions issued to the robot (if action type is relative, the action values will be added on top of the current joint positions). Mapped joint targets are imported by default. Pass `--skip-joint-targets-matching-next-state` to omit them when they match the next step's joint positions.
   
   ```yaml
   JOINT_TARGET_POSITIONS:

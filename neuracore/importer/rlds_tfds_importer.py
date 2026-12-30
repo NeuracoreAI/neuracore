@@ -73,6 +73,7 @@ class RLDSAndTFDSDatasetImporterBase(NeuracoreDatasetImporter):
         debug_target_ee_frame: str | None = None,
         robot_id: str | None = None,
         new_session_label: str | None = None,
+        skip_joint_targets_matching_next_state: bool = False,
     ):
         """Initialize the RLDS/TFDS dataset importer.
 
@@ -98,6 +99,9 @@ class RLDSAndTFDSDatasetImporterBase(NeuracoreDatasetImporter):
             robot_id: ID of the Neuracore robot the workers record for.
             new_session_label: Imports into a separate session labelled with
                 this name instead of resuming an earlier import of the items.
+            skip_joint_targets_matching_next_state: If True, omit
+                JOINT_TARGET_POSITIONS when they match the next step's joint
+                positions. Defaults to False, so mapped joint targets are kept.
         """
         super().__init__(
             dataset_dir=dataset_dir,
@@ -116,6 +120,9 @@ class RLDSAndTFDSDatasetImporterBase(NeuracoreDatasetImporter):
             debug_target_ee_frame=debug_target_ee_frame,
             robot_id=robot_id,
             new_session_label=new_session_label,
+            skip_joint_targets_matching_next_state=(
+                skip_joint_targets_matching_next_state
+            ),
         )
         self.dataset_name = input_dataset_name
         self.builder_dir = self._resolve_builder_dir()
@@ -602,6 +609,7 @@ class RLDSDatasetImporter(RLDSAndTFDSDatasetImporterBase):
         debug_target_ee_frame: str | None = None,
         robot_id: str | None = None,
         new_session_label: str | None = None,
+        skip_joint_targets_matching_next_state: bool = False,
     ):
         """Initialize the RLDS/TFDS dataset importer.
 
@@ -627,6 +635,9 @@ class RLDSDatasetImporter(RLDSAndTFDSDatasetImporterBase):
             robot_id: ID of the Neuracore robot the workers record for.
             new_session_label: Imports into a separate session labelled with
                 this name instead of resuming an earlier import of the items.
+            skip_joint_targets_matching_next_state: If True, omit
+                JOINT_TARGET_POSITIONS when they match the next step's joint
+                positions. Defaults to False, so mapped joint targets are kept.
         """
         super().__init__(
             input_dataset_name=input_dataset_name,
@@ -646,6 +657,9 @@ class RLDSDatasetImporter(RLDSAndTFDSDatasetImporterBase):
             debug_target_ee_frame=debug_target_ee_frame,
             robot_id=robot_id,
             new_session_label=new_session_label,
+            skip_joint_targets_matching_next_state=(
+                skip_joint_targets_matching_next_state
+            ),
         )
 
 

@@ -54,6 +54,7 @@ def test_import_command_invokes_run_import_with_defaults(monkeypatch, tmp_path):
     assert called["random_sample"] is None
     assert called["new_session"] is None
     assert called["storage_limit"] == 5 * 1024**3
+    assert called["skip_joint_targets_matching_next_state"] is False
 
 
 def test_import_command_propagates_flags(monkeypatch, tmp_path):
@@ -93,6 +94,7 @@ def test_import_command_propagates_flags(monkeypatch, tmp_path):
             "retake",
             "--storage-limit",
             "500mb",
+            "--skip-joint-targets-matching-next-state",
         ],
         env={"TERM": "dumb", "NO_COLOR": "1"},
     )
@@ -106,6 +108,7 @@ def test_import_command_propagates_flags(monkeypatch, tmp_path):
     assert captured["random_sample"] == 3
     assert captured["new_session"] == "retake"
     assert captured["storage_limit"] == 500 * 1024**2
+    assert captured["skip_joint_targets_matching_next_state"] is True
 
 
 def test_import_command_handles_cli_error(monkeypatch, tmp_path, caplog):

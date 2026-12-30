@@ -62,6 +62,7 @@ class LeRobotDatasetImporter(NeuracoreDatasetImporter):
         debug_target_ee_frame: str | None = None,
         robot_id: str | None = None,
         new_session_label: str | None = None,
+        skip_joint_targets_matching_next_state: bool = False,
     ) -> None:
         """Initialize the LeRobot dataset importer.
 
@@ -87,6 +88,9 @@ class LeRobotDatasetImporter(NeuracoreDatasetImporter):
             robot_id: ID of the Neuracore robot the workers record for.
             new_session_label: Imports into a separate session labelled with
                 this name instead of resuming an earlier import of the items.
+            skip_joint_targets_matching_next_state: If True, omit
+                JOINT_TARGET_POSITIONS when they match the next step's joint
+                positions. Defaults to False, so mapped joint targets are kept.
         """
         super().__init__(
             dataset_dir=dataset_dir,
@@ -105,6 +109,9 @@ class LeRobotDatasetImporter(NeuracoreDatasetImporter):
             debug_target_ee_frame=debug_target_ee_frame,
             robot_id=robot_id,
             new_session_label=new_session_label,
+            skip_joint_targets_matching_next_state=(
+                skip_joint_targets_matching_next_state
+            ),
         )
         self.dataset_name = input_dataset_name
         self.dataset_dir = Path(dataset_dir)

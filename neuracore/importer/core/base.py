@@ -142,6 +142,7 @@ class NeuracoreDatasetImporter(ABC):
         debug_target_ee_frame: str | None = None,
         robot_id: str | None = None,
         new_session_label: str | None = None,
+        skip_joint_targets_matching_next_state: bool = False,
     ) -> None:
         """Initialize the base dataset importer.
 
@@ -169,6 +170,9 @@ class NeuracoreDatasetImporter(ABC):
             robot_id: ID of the Neuracore robot the workers record for.
             new_session_label: Imports into a separate session labelled with
                 this name instead of resuming an earlier import of the items.
+            skip_joint_targets_matching_next_state: If True, omit
+                JOINT_TARGET_POSITIONS when they match the next step's joint
+                positions. Defaults to False, so mapped joint targets are kept.
         """
         self.dataset_dir = Path(dataset_dir)
         self.dataset_config = dataset_config
@@ -202,6 +206,9 @@ class NeuracoreDatasetImporter(ABC):
         self.storage_limit = storage_limit
         self.random_sample = random_sample
         self.debug_target_ee_frame = (debug_target_ee_frame or "").strip() or None
+        self.skip_joint_targets_matching_next_state = (
+            skip_joint_targets_matching_next_state
+        )
         self.worker_errors: list[WorkerError] = []
         self._last_logged_timestamps_us: dict[tuple[DataType, str], int] = {}
         self._logged_error_keys: set[tuple[int | None, int | None, str]] = set()
@@ -492,19 +499,20 @@ class NeuracoreDatasetImporter(ABC):
                 self.pre_check_joint_target_positions[name] = []
             self.pre_check_joint_target_positions[name].append(data)
 
-    def _determine_skip_joint_target_positions(self) -> bool:
-        """Determine if joint target positions should be skipped.
+    def _joint_targets_match_next_state(self) -> bool:
+        """Return whether joint targets match the next step's joint positions.
 
-        If joint target positions being imported are equivalent to joint
-        positions in the next step, skip importing joint target positions
-        as they are not the actual target commands issued to the robot.
+        Some datasets store the next observation as the action. This check
+        compares each mapped joint target with the following step's joint
+        position.
 
         Args:
             None
         Returns:
-            True if joint target positions should be skipped, False otherwise.
+            True if joint target positions match the next step's joint
+            positions, False otherwise.
         """
-        skip_joint_target_positions = True
+        matches_next_state = True
         if DataType.JOINT_TARGET_POSITIONS in [
             config[0] for config in self.ordered_import_configs
         ]:
@@ -520,9 +528,9 @@ class NeuracoreDatasetImporter(ABC):
                 if not (
                     np.allclose(positions, targets, atol=JOINT_TARGET_CHECK_TOLERANCE)
                 ):
-                    skip_joint_target_positions = False
+                    matches_next_state = False
                     break
-        return skip_joint_target_positions
+        return matches_next_state
 
     def _validate_input_data(
         self, data_type: DataType, data: Any, format: DataFormat
@@ -1162,7 +1170,7 @@ class NeuracoreDatasetImporter(ABC):
         original_dry_run = self.dry_run
         self.dry_run = True
         self.pre_check = True
-        skip_joint_target_positions = False
+        matches_next_state = False
         try:
             self.logger.info(
                 "Pre-check: importing %s episode(s) with 1 worker.",
@@ -1184,22 +1192,33 @@ class NeuracoreDatasetImporter(ABC):
                 raise ImporterError(msg)
             if precheck_result_queue is not None:
                 try:
-                    skip_joint_target_positions = precheck_result_queue.get_nowait()
+                    matches_next_state = precheck_result_queue.get_nowait()
                 except Empty:
-                    skip_joint_target_positions = False
+                    matches_next_state = False
         finally:
             self.dry_run = original_dry_run
             self.pre_check = False
-            if skip_joint_target_positions:
-                self.ordered_import_configs = [
-                    c
-                    for c in self.ordered_import_configs
-                    if c[0] != DataType.JOINT_TARGET_POSITIONS
-                ]
-                self.logger.warning(
-                    "Joint target positions provided are equivalent to joint "
-                    "positions in next step. Skip importing joint target positions."
-                )
+            self._drop_joint_targets_matching_next_state(matches_next_state)
+
+    def _drop_joint_targets_matching_next_state(self, matches_next_state: bool) -> None:
+        """Omit mapped joint targets when the skip option is on and they match.
+
+        Args:
+            matches_next_state: True when pre-check found joint targets equal
+                to the next step's joint positions.
+        """
+        if not (self.skip_joint_targets_matching_next_state and matches_next_state):
+            return
+        self.ordered_import_configs = [
+            c
+            for c in self.ordered_import_configs
+            if c[0] != DataType.JOINT_TARGET_POSITIONS
+        ]
+        self.logger.warning(
+            "Joint target positions match the next step's joint positions. "
+            "Skipping joint target positions because "
+            "--skip-joint-targets-matching-next-state is set."
+        )
 
     def _import_items(self, items: Sequence[ImportItem], worker_count: int) -> None:
         live_status = "Live" if not self.dry_run else "Dry-run"
@@ -1316,7 +1335,7 @@ class NeuracoreDatasetImporter(ABC):
         can exit promptly. When *pause_event* is set (e.g. low disk),
         workers block at item boundaries until it is cleared.
         When *precheck_result_queue* is provided and pre_check is True,
-        the result of _determine_skip_joint_target_positions() is put on the queue.
+        the result of _joint_targets_match_next_state() is put on the queue.
         """
         self._worker_id = worker_id
         self._progress_queue = progress_queue
@@ -1369,7 +1388,11 @@ class NeuracoreDatasetImporter(ABC):
 
         if self.pre_check and precheck_result_queue is not None:
             try:
-                result = self._determine_skip_joint_target_positions()
+                result = (
+                    self._joint_targets_match_next_state()
+                    if self.skip_joint_targets_matching_next_state
+                    else False
+                )
                 precheck_result_queue.put(result)
             except Exception:  # noqa: BLE001
                 precheck_result_queue.put(False)

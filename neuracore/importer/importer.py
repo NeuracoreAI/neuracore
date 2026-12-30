@@ -213,6 +213,7 @@ def _run_import(
     random_sample: int | None = None,
     debug_target_ee_frame: str | None = None,
     new_session: str | None = None,
+    skip_joint_targets_matching_next_state: bool = False,
 ) -> None:
     """Execute the dataset import workflow."""
     args = SimpleNamespace(
@@ -229,6 +230,7 @@ def _run_import(
         storage_limit=storage_limit,
         debug_target_ee_frame=debug_target_ee_frame,
         new_session=new_session,
+        skip_joint_targets_matching_next_state=(skip_joint_targets_matching_next_state),
     )
 
     cli_args_validation(args)
@@ -441,6 +443,9 @@ def _run_dataset_import(
             debug_target_ee_frame=args.debug_target_ee_frame,
             robot_id=robot.id,
             new_session_label=args.new_session,
+            skip_joint_targets_matching_next_state=(
+                args.skip_joint_targets_matching_next_state
+            ),
         )
         importer.import_all()
     elif dataset_type == DatasetTypeConfig.MCAP:
@@ -463,6 +468,9 @@ def _run_dataset_import(
             debug_target_ee_frame=args.debug_target_ee_frame,
             robot_id=robot.id,
             new_session_label=args.new_session,
+            skip_joint_targets_matching_next_state=(
+                args.skip_joint_targets_matching_next_state
+            ),
         )
         importer.import_all()
     elif dataset_type == DatasetTypeConfig.RLDS:
@@ -485,6 +493,9 @@ def _run_dataset_import(
             debug_target_ee_frame=args.debug_target_ee_frame,
             robot_id=robot.id,
             new_session_label=args.new_session,
+            skip_joint_targets_matching_next_state=(
+                args.skip_joint_targets_matching_next_state
+            ),
         )
         importer.import_all()
     elif dataset_type == DatasetTypeConfig.LEROBOT:
@@ -507,6 +518,9 @@ def _run_dataset_import(
             debug_target_ee_frame=args.debug_target_ee_frame,
             robot_id=robot.id,
             new_session_label=args.new_session,
+            skip_joint_targets_matching_next_state=(
+                args.skip_joint_targets_matching_next_state
+            ),
         )
         importer.import_all()
     else:
