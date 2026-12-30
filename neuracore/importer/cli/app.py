@@ -128,6 +128,16 @@ def import_dataset(
             "END_EFFECTOR_TARGET_POSES using this end-effector frame name."
         ),
     ),
+    skip_joint_targets_matching_next_state: bool = typer.Option(
+        False,
+        "--skip-joint-targets-matching-next-state",
+        help=(
+            "Skip importing JOINT_TARGET_POSITIONS when they match the next "
+            "step's joint positions. Use this for datasets whose actions are "
+            "copies of the next observation rather than commanded targets. "
+            "By default, mapped joint target positions are imported."
+        ),
+    ),
 ) -> None:
     """Import a dataset into Neuracore using the provided configuration."""
     try:
@@ -149,6 +159,9 @@ def import_dataset(
             storage_limit=storage_limit_bytes,
             debug_target_ee_frame=debug_target_ee_frame,
             new_session=new_session,
+            skip_joint_targets_matching_next_state=(
+                skip_joint_targets_matching_next_state
+            ),
         )
     except (
         CLIError,

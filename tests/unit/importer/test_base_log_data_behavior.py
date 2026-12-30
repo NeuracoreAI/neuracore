@@ -245,28 +245,28 @@ def test_log_data_ik_requested_raises_without_robot_utils():
         importer._log_data(DataType.JOINT_POSITIONS, [0] * 7, item, format_cfg, 7.0)
 
 
-def test_determine_skip_joint_target_positions_true_when_shift_matches():
-    """Skip joint targets when targets match next-step positions (one joint)."""
+def test_joint_targets_match_next_state_true_when_shift_matches():
+    """Detect when joint targets match next-step positions (one joint)."""
     importer = object.__new__(_ConcreteImporter)
     importer.ordered_import_configs = [(DataType.JOINT_TARGET_POSITIONS, object())]
     importer.pre_check_joint_positions = {"joint1": [1.0, 2.0, 3.0]}
     importer.pre_check_joint_target_positions = {"joint1": [2.0, 3.0, 999.0]}
 
-    assert importer._determine_skip_joint_target_positions() is True
+    assert importer._joint_targets_match_next_state() is True
 
 
-def test_determine_skip_joint_target_positions_false_when_values_differ():
-    """Do not skip when shifted positions and targets disagree."""
+def test_joint_targets_match_next_state_false_when_values_differ():
+    """Return false when shifted positions and targets disagree."""
     importer = object.__new__(_ConcreteImporter)
     importer.ordered_import_configs = [(DataType.JOINT_TARGET_POSITIONS, object())]
     importer.pre_check_joint_positions = {"joint1": [1.0, 2.0, 3.0]}
     importer.pre_check_joint_target_positions = {"joint1": [0.0, 9.0, 2.0]}
 
-    assert importer._determine_skip_joint_target_positions() is False
+    assert importer._joint_targets_match_next_state() is False
 
 
-def test_determine_skip_joint_target_positions_true_for_multiple_joints():
-    """Skip only when the shift relation holds for every joint."""
+def test_joint_targets_match_next_state_true_for_multiple_joints():
+    """Match only when the shift relation holds for every joint."""
     importer = object.__new__(_ConcreteImporter)
     importer.ordered_import_configs = [(DataType.JOINT_TARGET_POSITIONS, object())]
     importer.pre_check_joint_positions = {
@@ -278,11 +278,11 @@ def test_determine_skip_joint_target_positions_true_for_multiple_joints():
         "joint2": [11.0, 12.0, 999.0],
     }
 
-    assert importer._determine_skip_joint_target_positions() is True
+    assert importer._joint_targets_match_next_state() is True
 
 
-def test_determine_skip_joint_target_positions_false_if_one_joint_differs():
-    """A mismatch on any joint prevents skipping joint target imports."""
+def test_joint_targets_match_next_state_false_if_one_joint_differs():
+    """A mismatch on any joint means the targets are not next-step copies."""
     importer = object.__new__(_ConcreteImporter)
     importer.ordered_import_configs = [(DataType.JOINT_TARGET_POSITIONS, object())]
     importer.pre_check_joint_positions = {
@@ -294,7 +294,59 @@ def test_determine_skip_joint_target_positions_false_if_one_joint_differs():
         "joint2": [11.0, 99.0, 999.0],
     }
 
-    assert importer._determine_skip_joint_target_positions() is False
+    assert importer._joint_targets_match_next_state() is False
+
+
+def _importer_with_joint_targets() -> _ConcreteImporter:
+    """Build an importer that still has JOINT_TARGET_POSITIONS mapped."""
+    importer = object.__new__(_ConcreteImporter)
+    importer.logger = MagicMock()
+    importer.ordered_import_configs = [
+        (DataType.JOINT_POSITIONS, object()),
+        (DataType.JOINT_TARGET_POSITIONS, object()),
+    ]
+    return importer
+
+
+def test_drop_joint_targets_keeps_them_by_default_when_they_match_next_state():
+    """Mapped joint targets stay imported unless the skip option is set."""
+    importer = _importer_with_joint_targets()
+    importer.skip_joint_targets_matching_next_state = False
+
+    importer._drop_joint_targets_matching_next_state(True)
+
+    assert [data_type for data_type, _ in importer.ordered_import_configs] == [
+        DataType.JOINT_POSITIONS,
+        DataType.JOINT_TARGET_POSITIONS,
+    ]
+    importer.logger.warning.assert_not_called()
+
+
+def test_drop_joint_targets_omits_them_when_skip_option_matches_next_state():
+    """The skip option drops joint targets that match next-step positions."""
+    importer = _importer_with_joint_targets()
+    importer.skip_joint_targets_matching_next_state = True
+
+    importer._drop_joint_targets_matching_next_state(True)
+
+    assert [data_type for data_type, _ in importer.ordered_import_configs] == [
+        DataType.JOINT_POSITIONS,
+    ]
+    importer.logger.warning.assert_called_once()
+
+
+def test_drop_joint_targets_keeps_them_when_skip_option_values_differ():
+    """The skip option leaves joint targets in place when they are real commands."""
+    importer = _importer_with_joint_targets()
+    importer.skip_joint_targets_matching_next_state = True
+
+    importer._drop_joint_targets_matching_next_state(False)
+
+    assert [data_type for data_type, _ in importer.ordered_import_configs] == [
+        DataType.JOINT_POSITIONS,
+        DataType.JOINT_TARGET_POSITIONS,
+    ]
+    importer.logger.warning.assert_not_called()
 
 
 def test_get_ordered_import_configs_default_order_preserved():

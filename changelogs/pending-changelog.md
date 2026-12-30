@@ -20,3 +20,5 @@ A local training run now reports itself to Neuracore and takes one compute licen
 A local training run now registers with Neuracore before data synchronization, so the web app shows the run at once, and a run with no free compute license stops before the synchronization starts. The run sends heartbeats and reports its phase (statistics, batch size tuning, training) while it prepares to train. An algorithm that is not uploaded to Neuracore now fails the run before synchronization.
 
 A local training run that registers again after a lost answer from Neuracore now gets its own training job back, and does not stop with a `ComputeLicenseError` caused by that job.
+
+Dataset import now keeps mapped `JOINT_TARGET_POSITIONS` by default, including when those values match the next step's joint positions. Pass `--skip-joint-targets-matching-next-state` to restore the previous behaviour of omitting those copied targets.
