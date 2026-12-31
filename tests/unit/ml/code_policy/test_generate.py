@@ -350,6 +350,7 @@ def test_prompt_points_at_the_demonstration_directory():
     assert "held-rec" in text
     assert "9.0" not in text
     assert "policy.py" in text
+    assert "may call id" in text
     assert "fit.py" in text
     assert "README.md" in text
     assert "feature_robustness" in text

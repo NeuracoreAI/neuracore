@@ -39,6 +39,7 @@ _CLI_WORKSPACE_PROMPT = (
     "and on_action_issued(action). "
     "policy.py reads fitted constants from the global PARAMETERS and does not "
     "import os or call open. "
+    "policy.py may call id and the other builtins the worker allows. "
     "fit.py may import os and open the workspace under "
     'if __name__ == "__main__". '
     "fit.py must read every step and every camera frame. "
@@ -122,6 +123,7 @@ _QWEN_WORKSPACE_PROMPT = (
     "and on_action_issued(action). "
     "policy.py reads fitted constants from the global PARAMETERS and does not "
     "import os or call open. "
+    "policy.py may call id and the other builtins the worker allows. "
     "fit.py may import os and open the workspace under "
     'if __name__ == "__main__". '
     "fit.py must read every step and every camera frame. "

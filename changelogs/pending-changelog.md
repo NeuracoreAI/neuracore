@@ -28,3 +28,5 @@ Code policy jobs now log the run settings, recording-load progress, workspace up
 Claude code policy jobs now stream session details into the job log while the CLI is running: lock wait, session start, clipped thinking traces with their original length, assistant text, tool calls, clipped tool results, API retries, and the session end with turns, duration, and token counts. The log used to show only file writes and a heartbeat until Claude exited.
 
 Code policy checks now explain each question in plain language, including the worker notes and the numbers under the table. A check figure or series chart is required to carry a title, named axes with units, and a legend. A check may also store `plot` labels that the console uses for the series chart.
+
+A code policy may now call `id`. The worker sandbox used to omit that builtin, so a policy that cached fitted constants with `id(PARAMETERS)` loaded and then failed on the first `predict` with `name 'id' is not defined`. The generation prompt now says that `id` and the other allowed builtins may be used.

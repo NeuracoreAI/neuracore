@@ -361,6 +361,20 @@ def test_fit_may_import_io():
         load_policy("import io\n\nclass Policy:\n    pass\n")
 
 
+def test_policy_may_call_id_on_parameters():
+    source = (
+        "class Policy:\n"
+        "    def __init__(self):\n"
+        "        self.key = id(PARAMETERS)\n"
+        "    def predict(self, observation, horizon):\n"
+        "        return id(PARAMETERS) == self.key\n"
+    )
+    policy = load_policy(source, '{"gain": 3}')
+    assert isinstance(policy.key, int)
+    assert policy.predict({}, 1) is True
+    load_fit("from policy import Policy\n", source, '{"gain": 3}')
+
+
 def test_policy_reads_injected_parameters():
     source = (
         "class Policy:\n"

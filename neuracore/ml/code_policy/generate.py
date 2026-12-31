@@ -152,6 +152,8 @@ def _prompt(
         "functools, itertools, copy, dataclasses, enum, numpy, PIL, and scipy.",
         "No network and no neural network.",
         "policy.py reads fitted constants from the global PARAMETERS.",
+        "policy.py may call id and the other builtins the worker allows,",
+        "including len, range, isinstance, getattr, and print.",
         "Do not import os in policy.py and do not call open.",
         "Images for predict arrive in observation['images'].",
         "fit.py may import os and open manifest.json,",

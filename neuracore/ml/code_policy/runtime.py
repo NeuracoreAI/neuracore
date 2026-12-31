@@ -123,6 +123,7 @@ def _builtins() -> dict[str, Any]:
         "float",
         "int",
         "isinstance",
+        "id",
         "len",
         "list",
         "map",
