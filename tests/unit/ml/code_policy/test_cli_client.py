@@ -7,6 +7,7 @@ import threading
 import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from io import BytesIO
 
 import pytest
 from neuracore_types import CodePolicyProvider
@@ -279,6 +280,65 @@ def test_qwen_workspace_refuses_a_path_outside_it(monkeypatch, tmp_path):
     result = calls[1]["messages"][-1]["content"]
     assert "workspace" in result
     assert not (tmp_path.parent / "outside.txt").exists()
+
+
+def test_qwen_workspace_logs_a_text_reply_and_missing_files(
+    monkeypatch, tmp_path, caplog
+):
+    def fake_urlopen(request, timeout):
+        del request, timeout
+        return _response(
+            json.dumps({
+                "choices": [{
+                    "finish_reason": "stop",
+                    "message": {
+                        "role": "assistant",
+                        "content": "I cannot write files from here.",
+                    },
+                }],
+                "usage": {"total_tokens": 12},
+            }).encode()
+        )
+
+    monkeypatch.setattr(
+        "neuracore.ml.code_policy.clients.urllib.request.urlopen", fake_urlopen
+    )
+    client = CodingAgentClient(CodePolicyProvider.QWEN, "qwen4", "sk-qwen")
+    client.bind_workspace(str(tmp_path))
+
+    with (
+        caplog.at_level("INFO", logger="neuracore.ml.code_policy.clients"),
+        pytest.raises(RuntimeError, match="did not write policy.py") as raised,
+    ):
+        client.complete("write a policy")
+
+    message = str(raised.value)
+    assert "After 1 turns and 0 tool calls" in message
+    assert "finish=stop" in message
+    assert "policy.py=missing" in message
+    assert "I cannot write files from here." in message
+    assert "stopped without tool calls" in caplog.text
+    assert "Qwen turn 1/24" in caplog.text
+
+
+def test_qwen_http_error_includes_the_response_body(monkeypatch):
+    def fake_urlopen(request, timeout):
+        del timeout
+        raise urllib.error.HTTPError(
+            request.full_url,
+            400,
+            "Bad Request",
+            None,
+            BytesIO(b'{"error":"tools are not supported"}'),
+        )
+
+    monkeypatch.setattr(
+        "neuracore.ml.code_policy.clients.urllib.request.urlopen", fake_urlopen
+    )
+    client = CodingAgentClient(CodePolicyProvider.QWEN, "qwen4", "sk-qwen")
+
+    with pytest.raises(RuntimeError, match="tools are not supported"):
+        client.complete("write a policy")
 
 
 def test_bridge_forwards_effort_and_rejects_an_unknown_level(monkeypatch):
@@ -781,3 +841,37 @@ def test_tunnel_url_uses_the_bridge_port(monkeypatch):
     )
 
     assert _tunnel_url("http://127.0.0.1:4040", 8765) == "https://bridge.example"
+
+
+def test_tunnel_url_uses_the_public_hostname_when_the_bridge_is_internal(monkeypatch):
+    class Response:
+        def read(self):
+            return json.dumps({
+                "tunnels": [
+                    {
+                        "public_url": "https://neuracore-api.internal",
+                        "config": {"addr": "http://localhost:8000"},
+                    },
+                    {
+                        "public_url": "https://neuracore-bridge.internal",
+                        "config": {"addr": "http://localhost:8765"},
+                    },
+                    {
+                        "public_url": "https://shared.example",
+                        "config": {"addr": "http://localhost:8000"},
+                    },
+                ]
+            }).encode()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    monkeypatch.setattr(
+        "neuracore.ml.code_policy.cli_bridge.urlopen",
+        lambda *args, **kwargs: Response(),
+    )
+
+    assert _tunnel_url("http://127.0.0.1:4040", 8765) == "https://shared.example"

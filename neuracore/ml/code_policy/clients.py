@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import shutil
 import subprocess
@@ -16,6 +17,8 @@ from typing import Any, Protocol
 from neuracore_types import CodePolicyProvider
 
 from neuracore.ml.code_policy.figures import figures_from_payload, read_check_figures
+
+logger = logging.getLogger(__name__)
 
 CLI_BRIDGE_HEADER = "X-Code-Policy-Bridge"
 NGROK_SKIP_HEADER = "ngrok-skip-browser-warning"
@@ -36,6 +39,7 @@ _CLI_WORKSPACE_PROMPT = (
     "import os or call open. "
     "fit.py may import os and open the workspace under "
     'if __name__ == "__main__". '
+    "fit.py must read every step and every camera frame. "
     "You may also save PNG or JPEG files under checks/."
 )
 _BUNDLE_FILES = ("fit.py", "parameters.json", "fit_report.json", "README.md")
@@ -99,6 +103,7 @@ _QWEN_READ_CHARS = 60_000
 _QWEN_TOOL_RESULT_CHARS = 12_000
 _QWEN_LIST_LIMIT = 200
 _QWEN_RUN_TIMEOUT_SECONDS = 600
+_QWEN_LOG_CHARS = 800
 _QWEN_HIDDEN_ENV = frozenset({
     "NEURACORE_API_KEY",
     "CODE_POLICY_API_KEY",
@@ -114,6 +119,7 @@ _QWEN_WORKSPACE_PROMPT = (
     "import os or call open. "
     "fit.py may import os and open the workspace under "
     'if __name__ == "__main__". '
+    "fit.py must read every step and every camera frame. "
     "Run fit.py with run_python before you finish. "
     "You may also save PNG or JPEG files under checks/. "
     "recordings/ is read-only."
@@ -196,6 +202,55 @@ def _clip(text: str, limit: int) -> str:
     if len(text) <= limit:
         return text
     return text[:limit] + "\n... truncated"
+
+
+def _preview(value: Any, limit: int = _QWEN_LOG_CHARS) -> str:
+    """One-line clip of a model field for logs and job errors."""
+    if value is None:
+        text = ""
+    elif isinstance(value, str):
+        text = value
+    else:
+        try:
+            text = json.dumps(value, default=str)
+        except TypeError:
+            text = str(value)
+    text = " ".join(text.split())
+    return _clip(text, limit)
+
+
+def _bundle_status(workspace: str) -> str:
+    """Which required bundle files exist, with sizes."""
+    parts = []
+    for name in ("policy.py", *_BUNDLE_FILES):
+        path = os.path.join(workspace, name)
+        if os.path.isfile(path):
+            parts.append(f"{name}={os.path.getsize(path)}B")
+        else:
+            parts.append(f"{name}=missing")
+    return ", ".join(parts)
+
+
+def _tool_call_summary(call: dict) -> str:
+    """Tool name and path, without the written file text."""
+    function = call.get("function")
+    if not isinstance(function, dict):
+        return "unnamed"
+    name = function.get("name")
+    if not isinstance(name, str) or not name:
+        return "unnamed"
+    try:
+        args = _tool_arguments(call)
+    except (json.JSONDecodeError, ValueError, TypeError):
+        return name
+    path = args.get("path")
+    if not isinstance(path, str) or not path:
+        return name
+    if name == "write_file":
+        content = args.get("content")
+        size = len(content) if isinstance(content, str) else 0
+        return f"{name}({path}, {size} chars)"
+    return f"{name}({path})"
 
 
 def _workspace_path(root: str, relative: str) -> str:
@@ -504,6 +559,11 @@ class CodingAgentClient:
         try:
             with urllib.request.urlopen(request, timeout=timeout) as response:
                 return json.loads(response.read().decode())
+        except urllib.error.HTTPError as error:
+            detail = error.read().decode(errors="replace")[:500]
+            raise RuntimeError(
+                f"The coding agent request failed: {error}. {detail}"
+            ) from error
         except Exception as error:
             raise RuntimeError(f"The coding agent request failed: {error}") from error
 
@@ -523,7 +583,18 @@ class CodingAgentClient:
             {"role": "system", "content": _QWEN_WORKSPACE_PROMPT},
             {"role": "user", "content": prompt},
         ]
-        for _ in range(_QWEN_TOOL_TURNS):
+        turns_ran = 0
+        tools_ran = 0
+        last_finish = ""
+        last_content: Any = ""
+        last_message_keys: list[str] = []
+        logger.info(
+            "Qwen workspace session starting model=%s prompt_chars=%s files=%s",
+            self._model,
+            len(prompt),
+            _bundle_status(self._workspace),
+        )
+        for turn in range(1, _QWEN_TOOL_TURNS + 1):
             body = self._post(
                 QWEN_CHAT_URL,
                 {
@@ -534,24 +605,82 @@ class CodingAgentClient:
                 {"Authorization": f"Bearer {self._api_key}"},
                 timeout=QWEN_TIMEOUT_SECONDS,
             )
-            message = body["choices"][0]["message"]
-            if not isinstance(message, dict):
+            turns_ran = turn
+            choice = (body.get("choices") or [{}])[0]
+            if not isinstance(choice, dict):
+                logger.warning("Qwen turn %s returned a non-object choice.", turn)
                 break
+            finish = choice.get("finish_reason")
+            last_finish = finish if isinstance(finish, str) else ""
+            message = choice.get("message")
+            if not isinstance(message, dict):
+                logger.warning(
+                    "Qwen turn %s finish=%s returned a non-object message.",
+                    turn,
+                    last_finish or "none",
+                )
+                break
+            last_message_keys = sorted(str(key) for key in message)
+            last_content = message.get("content")
             calls = message.get("tool_calls")
+            summaries = (
+                [_tool_call_summary(call) for call in calls if isinstance(call, dict)]
+                if isinstance(calls, list)
+                else []
+            )
+            logger.info(
+                "Qwen turn %s/%s finish=%s tools=%s content=%s keys=%s usage=%s",
+                turn,
+                _QWEN_TOOL_TURNS,
+                last_finish or "none",
+                summaries or "none",
+                _preview(last_content) or "(empty)",
+                last_message_keys,
+                _preview(body.get("usage"), 200) or "none",
+            )
             messages.append(_assistant_turn(message))
             if not isinstance(calls, list) or not calls:
+                logger.warning(
+                    "Qwen turn %s stopped without tool calls. files=%s",
+                    turn,
+                    _bundle_status(self._workspace),
+                )
                 break
             for index, call in enumerate(calls):
                 if not isinstance(call, dict):
                     continue
+                result = _tool_result(self._workspace, call)
+                tools_ran += 1
+                logger.info(
+                    "Qwen tool %s -> %s",
+                    _tool_call_summary(call),
+                    _preview(result, 400),
+                )
                 messages.append({
                     "role": "tool",
                     "tool_call_id": call.get("id") or f"call_{index}",
-                    "content": _tool_result(self._workspace, call),
+                    "content": result,
                 })
             self._publish()
+        else:
+            logger.warning(
+                "Qwen reached the %s-turn limit. files=%s",
+                _QWEN_TOOL_TURNS,
+                _bundle_status(self._workspace),
+            )
         self._publish()
-        return _read_bundle(self._workspace, "Qwen agent")
+        try:
+            return _read_bundle(self._workspace, "Qwen agent")
+        except RuntimeError as error:
+            detail = (
+                f"After {turns_ran} turns and {tools_ran} tool calls, "
+                f"finish={last_finish or 'none'}, "
+                f"message_keys={last_message_keys or ['none']}, "
+                f"files: {_bundle_status(self._workspace)}. "
+                f"Last content: {_preview(last_content) or '(empty)'}"
+            )
+            logger.error("%s %s", error, detail)
+            raise RuntimeError(f"{error} {detail}") from error
 
     def _publish(self) -> None:
         """Hand the watcher a bundle when a file changed."""

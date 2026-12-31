@@ -539,8 +539,27 @@ def serve(host: str, port: int, token: str, upstream: str) -> _BridgeServer:
     return _BridgeServer((host, port), build_handler(token, upstream))
 
 
+def _https_url(tunnel: dict) -> str:
+    """Return the tunnel's https URL, or an empty string."""
+    public = str(tunnel.get("public_url", "")).rstrip("/")
+    if public.startswith("https://"):
+        return public
+    return ""
+
+
+def _is_internal_url(url: str) -> bool:
+    """Return whether this ngrok URL is reachable only inside the account."""
+    host = urlsplit(url).hostname or ""
+    return host == "internal" or host.endswith(".internal")
+
+
 def _tunnel_url(api: str, port: int) -> str:
-    """Return the https address of the tunnel that forwards to this bridge.
+    """Return the https address callers should use to reach this bridge.
+
+    A dedicated public tunnel for this port is used as-is. When the port is
+    published only as an internal endpoint, the shared public hostname on the
+    same agent is returned instead, because cluster jobs cannot reach
+    ``.internal``.
 
     Args:
         api: The ngrok agent API, such as ``http://127.0.0.1:4040``.
@@ -552,14 +571,24 @@ def _tunnel_url(api: str, port: int) -> str:
     with urlopen(f"{api.rstrip('/')}/api/tunnels", timeout=2) as response:
         payload = json.loads(response.read().decode())
     suffix = f":{port}"
+    bridge_url = ""
+    public_url = ""
     for tunnel in payload.get("tunnels", []):
         if not isinstance(tunnel, dict):
             continue
-        public = str(tunnel.get("public_url", ""))
+        url = _https_url(tunnel)
+        if not url:
+            continue
         config = tunnel.get("config")
         addr = str(config.get("addr", "")) if isinstance(config, dict) else ""
-        if public.startswith("https://") and addr.rstrip("/").endswith(suffix):
-            return public.rstrip("/")
+        if addr.rstrip("/").endswith(suffix):
+            bridge_url = url
+        elif not _is_internal_url(url) and not public_url:
+            public_url = url
+    if bridge_url and not _is_internal_url(bridge_url):
+        return bridge_url
+    if bridge_url and public_url:
+        return public_url
     return ""
 
 

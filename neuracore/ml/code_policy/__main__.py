@@ -29,8 +29,26 @@ from neuracore.ml.code_policy.workspace import (
     upload_workspace,
     write_workspace,
 )
+from neuracore.ml.logging.code_policy_log_streamer import CodePolicyLogStreamer
+from neuracore.ml.logging.json_line_formatter import JsonLineLogFormatter
+from neuracore.ml.logging.stream_handlers import build_stream_handlers
+from neuracore.ml.utils.code_policy_storage_handler import CodePolicyStorageHandler
 
 logger = logging.getLogger(__name__)
+
+
+def setup_logging(output_dir: Path) -> None:
+    """Write generation logs as JSON lines, the same way training does."""
+    output_dir.mkdir(parents=True, exist_ok=True)
+    file_handler = logging.FileHandler(output_dir / "generate.log")
+    file_handler.setFormatter(JsonLineLogFormatter())
+    handlers: list[logging.Handler] = [file_handler, *build_stream_handlers()]
+    logging.basicConfig(
+        level=logging.INFO,
+        handlers=handlers,
+        force=True,
+    )
+    logging.getLogger("neuracore").setLevel(logging.DEBUG)
 
 
 def _request(method: str, url: str, bearer: str, payload: dict | None = None) -> dict:
@@ -93,16 +111,22 @@ def _install_bridge_header() -> None:
     auth.get_headers = headers  # type: ignore[method-assign]
 
 
-def _synchronized(job: CodePolicyJob, org_id: str) -> SynchronizedDataset:
+def _login(org_id: str) -> None:
+    """Authenticate the SDK so log uploads can use the current organization."""
+    import neuracore as nc
+
+    _install_bridge_header()
+    nc.login()
+    nc.set_organization(org_id)
+
+
+def _synchronized(job: CodePolicyJob) -> SynchronizedDataset:
     """Load the dataset the way a training run does, at the job's frequency."""
     import neuracore as nc
     from neuracore.core.utils.embodiment_description_utils import (
         merge_cross_embodiment_description,
     )
 
-    _install_bridge_header()
-    nc.login()
-    nc.set_organization(org_id)
     dataset = nc.get_dataset(id=job.dataset_id)
     union = merge_cross_embodiment_description(
         job.input_cross_embodiment_description,
@@ -164,6 +188,8 @@ def main() -> None:
     parser.add_argument("--job-id", required=True)
     parser.add_argument("--org-id", required=True)
     args = parser.parse_args()
+    log_dir = Path(tempfile.mkdtemp(prefix="code-policy-logs-"))
+    setup_logging(log_dir)
     api_url = os.environ["NEURACORE_API_URL"].rstrip("/")
     api_key = os.environ["NEURACORE_API_KEY"]
     token = _access_token(api_url, api_key)
@@ -172,25 +198,41 @@ def main() -> None:
     bridge_token = os.environ.get("CODE_POLICY_CLI_TOKEN", "")
     job_url = f"{api_url}/org/{args.org_id}/code-policies/jobs/{args.job_id}"
     job = CodePolicyJob.model_validate(_request("GET", job_url, token))
-    client: ModelClient
-    effort = job.effort.value if job.effort is not None else None
-    if model_key:
-        client = CodingAgentClient(
-            job.provider,
-            job.model,
-            model_key,
-            effort if job.provider.value == "anthropic" else None,
-        )
-    elif job.provider.value == "anthropic":
-        client = ClaudeCliClient(job.model, bridge_url, bridge_token, effort)
-    else:
-        raise RuntimeError(
-            "OpenAI and Qwen need an API key. The Claude CLI is Anthropic only."
-        )
-    input_types = [data_type.value for data_type in job.input_data_types]
-    output_types = [data_type.value for data_type in job.output_data_types]
+    logger.info(
+        "Starting code policy job %s provider=%s model=%s dataset=%s",
+        job.id,
+        job.provider.value,
+        job.model,
+        job.dataset_id,
+    )
+    log_streamer: CodePolicyLogStreamer | None = None
     try:
-        synced = _synchronized(job, args.org_id)
+        _login(args.org_id)
+        storage_handler = CodePolicyStorageHandler(job_id=job.id)
+        log_streamer = CodePolicyLogStreamer(
+            storage_handler=storage_handler,
+            output_dir=log_dir,
+        )
+        log_streamer.start()
+        logger.info("Streaming generation logs for job %s", job.id)
+        client: ModelClient
+        effort = job.effort.value if job.effort is not None else None
+        if model_key:
+            client = CodingAgentClient(
+                job.provider,
+                job.model,
+                model_key,
+                effort if job.provider.value == "anthropic" else None,
+            )
+        elif job.provider.value == "anthropic":
+            client = ClaudeCliClient(job.model, bridge_url, bridge_token, effort)
+        else:
+            raise RuntimeError(
+                "OpenAI and Qwen need an API key. The Claude CLI is Anthropic only."
+            )
+        input_types = [data_type.value for data_type in job.input_data_types]
+        output_types = [data_type.value for data_type in job.output_data_types]
+        synced = _synchronized(job)
         directory = Path(tempfile.mkdtemp(prefix="code-policy-workspace-"))
         recordings = [
             recording_from_synced(
@@ -201,6 +243,7 @@ def main() -> None:
             )
             for index in range(len(synced))
         ]
+        logger.info("Loaded %s recordings for job %s", len(recordings), job.id)
         episodes = write_workspace(
             directory,
             recordings,
@@ -216,6 +259,7 @@ def main() -> None:
             and job.provider.value == CodePolicyProvider.QWEN.value
         ):
             client.bind_workspace(str(directory))
+            logger.info("Qwen workspace is %s", directory)
 
         def save(bundle: PolicyBundle) -> None:
             _post_output(f"{job_url}/output", token, bundle)
@@ -232,7 +276,47 @@ def main() -> None:
             WorkspaceFrames(directory),
             on_output=save,
         )
+        status = (
+            CodePolicyJobStatus.COMPLETED
+            if result.policy_source
+            else CodePolicyJobStatus.FAILED
+        )
+        _post_complete(
+            f"{job_url}/complete",
+            token,
+            {
+                "status": status.value,
+                "error": result.error,
+                "policy_source": result.policy_source,
+                "fit_source": result.fit_source,
+                "parameters": result.parameters,
+                "fit_report": result.fit_report,
+                "readme": result.readme,
+                "check_figures": result.check_figures,
+                "selected_candidate": result.selected_candidate,
+                "candidates": [
+                    candidate.model_dump() for candidate in result.candidates
+                ],
+                "rollouts": [
+                    rollout.model_dump(mode="json") for rollout in result.rollouts
+                ],
+                "rollout_images": [
+                    image.model_dump() for image in result.rollout_images
+                ],
+            },
+        )
+        if status is CodePolicyJobStatus.FAILED:
+            logger.error(
+                "Code policy job %s failed: %s",
+                job.id,
+                result.error or "No candidate produced a policy.",
+            )
+            raise SystemExit(result.error or "No candidate produced a policy.")
+        logger.info("Code policy job %s completed.", job.id)
+    except SystemExit:
+        raise
     except Exception as error:
+        logger.exception("Code policy job %s failed before scoring.", job.id)
         _post_complete(
             f"{job_url}/complete",
             token,
@@ -244,33 +328,9 @@ def main() -> None:
             },
         )
         raise
-    status = (
-        CodePolicyJobStatus.COMPLETED
-        if result.policy_source
-        else CodePolicyJobStatus.FAILED
-    )
-    _post_complete(
-        f"{job_url}/complete",
-        token,
-        {
-            "status": status.value,
-            "error": result.error,
-            "policy_source": result.policy_source,
-            "fit_source": result.fit_source,
-            "parameters": result.parameters,
-            "fit_report": result.fit_report,
-            "readme": result.readme,
-            "check_figures": result.check_figures,
-            "selected_candidate": result.selected_candidate,
-            "candidates": [candidate.model_dump() for candidate in result.candidates],
-            "rollouts": [
-                rollout.model_dump(mode="json") for rollout in result.rollouts
-            ],
-            "rollout_images": [image.model_dump() for image in result.rollout_images],
-        },
-    )
-    if status is CodePolicyJobStatus.FAILED:
-        raise SystemExit(result.error or "No candidate produced a policy.")
+    finally:
+        if log_streamer is not None:
+            log_streamer.close()
 
 
 if __name__ == "__main__":

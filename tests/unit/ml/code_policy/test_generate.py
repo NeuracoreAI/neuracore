@@ -127,7 +127,7 @@ def test_stub_predictions_match_the_rollout_the_console_reads():
     assert rollout.frame == 0
 
 
-def test_scoring_issues_the_recorded_command():
+def test_scoring_issues_the_predicted_command():
     class Recorder:
         def __init__(self) -> None:
             self.issued: list[dict] = []
@@ -152,12 +152,44 @@ def test_scoring_issues_the_recorded_command():
 
     assert error == 2.5
     assert policy.issued == [
-        {"JOINT_POSITIONS": {"joint": [[1.0]]}},
-        {"JOINT_POSITIONS": {"joint": [[2.0]]}},
+        {"JOINT_POSITIONS": {"joint": [[0.0]]}},
     ]
 
 
-def test_rollout_predicts_once_per_action_window():
+def test_scoring_looks_at_every_frame():
+    frames = [
+        CodePolicyFrame(
+            frame=index,
+            inputs={"JOINT_POSITIONS": {"joint": [float(index)]}},
+            outputs={
+                "JOINT_POSITIONS": {"joint": [[float(index)], [float(index + 1)]]}
+            },
+        )
+        for index in range(5)
+    ]
+    recording = CodePolicyRecording(
+        recording_id="rec",
+        recording_name="demo",
+        robot_id="robot",
+        frames=frames,
+    )
+
+    class Counter:
+        def __init__(self) -> None:
+            self.seen: list[float] = []
+
+        def predict(self, observation: dict, horizon: int) -> dict:
+            current = observation["inputs"]["JOINT_POSITIONS"]["joint"][0]
+            self.seen.append(current)
+            return {"JOINT_POSITIONS": {"joint": [[current] for _ in range(horizon)]}}
+
+    policy = Counter()
+    _score_recording(policy, recording, ["JOINT_POSITIONS"], 2)
+
+    assert policy.seen == [0.0, 1.0, 2.0, 3.0, 4.0]
+
+
+def test_rollout_predicts_every_frame():
     frames = [
         CodePolicyFrame(
             frame=index,
@@ -187,9 +219,9 @@ def test_rollout_predicts_once_per_action_window():
     policy = Counter()
     rollouts, pictures = _rollout(policy, recording, ["JOINT_POSITIONS"], 2)
 
-    assert [rollout.frame for rollout in rollouts] == [0, 2, 4]
+    assert [rollout.frame for rollout in rollouts] == [0, 1, 2, 3, 4]
     assert pictures == []
-    assert policy.seen == [0.0, 2.0, 4.0]
+    assert policy.seen == [0.0, 1.0, 2.0, 3.0, 4.0]
 
 
 def test_rollout_saves_the_rgb_frame_it_saw():
@@ -317,6 +349,7 @@ def test_prompt_points_at_the_demonstration_directory():
     assert "README.md" in text
     assert "feature_robustness" in text
     assert "Replan only when" in text
+    assert "every frame" in text
     assert "Omit figures and series" in text
 
 
@@ -369,7 +402,8 @@ def test_a_named_figure_is_kept_and_a_bad_path_is_dropped():
     assert row["figures"] == ["checks/feature_robustness.png"]
     assert row["series"] == {"error": [0.1, 0.2]}
     assert result.check_figures == {"checks/feature_robustness.png": encoded}
-    assert report["checks"]["action_interface"] == {"passed": True, "note": "ok"}
+    assert report["checks"]["action_interface"]["passed"] is True
+    assert report["worker"]["checks_passed"] is False
 
 
 def test_each_model_reply_is_reported_before_the_next_starts():
@@ -385,7 +419,12 @@ def test_each_model_reply_is_reported_before_the_next_starts():
             if self.calls == 2:
                 assert [bundle.readme for bundle in seen] == ["first\n"]
             bundle = _bundle(STUB)
-            bundle.readme = "first\n" if self.calls == 1 else "second\n"
+            if self.calls == 1:
+                bundle.readme = "first\n"
+            elif self.calls == 2:
+                bundle.readme = "second\n"
+            else:
+                bundle.readme = f"repair-{self.calls - 2}\n"
             return bundle
 
     generate(
@@ -398,4 +437,35 @@ def test_each_model_reply_is_reported_before_the_next_starts():
         on_output=seen.append,
     )
 
-    assert [bundle.readme for bundle in seen] == ["first\n", "second\n"]
+    assert [bundle.readme for bundle in seen] == [
+        "first\n",
+        "second\n",
+        "repair-1\n",
+        "repair-2\n",
+    ]
+
+
+def test_repair_stops_after_two_rounds():
+    class CountingClient:
+        def __init__(self) -> None:
+            self.calls = 0
+            self.failures: list[str] = []
+
+        def complete(self, prompt: str) -> PolicyBundle:
+            self.calls += 1
+            if "Repair policy.py" in prompt:
+                self.failures.append(prompt)
+            return _bundle(STUB)
+
+    client = CountingClient()
+    generate(
+        _episodes(),
+        client,
+        candidate_count=1,
+        horizon=2,
+        input_types=["JOINT_POSITIONS"],
+        output_types=["JOINT_POSITIONS"],
+    )
+
+    assert client.calls == 4
+    assert len(client.failures) == 2
