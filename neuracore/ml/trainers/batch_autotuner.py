@@ -75,12 +75,17 @@ class BatchProbeResult:
     Attributes:
         fitted: True when the batch ran without OOM, without allocator retries
             after warmup, and with peak reserved memory at or below the budget.
-        peak_reserved_bytes: Steady-state peak reserved GPU memory after warmup.
+        peak_reserved_bytes: Peak reserved GPU memory during the measured
+            steps. Warmup's cached blocks are released before measuring.
         total_bytes: Total VRAM of the probe device.
         outside_bytes: Memory held outside the PyTorch caching allocator.
         budget_bytes: ``MEMORY_TARGET * total - outside``.
         alloc_retries: Caching-allocator retries observed during the measured
             steps. Warmup retries are excluded.
+        peak_allocated_bytes: Peak allocated (live tensor) memory during the
+            measured steps. Logged for diagnosis; not part of the fit rule.
+        reserved_after_warmup_bytes: Reserved memory right after warmup,
+            before the cache is released. Logged for diagnosis.
     """
 
     fitted: bool
@@ -89,6 +94,8 @@ class BatchProbeResult:
     outside_bytes: int = 0
     budget_bytes: int = 0
     alloc_retries: int = 0
+    peak_allocated_bytes: int = 0
+    reserved_after_warmup_bytes: int = 0
 
 
 class _BatchSizeEstimationError(Exception):
@@ -211,7 +218,8 @@ def _log_probe(batch_size: int, result: BatchProbeResult) -> None:
     )
     logger.info(
         "[autotune:estimate] probe batch=%s -> peak reserved %.3f GB "
-        "(%.1f%% of %.3f GB total) budget=%.3f GB fitted=%s retries=%s",
+        "(%.1f%% of %.3f GB total) budget=%.3f GB fitted=%s retries=%s "
+        "peak allocated=%.3f GB reserved after warmup=%.3f GB",
         batch_size,
         result.peak_reserved_bytes / (1024**3),
         pct,
@@ -219,6 +227,8 @@ def _log_probe(batch_size: int, result: BatchProbeResult) -> None:
         result.budget_bytes / (1024**3),
         result.fitted,
         result.alloc_retries,
+        result.peak_allocated_bytes / (1024**3),
+        result.reserved_after_warmup_bytes / (1024**3),
     )
 
 
@@ -495,10 +505,19 @@ def _probe_batch_size(
             )
 
         retries_after_warmup = 0
+        reserved_after_warmup_bytes = 0
         if torch.cuda.is_available():
             retries_after_warmup = int(
                 torch.cuda.memory_stats(device).get("num_alloc_retries", 0)
             )
+            reserved_after_warmup_bytes = int(torch.cuda.memory_reserved(device))
+            # reset_peak_memory_stats starts the peak from the memory reserved
+            # now, not from zero. Warmup's one-off blocks (first-step
+            # workspaces, algorithm search) are still cached at this point, so
+            # without releasing them the measured peak is warmup's high-water
+            # mark. That mark is higher in a fresh process than in a reused
+            # worker, which is how the same batch measured differently.
+            torch.cuda.empty_cache()
             torch.cuda.reset_peak_memory_stats(device)
 
         _train_probe(
@@ -519,14 +538,19 @@ def _probe_batch_size(
             - retries_after_warmup
         )
         peak_reserved_bytes = int(torch.cuda.max_memory_reserved(device))
+        peak_allocated_bytes = int(torch.cuda.max_memory_allocated(device))
         budget_bytes, total_bytes, outside_bytes = _memory_budget_bytes(device)
         fitted = alloc_retries == 0 and peak_reserved_bytes <= budget_bytes
         logger.info(
-            "Batch size %s %s (peak reserved: %.2f GB / %.2f GB, retries=%s)",
+            "Batch size %s %s (peak reserved: %.2f GB / %.2f GB, budget: %.2f GB, "
+            "peak allocated: %.2f GB, reserved after warmup: %.2f GB, retries=%s)",
             batch_size,
             "succeeded" if fitted else "exceeded the memory target",
             peak_reserved_bytes / (1024**3),
             total_bytes / (1024**3),
+            budget_bytes / (1024**3),
+            peak_allocated_bytes / (1024**3),
+            reserved_after_warmup_bytes / (1024**3),
             alloc_retries,
         )
         return BatchProbeResult(
@@ -536,6 +560,8 @@ def _probe_batch_size(
             outside_bytes=outside_bytes,
             budget_bytes=budget_bytes,
             alloc_retries=alloc_retries,
+            peak_allocated_bytes=peak_allocated_bytes,
+            reserved_after_warmup_bytes=reserved_after_warmup_bytes,
         )
 
     except (torch.cuda.OutOfMemoryError, RuntimeError) as e:

@@ -42,6 +42,15 @@ budget. Retries during warmup do not count: that step builds Adam state and
 other one-off allocations that later steps reuse. If the worker crashes,
 tuning raises instead of treating the crash as "batch too big".
 
+After warmup the probe releases cached blocks (`torch.cuda.empty_cache()`)
+before it resets the peak counter. The reset starts the peak from the memory
+reserved at that moment, so without the release the "peak" would be warmup's
+high-water mark. That mark includes one-off first-step workspaces, which a
+fresh process creates at the probed batch and a reused worker created at
+batch 8, so the same batch would measure higher in a fixed-batch check than
+during the search. Each probe also logs peak allocated memory and the reserved
+memory right after warmup, so the two numbers can be compared.
+
 Training sets `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` so reserved
 memory stays close to allocated memory and depends less on allocation
 history. The batch-size cache key includes that allocator setting.

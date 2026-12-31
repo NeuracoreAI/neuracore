@@ -998,6 +998,8 @@ def test_probe_batch_size_rejects_allocator_retries():
             ],
         ),
         patch("torch.cuda.max_memory_reserved", return_value=10 * GB),
+        patch("torch.cuda.max_memory_allocated", return_value=9 * GB),
+        patch("torch.cuda.memory_reserved", return_value=11 * GB),
         patch(
             "neuracore.ml.trainers.batch_autotuner._memory_budget_bytes",
             return_value=(90 * GB, 100 * GB, 0),
@@ -1037,6 +1039,8 @@ def test_probe_batch_size_ignores_warmup_allocator_retries():
             ],
         ),
         patch("torch.cuda.max_memory_reserved", return_value=10 * GB),
+        patch("torch.cuda.max_memory_allocated", return_value=9 * GB),
+        patch("torch.cuda.memory_reserved", return_value=11 * GB),
         patch(
             "neuracore.ml.trainers.batch_autotuner._memory_budget_bytes",
             return_value=(90 * GB, 100 * GB, 0),
@@ -1054,6 +1058,63 @@ def test_probe_batch_size_ignores_warmup_allocator_retries():
         )
     assert result.fitted is True
     assert result.alloc_retries == 0
+
+
+def test_probe_batch_size_releases_warmup_cache_before_measuring():
+    """The measured peak starts after warmup's cached blocks are released.
+
+    reset_peak_memory_stats starts the peak from the memory reserved at that
+    moment, so emptying the cache must come first or the peak is warmup's.
+    """
+    model = MagicMock()
+    model.configure_optimizers.return_value = []
+    device = torch.device("cuda:0")
+    calls = MagicMock()
+    with (
+        patch("neuracore.ml.trainers.batch_autotuner.MemoryMonitor"),
+        patch("neuracore.ml.trainers.batch_autotuner.DataLoader"),
+        patch(
+            "neuracore.ml.trainers.batch_autotuner._train_probe",
+            side_effect=lambda *a, **k: calls.train_probe(),
+        ),
+        patch("torch.cuda.is_available", return_value=True),
+        patch("torch.cuda.reset_accumulated_memory_stats"),
+        patch(
+            "torch.cuda.reset_peak_memory_stats",
+            side_effect=lambda *a: calls.reset_peak(),
+        ),
+        patch(
+            "torch.cuda.empty_cache",
+            side_effect=lambda *a: calls.empty_cache(),
+        ),
+        patch("torch.cuda.memory_stats", return_value={"num_alloc_retries": 0}),
+        patch("torch.cuda.memory_reserved", return_value=12 * GB),
+        patch("torch.cuda.max_memory_reserved", return_value=10 * GB),
+        patch("torch.cuda.max_memory_allocated", return_value=9 * GB),
+        patch(
+            "neuracore.ml.trainers.batch_autotuner._memory_budget_bytes",
+            return_value=(90 * GB, 100 * GB, 0),
+        ),
+        patch("torch.cuda.synchronize"),
+    ):
+        result = _probe_batch_size(
+            model=model,
+            train_dataset=DummyDataset(length=32),
+            train_dataloader_kwargs={},
+            num_iterations=2,
+            batch_size=8,
+            device=device,
+        )
+
+    names = [c[0] for c in calls.mock_calls]
+    warmup = names.index("train_probe")
+    measured = names.index("train_probe", warmup + 1)
+    between = names[warmup + 1 : measured]
+    assert between == ["empty_cache", "reset_peak"]
+    assert result.fitted is True
+    assert result.reserved_after_warmup_bytes == 12 * GB
+    assert result.peak_allocated_bytes == 9 * GB
+    assert result.peak_reserved_bytes == 10 * GB
 
 
 @pytest.fixture
