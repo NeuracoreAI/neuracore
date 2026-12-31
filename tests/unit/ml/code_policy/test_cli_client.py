@@ -7,7 +7,7 @@ import threading
 import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from io import BytesIO
+from io import BytesIO, StringIO
 
 import pytest
 from neuracore_types import CodePolicyProvider
@@ -50,9 +50,63 @@ def _response(payload: bytes, chunk: int | None = None):
     return Response()
 
 
+class _FakeStdin:
+    def __init__(self) -> None:
+        self.value = ""
+
+    def write(self, text: str) -> int:
+        self.value += text
+        return len(text)
+
+    def close(self) -> None:
+        return None
+
+
+def _stream_json_reply(text: str, extra_events: list[dict] | None = None) -> str:
+    events = list(extra_events or [])
+    events.append({
+        "type": "result",
+        "subtype": "success",
+        "is_error": False,
+        "result": text,
+        "num_turns": 1,
+        "duration_ms": 1200,
+        "duration_api_ms": 900,
+        "total_cost_usd": 0.01,
+        "usage": {"input_tokens": 10, "output_tokens": 4},
+    })
+    return "".join(json.dumps(event) + "\n" for event in events)
+
+
+class _FakeClaudeProcess:
+    def __init__(self, command, reply: str) -> None:
+        self.args = command
+        self.returncode = 0
+        self.stdin = _FakeStdin()
+        self.stdout = StringIO(reply)
+        self.stderr = StringIO("")
+
+    def wait(self, timeout=None) -> int:
+        del timeout
+        return self.returncode
+
+
+def _fake_claude_popen(reply: str, on_start=None):
+    def fake_popen(command, stdin, stdout, stderr, text, cwd=None):
+        del stdin, stdout, stderr, text
+        if on_start is not None:
+            on_start(command, cwd)
+        return _FakeClaudeProcess(command, reply)
+
+    return fake_popen
+
+
 def test_cli_client_returns_stdout(monkeypatch):
-    def fake_run(command, input, text, capture_output, check, cwd=None):
+    def on_start(command, cwd):
+        del cwd
         assert command[:2] == ["claude", "-p"]
+        assert command[command.index("--output-format") + 1] == "stream-json"
+        assert "--verbose" in command
         assert "--effort" not in command
         assert command[command.index("--tools") + 1] == ""
         assert "--permission-mode" not in command
@@ -60,36 +114,98 @@ def test_cli_client_returns_stdout(monkeypatch):
         assert "class Policy" in system_prompt
         assert "memory" in system_prompt
         assert "--bare" not in command
-        assert input == "write a policy"
         assert "sk-" not in command
-        return subprocess.CompletedProcess(
-            command, 0, stdout="class Policy:\n    pass\n", stderr=""
-        )
 
     monkeypatch.setattr(
         "neuracore.ml.code_policy.clients.shutil.which", lambda name: "/usr/bin/claude"
     )
-    monkeypatch.setattr("neuracore.ml.code_policy.clients.subprocess.run", fake_run)
+    monkeypatch.setattr(
+        "neuracore.ml.code_policy.clients.subprocess.Popen",
+        _fake_claude_popen(_stream_json_reply("class Policy:\n    pass\n"), on_start),
+    )
 
     bundle = ClaudeCliClient("sonnet").complete("write a policy")
     assert bundle.policy_source == "class Policy:\n    pass"
 
 
 def test_cli_client_passes_the_effort_level(monkeypatch):
-    def fake_run(command, input, text, capture_output, check, cwd=None):
-        del input, text, capture_output, check, cwd
+    def on_start(command, cwd):
+        del cwd
         assert command[command.index("--effort") + 1] == "xhigh"
-        return subprocess.CompletedProcess(
-            command, 0, stdout="class Policy:\n", stderr=""
-        )
 
     monkeypatch.setattr(
         "neuracore.ml.code_policy.clients.shutil.which", lambda name: "/usr/bin/claude"
     )
-    monkeypatch.setattr("neuracore.ml.code_policy.clients.subprocess.run", fake_run)
+    monkeypatch.setattr(
+        "neuracore.ml.code_policy.clients.subprocess.Popen",
+        _fake_claude_popen(_stream_json_reply("class Policy:\n"), on_start),
+    )
 
     bundle = ClaudeCliClient("sonnet", effort="xhigh").complete("write a policy")
     assert bundle.policy_source == "class Policy:"
+
+
+def test_cli_client_logs_thinking_tools_and_the_session_end(monkeypatch, caplog):
+    thinking = "The grasp pose depends on the yellow blob. " + ("detail " * 200)
+    reply = _stream_json_reply(
+        "class Policy:\n    pass\n",
+        [
+            {
+                "type": "system",
+                "subtype": "init",
+                "model": "sonnet",
+                "tools": ["Read", "Write"],
+                "permissionMode": "acceptEdits",
+                "claude_code_version": "2.1.0",
+            },
+            {
+                "type": "assistant",
+                "message": {
+                    "content": [
+                        {"type": "thinking", "thinking": thinking},
+                        {
+                            "type": "tool_use",
+                            "id": "tool_1",
+                            "name": "Bash",
+                            "input": {"command": "python3 fit.py"},
+                        },
+                    ]
+                },
+            },
+            {
+                "type": "user",
+                "message": {
+                    "content": [{
+                        "type": "tool_result",
+                        "tool_use_id": "tool_1",
+                        "content": "Check summary: skill_transitions FAIL",
+                    }]
+                },
+            },
+        ],
+    )
+    monkeypatch.setattr(
+        "neuracore.ml.code_policy.clients.shutil.which", lambda name: "/usr/bin/claude"
+    )
+    monkeypatch.setattr(
+        "neuracore.ml.code_policy.clients.subprocess.Popen",
+        _fake_claude_popen(reply),
+    )
+
+    with caplog.at_level("INFO", logger="neuracore.ml.code_policy.clients"):
+        bundle = ClaudeCliClient("sonnet").complete("write a policy")
+
+    assert bundle.policy_source == "class Policy:\n    pass"
+    assert "Claude session started model=sonnet" in caplog.text
+    assert f"Claude thinking ({len(thinking)} chars):" in caplog.text
+    assert "The grasp pose depends on the yellow blob." in caplog.text
+    assert thinking not in caplog.text
+    assert "Claude tool Bash python3 fit.py" in caplog.text
+    assert (
+        "Claude tool Bash result: Check summary: skill_transitions FAIL" in caplog.text
+    )
+    assert "Claude session ended success" in caplog.text
+    assert "Claude final reply: class Policy: pass" in caplog.text
 
 
 def test_cli_client_sends_effort_to_the_bridge(monkeypatch):
@@ -344,8 +460,8 @@ def test_qwen_http_error_includes_the_response_body(monkeypatch):
 def test_bridge_forwards_effort_and_rejects_an_unknown_level(monkeypatch):
     seen = {}
 
-    def fake_cli(model, prompt, workspace=None, effort=None):
-        del model, prompt, workspace
+    def fake_cli(model, prompt, workspace=None, effort=None, on_log=None):
+        del model, prompt, workspace, on_log
         seen["effort"] = effort
         return "class Policy:\n    pass\n"
 
@@ -455,7 +571,7 @@ def test_cli_client_keeps_a_figure_and_drops_a_bad_path(monkeypatch):
     assert bundle.figures == {"checks/feature_robustness.png": png}
 
 
-def test_cli_client_saves_a_file_before_the_final_reply(monkeypatch):
+def test_cli_client_saves_a_file_before_the_final_reply(monkeypatch, caplog):
     png = base64.b64encode(b"\x89PNG\r\n\x1a\nrest").decode()
     partial = json.dumps({
         "files": {"policy.py": "class Policy:\n    pass\n"},
@@ -474,7 +590,8 @@ def test_cli_client_saves_a_file_before_the_final_reply(monkeypatch):
 
     def fake_urlopen(request, timeout):
         del request, timeout
-        return _response(b"\n" + partial + b"\n" + final, chunk=24)
+        log_line = json.dumps({"log": "Claude thinking (12 chars): fit first"}).encode()
+        return _response(b"\n" + log_line + b"\n" + partial + b"\n" + final, chunk=24)
 
     monkeypatch.setattr(
         "neuracore.ml.code_policy.clients.urllib.request.urlopen", fake_urlopen
@@ -483,7 +600,8 @@ def test_cli_client_saves_a_file_before_the_final_reply(monkeypatch):
     client = ClaudeCliClient("sonnet", "https://tunnel.example", "bridge-token")
     client.watch(saved.append)
 
-    bundle = client.complete("write a policy")
+    with caplog.at_level("INFO", logger="neuracore.ml.code_policy.clients"):
+        bundle = client.complete("write a policy")
 
     assert len(saved) == 1
     assert saved[0].policy_source == "class Policy:\n    pass\n"
@@ -491,6 +609,11 @@ def test_cli_client_saves_a_file_before_the_final_reply(monkeypatch):
     assert saved[0].figures == {"checks/feature_robustness.png": png}
     assert bundle.fit_source == "from policy import Policy\n"
     assert bundle.policy_source == "class Policy:\n    pass"
+    assert "Asking Claude sonnet effort=default via bridge." in caplog.text
+    assert "Claude thinking (12 chars): fit first" in caplog.text
+    assert "Claude CLI still running" in caplog.text
+    assert "Claude wrote policy.py and checks/feature_robustness.png." in caplog.text
+    assert "Claude finished. policy.py, fit.py" in caplog.text
 
 
 class _Upstream(BaseHTTPRequestHandler):
@@ -512,7 +635,9 @@ class _Upstream(BaseHTTPRequestHandler):
 def test_bridge_runs_the_cli_and_forwards_the_api(monkeypatch):
     monkeypatch.setattr(
         "neuracore.ml.code_policy.cli_bridge.run_claude_cli",
-        lambda model, prompt, workspace=None, effort=None: f"{model}:{prompt}",
+        lambda model, prompt, workspace=None, effort=None, on_log=None: (
+            f"{model}:{prompt}"
+        ),
     )
     upstream = ThreadingHTTPServer(("127.0.0.1", 0), _Upstream)
     upstream_thread = threading.Thread(target=upstream.serve_forever, daemon=True)
@@ -575,7 +700,7 @@ def test_bridge_returns_check_figures(monkeypatch):
     )
     monkeypatch.setattr(
         "neuracore.ml.code_policy.cli_bridge.run_claude_cli",
-        lambda model, prompt, workspace=None, effort=None: bundle,
+        lambda model, prompt, workspace=None, effort=None, on_log=None: bundle,
     )
     bridge = serve("127.0.0.1", 0, "bridge-token", "http://127.0.0.1:9")
     bridge_thread = threading.Thread(target=bridge.serve_forever, daemon=True)
@@ -602,8 +727,8 @@ def test_bridge_runs_claude_in_the_uploaded_workspace(monkeypatch):
     import tarfile
     from pathlib import Path
 
-    def fake_cli(model, prompt, workspace=None, effort=None):
-        del prompt, effort
+    def fake_cli(model, prompt, workspace=None, effort=None, on_log=None):
+        del prompt, effort, on_log
         assert model == "sonnet"
         assert workspace is not None
         assert (Path(workspace) / "manifest.json").is_file()
@@ -663,8 +788,10 @@ def test_complete_sends_bytes_while_the_cli_is_still_running(monkeypatch):
     started = threading.Event()
     release = threading.Event()
 
-    def slow_cli(model, prompt, workspace=None, effort=None):
+    def slow_cli(model, prompt, workspace=None, effort=None, on_log=None):
         del workspace, effort
+        if on_log is not None:
+            on_log("Claude thinking (4 chars): plan")
         started.set()
         assert release.wait(5)
         return f"{model}:{prompt}"
@@ -699,11 +826,11 @@ def test_complete_sends_bytes_while_the_cli_is_still_running(monkeypatch):
         assert started.wait(2)
         # A chunk arrives before the CLI is released, so the tunnel is not idle.
         while (
-            b"\n" not in received.split(b"\r\n\r\n", 1)[-1]
+            b"Claude thinking (4 chars): plan" not in received
             and time.monotonic() < deadline
         ):
             received += sock.recv(4096)
-        assert b"\n" in received.split(b"\r\n\r\n", 1)[-1]
+        assert b"Claude thinking (4 chars): plan" in received
         assert b"sonnet:write" not in received
         release.set()
         while time.monotonic() < deadline + 3:
@@ -727,8 +854,8 @@ def test_bridge_sends_a_written_file_before_the_cli_exits(monkeypatch):
     started = threading.Event()
     release = threading.Event()
 
-    def slow_cli(model, prompt, workspace=None, effort=None):
-        del model, prompt, effort
+    def slow_cli(model, prompt, workspace=None, effort=None, on_log=None):
+        del model, prompt, effort, on_log
         assert workspace is not None
         with open(
             os.path.join(workspace, "policy.py"), "w", encoding="utf-8"

@@ -175,20 +175,52 @@ def _prompt(
         "The gripper may open or close on any frame.",
         "Read manifest.json for the frequency, the horizon, and the split.",
         "You may check features on held-out steps, and you must not fit on them.",
-        "Run these checks on every frame and record each in fit_report.json:",
-        "feature robustness, feature updates, full-trajectory motion,",
-        "controller stability, continuity from intermediate measured states,",
-        "skill transitions, and the action interface.",
+        "Run these checks on every frame and record each in fit_report.json.",
+        "Write every note for a reader who has not seen this job or these names.",
+        "Say what was measured, on which recordings, the number, its unit,",
+        "and why that number passed or failed. Do not use a bare identifier.",
+        "feature_robustness: the camera measurements the policy uses, such as",
+        "where an object sits in the image, stay reliable on every recording,",
+        "including recordings the fitter was not allowed to use.",
+        "feature_updates: those measurements change when the scene changes,",
+        "and a detection that is missing is recorded as unknown rather than",
+        "as a location.",
+        "motion_accuracy: the predicted joint and gripper commands follow the",
+        "path in the demonstrations, not only the next instant. Joints are",
+        "in radians.",
+        "controller_stability: each predicted future command stays a bounded",
+        "distance, in radians, from the joint angles measured on that frame.",
+        "execution_continuity: when prediction restarts from a measured pose",
+        "partway through a demonstration, the first new joint command stays",
+        "close, in radians, to the joints that were just measured.",
+        "skill_transitions: the policy changes skill, including closing and",
+        "opening the gripper, on the same synchronized frames as the",
+        "demonstration.",
+        "action_interface: predict returns every requested output sensor,",
+        "with the requested number of future steps, and each step is a list",
+        "of numbers.",
         'fit_report.json is {"checks": {name: {"passed": bool, "note": str}}}',
         "for feature_robustness, feature_updates, motion_accuracy,",
         "controller_stability, execution_continuity, skill_transitions,",
         "and action_interface.",
-        "A check may also include figures and series.",
+        "A check may also include figures, series, and plot.",
         "figures lists paths under checks/, each a PNG or JPEG.",
         "Save one with PIL when a check draws an image.",
         "Use matplotlib only if it imports.",
-        "series is {name: [numbers]} when those numbers are short enough to plot.",
-        "Omit figures and series when a check has neither.",
+        "Every figure, and every subplot in a figure, has a title that says",
+        "what is drawn, an x-axis name, a y-axis name, and the unit of each",
+        "axis. Joint angles are in radians. Image coordinates say whether",
+        "they are pixels or a fraction of the image. A phase axis says that",
+        "0 is the start of the skill and 1 is the end.",
+        "Every figure and every subplot has a legend that names each line",
+        "or marker, including a figure that draws only one series.",
+        "Do not leave an axis as a bare number.",
+        "series is {name: [numbers]} when those numbers are short enough to",
+        "plot. Each series name is a legend entry and includes the quantity",
+        'and its unit, for example "elbow joint (rad)".',
+        'plot is {"title": "...", "x": "Frame index", "y": "Joint angle (rad)"}.',
+        "The console uses plot for the series chart title and axis names.",
+        "Omit figures, series, and plot when a check has none.",
         "Write policy.py, fit.py, parameters.json, fit_report.json, and README.md.",
         "parameters.json holds the fitted constants.",
         "README.md is the English account of goals, features, and limits.",
@@ -628,38 +660,58 @@ def _worker_checks(
         "motion_accuracy": {
             "passed": trajectory_error < 0.05,
             "note": (
-                "Worker scored every held-out frame: mean squared error "
-                f"{trajectory_error:.4f}."
+                "This check asks whether the predicted commands follow the "
+                "demonstration. The worker replayed every held-out frame and "
+                "compared each predicted action window with the recorded "
+                "window. The mean squared error is "
+                f"{trajectory_error:.4f} (square radians for joints). "
+                "It passes when that error is below 0.05."
             ),
         },
         "controller_stability": {
             "passed": max_disp <= _STABILITY_LIMIT,
             "note": (
-                "Largest predicted joint displacement from the measured "
-                f"state is {max_disp:.4f} rad."
+                "This check asks whether a predicted command stays a safe "
+                "distance from the joints measured on that frame. The largest "
+                "joint move inside any predicted window, relative to the "
+                f"measured angle, is {max_disp:.4f} rad. It passes when every "
+                f"such move is at most {_STABILITY_LIMIT:.1f} rad."
             ),
         },
         "execution_continuity": {
             "passed": max_jump <= _CONTINUITY_LIMIT,
             "note": (
-                "Largest first-step joint jump from the measured state is "
-                f"{max_jump:.4f} rad."
+                "This check asks whether the first command of a new "
+                "prediction continues from the joints just measured, instead "
+                "of jumping. The largest difference between that first joint "
+                f"command and the measured angle is {max_jump:.4f} rad. It "
+                f"passes when that difference is at most {_CONTINUITY_LIMIT:.2f} "
+                "rad."
             ),
         },
         "skill_transitions": {
             "passed": max_lag <= _EVENT_TOLERANCE,
             "note": (
-                "Gripper close and open frames differ from the demonstration "
-                f"by at most {max_lag} frames."
+                "This check asks whether the gripper closes and opens on the "
+                "same synchronized frame as the demonstration. A frame is one "
+                "recorded step. The largest gap between a predicted gripper "
+                f"event and the recorded event is {max_lag} frames. A missing "
+                "predicted event counts as the full action horizon. It passes "
+                f"when every event is at most {_EVENT_TOLERANCE} frames away."
             ),
         },
         "action_interface": {
             "passed": interface_ok,
             "note": (
-                "predict returned the declared sensors and horizon on every "
+                "This check asks whether predict returns every requested "
+                "output sensor, with the requested number of future steps, "
+                "and each step is a list of numbers. It did so on every "
                 "scored frame."
                 if interface_ok
-                else "predict missed a declared sensor or horizon."
+                else "This check asks whether predict returns every requested "
+                "output sensor, with the requested number of future steps, "
+                "and each step is a list of numbers. At least one scored "
+                "frame was missing a sensor or the requested number of steps."
             ),
         },
     }, max_lag
@@ -781,6 +833,7 @@ def _accept(
             "note": row["note"],
             "figures": previous.get("figures"),
             "series": previous.get("series"),
+            "plot": previous.get("plot"),
         })
     report["worker"] = {
         "trajectory_error": error,
@@ -831,6 +884,27 @@ def _keep(
     result.rollout_images = rollout_images
 
 
+def _log_worker_checks(report_text: str, error: float) -> None:
+    """Log the held-out error and which worker checks failed."""
+    try:
+        report = json.loads(report_text or "{}")
+    except json.JSONDecodeError:
+        logger.warning("fit_report.json is not JSON after scoring.")
+        return
+    checks = report.get("checks") if isinstance(report, dict) else None
+    failed = []
+    if isinstance(checks, dict):
+        for name in _WORKER_CHECKS:
+            row = checks.get(name)
+            if isinstance(row, dict) and row.get("passed") is False:
+                failed.append(name)
+    logger.info(
+        "Held-out error %.4f. Worker checks %s.",
+        error,
+        "passed" if not failed else "failed: " + ", ".join(failed),
+    )
+
+
 def _try_bundle(
     client: ModelClient,
     prompt: str,
@@ -842,7 +916,12 @@ def _try_bundle(
 ) -> tuple[float, list[PolicyRollout], list[CodePolicyRolloutImage], PolicyBundle]:
     bundle = _as_bundle(client.complete(prompt))
     _notify(on_output, bundle)
-    return _accept(bundle, recordings, output_types, horizon, images)
+    logger.info("Scoring the returned program.")
+    error, rollouts, seen, ready = _accept(
+        bundle, recordings, output_types, horizon, images
+    )
+    _log_worker_checks(ready.fit_report, error)
+    return error, rollouts, seen, ready
 
 
 def generate(

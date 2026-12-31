@@ -320,20 +320,36 @@ def build_handler(token: str, upstream: str) -> type[BaseHTTPRequestHandler]:
             outcome: dict[str, str] = {}
             extracted: dict[str, str] = {}
             watch = _WorkspaceWatch()
+            pending_logs: list[str] = []
+            log_lock = threading.Lock()
+
+            def on_log(message: str) -> None:
+                if not message:
+                    return
+                with log_lock:
+                    pending_logs.append(message)
 
             def run_cli() -> None:
                 extract = ""
+                acquired = False
                 try:
                     if isinstance(workspace_id, str) and workspace_id:
                         extract = _extract_workspace(workspace_id)
                         extracted["path"] = extract
-                    with _cli_lock:
-                        result = run_claude_cli(
-                            model,
-                            prompt,
-                            extract or None,
-                            effort=effort if isinstance(effort, str) else None,
+                    acquired = _cli_lock.acquire(blocking=False)
+                    if not acquired:
+                        on_log(
+                            "Waiting for the Claude CLI. Another session is using it."
                         )
+                        _cli_lock.acquire()
+                        acquired = True
+                    result = run_claude_cli(
+                        model,
+                        prompt,
+                        extract or None,
+                        effort=effort if isinstance(effort, str) else None,
+                        on_log=on_log,
+                    )
                     if isinstance(result, PolicyBundle):
                         outcome["text"] = result.policy_source
                         outcome["files"] = json.dumps(result.files())
@@ -346,12 +362,24 @@ def build_handler(token: str, upstream: str) -> type[BaseHTTPRequestHandler]:
                 except Exception as error:
                     outcome["error"] = str(error)[:500]
                 finally:
+                    if acquired:
+                        _cli_lock.release()
                     if extract:
                         shutil.rmtree(extract, ignore_errors=True)
                         extracted.pop("path", None)
 
-            def flush_watch() -> bool:
+            def flush_logs() -> bool:
+                with log_lock:
+                    batch = pending_logs[:]
+                    pending_logs.clear()
                 wrote = False
+                for message in batch:
+                    self._write_chunk(_json_bytes({"log": message}) + b"\n")
+                    wrote = True
+                return wrote
+
+            def flush_watch() -> bool:
+                wrote = flush_logs()
                 path = extracted.get("path", "")
                 if path:
                     watch.publish(path)

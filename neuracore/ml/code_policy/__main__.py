@@ -199,11 +199,18 @@ def main() -> None:
     job_url = f"{api_url}/org/{args.org_id}/code-policies/jobs/{args.job_id}"
     job = CodePolicyJob.model_validate(_request("GET", job_url, token))
     logger.info(
-        "Starting code policy job %s provider=%s model=%s dataset=%s",
+        "Starting code policy job %s provider=%s model=%s effort=%s "
+        "candidates=%s horizon=%s frequency=%s dataset=%s inputs=%s outputs=%s",
         job.id,
         job.provider.value,
         job.model,
+        job.effort.value if job.effort is not None else "default",
+        job.candidate_count,
+        job.horizon,
+        job.frequency,
         job.dataset_id,
+        ",".join(data_type.value for data_type in job.input_data_types),
+        ",".join(data_type.value for data_type in job.output_data_types),
     )
     log_streamer: CodePolicyLogStreamer | None = None
     try:
@@ -232,18 +239,25 @@ def main() -> None:
             )
         input_types = [data_type.value for data_type in job.input_data_types]
         output_types = [data_type.value for data_type in job.output_data_types]
+        logger.info("Synchronizing dataset %s at %s Hz.", job.dataset_id, job.frequency)
         synced = _synchronized(job)
         directory = Path(tempfile.mkdtemp(prefix="code-policy-workspace-"))
-        recordings = [
-            recording_from_synced(
-                synced[index],
-                input_types,
-                output_types,
-                image_directory=directory,
+        logger.info("Loading %s synchronized recordings.", len(synced))
+        recordings = []
+        for index in range(len(synced)):
+            recordings.append(
+                recording_from_synced(
+                    synced[index],
+                    input_types,
+                    output_types,
+                    image_directory=directory,
+                )
             )
-            for index in range(len(synced))
-        ]
+            loaded = index + 1
+            if loaded == 1 or loaded == len(synced) or loaded % 5 == 0:
+                logger.info("Loaded recording %s/%s.", loaded, len(synced))
         logger.info("Loaded %s recordings for job %s", len(recordings), job.id)
+        logger.info("Writing the demonstration workspace.")
         episodes = write_workspace(
             directory,
             recordings,
@@ -252,8 +266,17 @@ def main() -> None:
             job.horizon,
             job.frequency,
         )
+        frame_count = sum(len(recording.frames) for recording in episodes.recordings)
+        logger.info(
+            "Wrote workspace with %s recordings and %s scored frames.",
+            len(episodes.recordings),
+            frame_count,
+        )
         if isinstance(client, ClaudeCliClient) and bridge_url and bridge_token:
-            client.bind_workspace(upload_workspace(directory, bridge_url, bridge_token))
+            logger.info("Uploading the workspace to the Claude bridge.")
+            workspace_id = upload_workspace(directory, bridge_url, bridge_token)
+            client.bind_workspace(workspace_id)
+            logger.info("Claude bridge stored workspace %s.", workspace_id)
         if (
             isinstance(client, CodingAgentClient)
             and job.provider.value == CodePolicyProvider.QWEN.value
@@ -261,7 +284,32 @@ def main() -> None:
             client.bind_workspace(str(directory))
             logger.info("Qwen workspace is %s", directory)
 
+        saved_signature: tuple[tuple[str, ...], int] | None = None
+
         def save(bundle: PolicyBundle) -> None:
+            nonlocal saved_signature
+            payload = _output_payload(bundle)
+            signature = (
+                tuple(sorted(payload)),
+                len(payload.get("check_figures") or {}),
+            )
+            if payload and signature != saved_signature:
+                names = [
+                    name
+                    for name in (
+                        "policy_source",
+                        "fit_source",
+                        "parameters",
+                        "fit_report",
+                        "readme",
+                    )
+                    if name in payload
+                ]
+                figures = payload.get("check_figures") or {}
+                if figures:
+                    names.append(f"{len(figures)} figures")
+                logger.info("Saving model files: %s.", ", ".join(names))
+                saved_signature = signature
             _post_output(f"{job_url}/output", token, bundle)
 
         if isinstance(client, (ClaudeCliClient, CodingAgentClient)):

@@ -93,15 +93,16 @@ def _episodes() -> CodePolicyEpisodes:
     )
 
 
-def test_stub_predictions_match_the_rollout_the_console_reads():
-    result = generate(
-        _episodes(),
-        FakeModelClient([_bundle(STUB), _bundle(STUB)]),
-        candidate_count=1,
-        horizon=2,
-        input_types=["JOINT_POSITIONS"],
-        output_types=["JOINT_POSITIONS"],
-    )
+def test_stub_predictions_match_the_rollout_the_console_reads(caplog):
+    with caplog.at_level("INFO", logger="neuracore.ml.code_policy.generate"):
+        result = generate(
+            _episodes(),
+            FakeModelClient([_bundle(STUB), _bundle(STUB)]),
+            candidate_count=1,
+            horizon=2,
+            input_types=["JOINT_POSITIONS"],
+            output_types=["JOINT_POSITIONS"],
+        )
 
     assert result.selected_candidate == 1
     assert result.policy_source is not None
@@ -118,6 +119,10 @@ def test_stub_predictions_match_the_rollout_the_console_reads():
     assert report["checks"]["feature_robustness"]["passed"] is True
     assert result.check_figures == {}
     assert [rollout.epoch for rollout in result.rollouts] == [1]
+    assert "Writing candidate 1." in caplog.text
+    assert "Scoring the returned program." in caplog.text
+    assert "Held-out error" in caplog.text
+    assert "Worker checks" in caplog.text
 
     rollout = PolicyRollout.model_validate(result.rollouts[0].rollouts[0].model_dump())
     series = rollout.series[DataType.JOINT_POSITIONS]["joint"]
@@ -350,7 +355,10 @@ def test_prompt_points_at_the_demonstration_directory():
     assert "feature_robustness" in text
     assert "Replan only when" in text
     assert "every frame" in text
-    assert "Omit figures and series" in text
+    assert "Omit figures, series, and plot" in text
+    assert "legend" in text
+    assert "unit of each" in text
+    assert "radians" in text
 
 
 def test_a_named_figure_is_kept_and_a_bad_path_is_dropped():
@@ -371,6 +379,12 @@ def test_a_named_figure_is_kept_and_a_bad_path_is_dropped():
             "bad": ["nope"],
             "flag": [True],
             "long": [float(index) for index in range(501)],
+        },
+        "plot": {
+            "title": "Feature error on the held-out recording",
+            "x": "Frame index",
+            "y": "Absolute error (normalized image units)",
+            "extra": "drop",
         },
     }
     bundle = PolicyBundle(
@@ -401,6 +415,11 @@ def test_a_named_figure_is_kept_and_a_bad_path_is_dropped():
     assert row["passed"] is True
     assert row["figures"] == ["checks/feature_robustness.png"]
     assert row["series"] == {"error": [0.1, 0.2]}
+    assert row["plot"] == {
+        "title": "Feature error on the held-out recording",
+        "x": "Frame index",
+        "y": "Absolute error (normalized image units)",
+    }
     assert result.check_figures == {"checks/feature_robustness.png": encoded}
     assert report["checks"]["action_interface"]["passed"] is True
     assert report["worker"]["checks_passed"] is False

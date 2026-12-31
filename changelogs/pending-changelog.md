@@ -22,3 +22,9 @@ A local training run now registers with Neuracore before data synchronization, s
 A local training run that registers again after a lost answer from Neuracore now gets its own training job back, and does not stop with a `ComputeLicenseError` caused by that job.
 
 Dataset import now keeps mapped `JOINT_TARGET_POSITIONS` by default, including when those values match the next step's joint positions. Pass `--skip-joint-targets-matching-next-state` to restore the previous behaviour of omitting those copied targets.
+
+Code policy jobs now log the run settings, recording-load progress, workspace upload, files the coding agent writes, a heartbeat while Claude is still running, and the worker check results after scoring. The job log used to go quiet after "Writing candidate" until the agent finished.
+
+Claude code policy jobs now stream session details into the job log while the CLI is running: lock wait, session start, clipped thinking traces with their original length, assistant text, tool calls, clipped tool results, API retries, and the session end with turns, duration, and token counts. The log used to show only file writes and a heartbeat until Claude exited.
+
+Code policy checks now explain each question in plain language, including the worker notes and the numbers under the table. A check figure or series chart is required to carry a title, named axes with units, and a legend. A check may also store `plot` labels that the console uses for the series chart.

@@ -2,6 +2,7 @@
 
 import base64
 import json
+from io import StringIO
 from pathlib import Path
 
 import numpy as np
@@ -20,6 +21,20 @@ from neuracore.ml.code_policy.workspace import (
     recording_from_synced,
     write_workspace,
 )
+
+_STREAM_JSON_OK = '{"type":"result","subtype":"success","is_error":false,"result":""}\n'
+
+
+class _FakeClaudeProcess:
+    def __init__(self) -> None:
+        self.returncode = 0
+        self.stdin = StringIO()
+        self.stdout = StringIO(_STREAM_JSON_OK)
+        self.stderr = StringIO("")
+
+    def wait(self, timeout=None) -> int:
+        del timeout
+        return self.returncode
 
 
 def _request(**overrides):
@@ -147,12 +162,14 @@ def test_synced_recording_writes_each_frame_and_drops_it(tmp_path: Path):
 
 
 def test_workspace_cli_returns_policy_py(tmp_path: Path, monkeypatch):
-    def fake_run(command, input, text, capture_output, check, cwd):
+    def fake_popen(command, stdin, stdout, stderr, text, cwd):
+        del stdin, stdout, stderr, text
         assert "Read,Write,Edit,Bash,Glob,Grep" in command
         assert command[command.index("--permission-mode") + 1] == "acceptEdits"
         assert command[command.index("--allowedTools") + 1] == (
             "Read,Write,Edit,Bash,Glob,Grep"
         )
+        assert command[command.index("--output-format") + 1] == "stream-json"
         assert "--bare" not in command
         assert cwd == str(tmp_path)
         policy = tmp_path / "policy.py"
@@ -162,13 +179,12 @@ def test_workspace_cli_returns_policy_py(tmp_path: Path, monkeypatch):
         (tmp_path / "parameters.json").write_text("{}\n", encoding="utf-8")
         (tmp_path / "fit_report.json").write_text("{}\n", encoding="utf-8")
         (tmp_path / "README.md").write_text("Goals.\n", encoding="utf-8")
-        completed = __import__("subprocess").CompletedProcess
-        return completed(command, 0, stdout="", stderr="")
+        return _FakeClaudeProcess()
 
     monkeypatch.setattr(
         "neuracore.ml.code_policy.clients.shutil.which", lambda name: "/usr/bin/claude"
     )
-    monkeypatch.setattr("neuracore.ml.code_policy.clients.subprocess.run", fake_run)
+    monkeypatch.setattr("neuracore.ml.code_policy.clients.subprocess.Popen", fake_popen)
 
     bundle = run_claude_cli("sonnet", "write a policy", str(tmp_path))
     assert isinstance(bundle, PolicyBundle)
@@ -202,15 +218,14 @@ def test_workspace_cli_keeps_a_named_figure(tmp_path: Path, monkeypatch):
     (tmp_path / "fit_report.json").write_text(json.dumps(report), encoding="utf-8")
     (tmp_path / "README.md").write_text("Goals.\n", encoding="utf-8")
 
-    def fake_run(command, input, text, capture_output, check, cwd):
-        del command, input, text, capture_output, check, cwd
-        completed = __import__("subprocess").CompletedProcess
-        return completed([], 0, stdout="", stderr="")
+    def fake_popen(command, stdin, stdout, stderr, text, cwd):
+        del command, stdin, stdout, stderr, text, cwd
+        return _FakeClaudeProcess()
 
     monkeypatch.setattr(
         "neuracore.ml.code_policy.clients.shutil.which", lambda name: "/usr/bin/claude"
     )
-    monkeypatch.setattr("neuracore.ml.code_policy.clients.subprocess.run", fake_run)
+    monkeypatch.setattr("neuracore.ml.code_policy.clients.subprocess.Popen", fake_popen)
 
     bundle = run_claude_cli("sonnet", "write a policy", str(tmp_path))
     assert isinstance(bundle, PolicyBundle)
@@ -288,7 +303,7 @@ def test_fit_may_read_the_workspace_and_the_policy_may_not():
 
 def test_fit_may_name_its_own_file():
     load_fit(
-        "import os\nfrom policy import Policy\n" "path = os.path.dirname(__file__)\n",
+        "import os\nfrom policy import Policy\npath = os.path.dirname(__file__)\n",
         "class Policy:\n    pass\n",
     )
 

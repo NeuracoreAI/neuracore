@@ -8,6 +8,8 @@ import os
 import shutil
 import subprocess
 import sys
+import threading
+import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable
@@ -104,6 +106,9 @@ _QWEN_TOOL_RESULT_CHARS = 12_000
 _QWEN_LIST_LIMIT = 200
 _QWEN_RUN_TIMEOUT_SECONDS = 600
 _QWEN_LOG_CHARS = 800
+_CLAUDE_LOG_CHARS = 800
+_CLAUDE_TOOL_RESULT_CHARS = 400
+_CLAUDE_COMMAND_CHARS = 200
 _QWEN_HIDDEN_ENV = frozenset({
     "NEURACORE_API_KEY",
     "CODE_POLICY_API_KEY",
@@ -229,6 +234,203 @@ def _bundle_status(workspace: str) -> str:
         else:
             parts.append(f"{name}=missing")
     return ", ".join(parts)
+
+
+def _bundle_summary(bundle: PolicyBundle) -> str:
+    """Which bundle files and figures are present, without their contents."""
+    names = []
+    if bundle.policy_source.strip():
+        names.append("policy.py")
+    for name, text in bundle.files().items():
+        if text.strip():
+            names.append(name)
+    if bundle.figures:
+        names.append(f"{len(bundle.figures)} figures")
+    return ", ".join(names) or "no files"
+
+
+def _emit_claude_log(message: str, on_log: Callable[[str], None] | None) -> None:
+    """Write one Claude session line to the worker log and any bridge callback."""
+    text = " ".join(message.split())
+    if not text:
+        return
+    logger.info("%s", text)
+    if on_log is not None:
+        on_log(text)
+
+
+def _claude_tool_summary(name: str, payload: Any) -> str:
+    """Tool name plus a path or command, without written file text."""
+    if not isinstance(payload, dict):
+        return name or "unnamed"
+    tool = name or "unnamed"
+    if tool in {"Read", "Write", "Edit"}:
+        path = payload.get("file_path") or payload.get("path") or ""
+        return f"{tool} {path}".strip()
+    if tool == "Bash":
+        command = payload.get("command")
+        preview = _preview(command, _CLAUDE_COMMAND_CHARS) if command else ""
+        return f"Bash {preview}".strip()
+    if tool in {"Glob", "Grep"}:
+        pattern = payload.get("pattern") or payload.get("glob_pattern") or ""
+        path = payload.get("path") or ""
+        summary = f"{tool} {_preview(pattern, 120)}".strip()
+        if path:
+            summary = f"{summary} in {path}"
+        return summary
+    return f"{tool} {_preview(payload, _CLAUDE_COMMAND_CHARS)}".strip()
+
+
+def _claude_content_text(content: Any) -> str:
+    """Flatten a tool result or message content field to text."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict) and isinstance(item.get("text"), str):
+                parts.append(item["text"])
+        return "\n".join(parts)
+    if content is None:
+        return ""
+    return _preview(content, _CLAUDE_LOG_CHARS)
+
+
+def _claude_thinking_text(block: dict) -> str:
+    """Readable thinking text from one assistant block, if any."""
+    for key in ("thinking", "text"):
+        value = block.get(key)
+        if isinstance(value, str) and value.strip():
+            return value
+    return ""
+
+
+def _claude_event_logs(event: dict, tool_names: dict[str, str]) -> list[str]:
+    """Turn one Claude stream-json event into short job-log lines.
+
+    Thinking traces are kept as a clipped preview plus the original length.
+    Tool writes keep the path and drop the file body.
+    """
+    kind = event.get("type")
+    logs: list[str] = []
+    if kind == "system":
+        subtype = event.get("subtype")
+        if subtype == "init":
+            tools = event.get("tools")
+            if isinstance(tools, list):
+                tool_text = ",".join(str(item) for item in tools if item)
+            else:
+                tool_text = _preview(tools, 120) if tools else "none"
+            logs.append(
+                "Claude session started "
+                f"model={event.get('model') or 'unknown'} "
+                f"tools={tool_text or 'none'} "
+                f"permission={event.get('permissionMode') or 'unknown'} "
+                f"version={event.get('claude_code_version') or 'unknown'}"
+            )
+        elif subtype == "api_retry":
+            logs.append(
+                "Claude API retry "
+                f"{event.get('attempt') or '?'}/{event.get('max_retries') or '?'} "
+                f"after {event.get('retry_delay_ms') or '?'} ms: "
+                f"{event.get('error') or event.get('error_status') or 'unknown'}"
+            )
+        elif subtype == "permission_denied":
+            logs.append(
+                "Claude permission denied "
+                f"{event.get('tool_name') or event.get('tool') or 'tool'}"
+            )
+        return logs
+    if kind == "rate_limit_event":
+        status = event.get("status") or event.get("rate_limit_status") or "unknown"
+        if status != "allowed":
+            logs.append(f"Claude rate limit status={status}")
+        return logs
+    message = event.get("message")
+    content = message.get("content") if isinstance(message, dict) else None
+    if kind == "assistant":
+        blocks = content if isinstance(content, list) else []
+        if isinstance(content, str) and content.strip():
+            logs.append(f"Claude: {_preview(content, _CLAUDE_LOG_CHARS)}")
+        for block in blocks:
+            if not isinstance(block, dict):
+                continue
+            block_type = block.get("type")
+            if block_type == "thinking":
+                text = _claude_thinking_text(block)
+                if text:
+                    logs.append(
+                        f"Claude thinking ({len(text)} chars): "
+                        f"{_preview(text, _CLAUDE_LOG_CHARS)}"
+                    )
+                else:
+                    logs.append("Claude thinking produced no readable text.")
+            elif block_type == "redacted_thinking":
+                data = block.get("data")
+                size = len(data) if isinstance(data, str) else 0
+                logs.append(f"Claude thinking was redacted ({size} chars).")
+            elif block_type == "text":
+                text_block = block.get("text")
+                if isinstance(text_block, str) and text_block.strip():
+                    logs.append(f"Claude: {_preview(text_block, _CLAUDE_LOG_CHARS)}")
+            elif block_type == "tool_use":
+                raw_name = block.get("name")
+                name = raw_name if isinstance(raw_name, str) else ""
+                tool_id = block.get("id")
+                if isinstance(tool_id, str) and tool_id:
+                    tool_names[tool_id] = name or "unnamed"
+                logs.append(
+                    f"Claude tool {_claude_tool_summary(name, block.get('input'))}"
+                )
+        return logs
+    if kind == "user":
+        blocks = content if isinstance(content, list) else []
+        for block in blocks:
+            if not isinstance(block, dict) or block.get("type") != "tool_result":
+                continue
+            tool_id = block.get("tool_use_id")
+            name = tool_names.get(tool_id, "") if isinstance(tool_id, str) else ""
+            result = _claude_content_text(block.get("content"))
+            prefix = f"Claude tool {name} result" if name else "Claude tool result"
+            logs.append(
+                f"{prefix}: {_preview(result, _CLAUDE_TOOL_RESULT_CHARS) or '(empty)'}"
+            )
+        return logs
+    if kind == "result":
+        usage_value = event.get("usage")
+        usage = usage_value if isinstance(usage_value, dict) else {}
+        duration_ms = event.get("duration_ms")
+        api_ms = event.get("duration_api_ms")
+        duration = (
+            f"{duration_ms / 1000:.1f}s"
+            if isinstance(duration_ms, (int, float))
+            else "?"
+        )
+        api = f"{api_ms / 1000:.1f}s" if isinstance(api_ms, (int, float)) else "?"
+        cost = event.get("total_cost_usd")
+        cost_text = f"${cost:.4f}" if isinstance(cost, (int, float)) else "?"
+        logs.append(
+            "Claude session ended "
+            f"{event.get('subtype') or 'unknown'} "
+            f"turns={event.get('num_turns') or '?'} "
+            f"duration={duration} api={api} cost={cost_text} "
+            f"tokens_in={usage.get('input_tokens') or '?'} "
+            f"tokens_out={usage.get('output_tokens') or '?'}"
+        )
+        reply = event.get("result")
+        if isinstance(reply, str) and reply.strip():
+            logs.append(f"Claude final reply: {_preview(reply, _CLAUDE_LOG_CHARS)}")
+        errors = event.get("errors")
+        if isinstance(errors, list) and errors:
+            logs.append(f"Claude session errors: {_preview(errors, _CLAUDE_LOG_CHARS)}")
+        denials = event.get("permission_denials")
+        if isinstance(denials, list) and denials:
+            logs.append(
+                f"Claude permission denials: {_preview(denials, _CLAUDE_LOG_CHARS)}"
+            )
+    return logs
 
 
 def _tool_call_summary(call: dict) -> str:
@@ -803,18 +1005,46 @@ def _read_bridge_events(
     """
     pending = b""
     final: dict | None = None
+    started = time.monotonic()
+    seen_files: set[str] = set()
+    seen_figures: set[str] = set()
 
     def take(event: dict) -> None:
         nonlocal final
+        log_line = event.get("log")
+        if isinstance(log_line, str) and log_line.strip():
+            logger.info("%s", log_line.strip())
+            return
         if "text" in event or "error" in event:
             final = event
-            return
-        if on_output is None:
             return
         files = event.get("files", {})
         if not isinstance(files, dict):
             files = {}
+        figures = figures_from_payload(event.get("figures", {}))
+        new_files = sorted(
+            name for name, text in files.items() if isinstance(name, str) and text
+        )
+        new_figures = sorted(figures)
+        seen_files.update(new_files)
+        seen_figures.update(new_figures)
+        if new_files or new_figures:
+            logger.info(
+                "Claude wrote %s%s.",
+                ", ".join(new_files) if new_files else "no text files",
+                f" and {', '.join(new_figures)}" if new_figures else "",
+            )
+        if on_output is None:
+            return
         on_output(_bundle_from_maps("", files, event.get("figures", {})))
+
+    def wait_log() -> None:
+        logger.info(
+            "Claude CLI still running after %.0f s. files=%s figures=%s",
+            time.monotonic() - started,
+            ",".join(sorted(seen_files)) or "none",
+            len(seen_figures),
+        )
 
     while True:
         piece = response.read(65536)
@@ -826,6 +1056,8 @@ def _read_bridge_events(
             event = _json_object(line)
             if event is not None:
                 take(event)
+            elif not line.strip():
+                wait_log()
     event = _json_object(pending)
     if event is not None:
         take(event)
@@ -892,20 +1124,25 @@ def run_claude_cli(
     prompt: str,
     workspace: str | None = None,
     effort: str | None = None,
+    on_log: Callable[[str], None] | None = None,
 ) -> str | PolicyBundle:
     """Send one prompt to ``claude -p`` and return the program it wrote.
 
-    Without a workspace, tools are disabled and the reply is the stdout. With a
-    workspace, the CLI may read and run code in that directory, and the reply
-    is the ``policy.py`` it writes. Print mode would otherwise wait for a write
-    approval that nobody can give, so that session accepts edits. The CLI uses
-    the login on this machine. It does not take an API key.
+    Without a workspace, tools are disabled and the reply is the final result
+    text. With a workspace, the CLI may read and run code in that directory,
+    and the reply is the ``policy.py`` it writes. Print mode would otherwise
+    wait for a write approval that nobody can give, so that session accepts
+    edits. The CLI uses the login on this machine. It does not take an API key.
+    Session events, including clipped thinking traces, are written to the log
+    as they arrive.
 
     Args:
         model: A Claude model id or alias, such as ``sonnet``.
         prompt: The instruction and the demonstration summary.
         workspace: Directory of demonstrations. Empty answers from the prompt.
         effort: Claude reasoning effort. Empty keeps the model's default.
+        on_log: Called with each clipped session line, for a bridge that
+            forwards those lines to the job log.
 
     Returns:
         The program text, or the bundle when a workspace was given. The call
@@ -919,11 +1156,18 @@ def run_claude_cli(
         raise RuntimeError(
             "The claude CLI is not installed on the machine running this job."
         )
+    _emit_claude_log(
+        "Running the local Claude CLI "
+        f"model={model} effort={_usable_effort(effort) or 'default'} "
+        f"workspace={'yes' if workspace else 'no'}",
+        on_log,
+    )
     command = [
         "claude",
         "-p",
         "--output-format",
-        "text",
+        "stream-json",
+        "--verbose",
         "--no-session-persistence",
     ]
     if workspace:
@@ -944,23 +1188,74 @@ def run_claude_cli(
     chosen_effort = _usable_effort(effort)
     if chosen_effort:
         command.extend(["--effort", chosen_effort])
-    completed = subprocess.run(
+    process = subprocess.Popen(
         command,
-        input=prompt,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
         text=True,
-        capture_output=True,
-        check=False,
         cwd=workspace,
     )
-    if completed.returncode != 0:
-        detail = (completed.stderr or completed.stdout).strip()
+    stderr_holder = {"text": ""}
+
+    def drain_stderr() -> None:
+        if process.stderr is None:
+            return
+        stderr_holder["text"] = process.stderr.read()
+
+    stderr_thread = threading.Thread(target=drain_stderr, daemon=True)
+    stderr_thread.start()
+    try:
+        if process.stdin is not None:
+            process.stdin.write(prompt)
+            process.stdin.close()
+    except BrokenPipeError:
+        pass
+    result_text = ""
+    assistant_text: list[str] = []
+    raw_stdout: list[str] = []
+    tool_names: dict[str, str] = {}
+    session_error = False
+    if process.stdout is not None:
+        for raw in process.stdout:
+            line = raw.strip()
+            if not line:
+                continue
+            raw_stdout.append(line)
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(event, dict):
+                continue
+            for message in _claude_event_logs(event, tool_names):
+                _emit_claude_log(message, on_log)
+            if event.get("type") == "assistant":
+                payload = event.get("message")
+                content = payload.get("content") if isinstance(payload, dict) else None
+                text = _claude_content_text(content)
+                if text.strip():
+                    assistant_text.append(text)
+            if event.get("type") == "result":
+                reply = event.get("result")
+                if isinstance(reply, str):
+                    result_text = reply
+                session_error = bool(event.get("is_error"))
+    returncode = process.wait()
+    stderr_thread.join(timeout=5)
+    stderr = stderr_holder["text"].strip()
+    stdout = result_text.strip() or "\n".join(assistant_text).strip()
+    if not stdout:
+        stdout = "\n".join(raw_stdout).strip()
+    if returncode != 0 or session_error:
+        detail = (stderr or stdout).strip()
         raise RuntimeError(f"The claude CLI failed: {detail}")
     if not workspace:
-        return completed.stdout.strip()
+        return stdout
     try:
         return _read_bundle(workspace)
     except RuntimeError as error:
-        detail = (completed.stdout or completed.stderr).strip()
+        detail = (stdout or stderr).strip()
         if not detail:
             raise
         raise RuntimeError(f"{error} {detail[:400]}") from error
@@ -1024,12 +1319,23 @@ class ClaudeCliClient:
         Raises:
             RuntimeError: The CLI or the bridge rejected the request.
         """
+        logger.info(
+            "Asking Claude %s effort=%s via %s.",
+            self._model,
+            self._effort or "default",
+            "bridge" if self._bridge_url else "local CLI",
+        )
         if self._bridge_url:
-            return self._complete_remote(prompt)
-        result = run_claude_cli(self._model, prompt, effort=self._effort or None)
-        if isinstance(result, PolicyBundle):
-            return result
-        return PolicyBundle(policy_source=result)
+            bundle = self._complete_remote(prompt)
+        else:
+            result = run_claude_cli(self._model, prompt, effort=self._effort or None)
+            bundle = (
+                result
+                if isinstance(result, PolicyBundle)
+                else PolicyBundle(policy_source=result)
+            )
+        logger.info("Claude finished. %s", _bundle_summary(bundle))
+        return bundle
 
     def _complete_remote(self, prompt: str) -> PolicyBundle:
         if not self._bridge_token:

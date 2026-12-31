@@ -1,4 +1,4 @@
-"""Optional images and series a code policy check may attach."""
+"""Optional images, series, and plot labels a code policy check may attach."""
 
 from __future__ import annotations
 
@@ -122,7 +122,8 @@ def clean_check(row: dict) -> dict:
         row: One check that already has a bool ``passed`` and a str ``note``.
 
     Returns:
-        The check the console stores. Invalid figures and series are omitted.
+        The check the console stores. Invalid figures, series, and plot labels
+        are omitted.
     """
     cleaned: dict[str, Any] = {"passed": row["passed"], "note": row["note"]}
     figures = _clean_figures(row.get("figures"))
@@ -131,6 +132,9 @@ def clean_check(row: dict) -> dict:
     series = _clean_series(row.get("series"))
     if series:
         cleaned["series"] = series
+    plot = _clean_plot(row.get("plot"))
+    if plot:
+        cleaned["plot"] = plot
     return cleaned
 
 
@@ -195,6 +199,21 @@ def _clean_figures(value: Any) -> list[str]:
         ):
             paths.append(item)
     return paths
+
+
+def _clean_plot(value: Any) -> dict[str, str]:
+    """Keep a short title and axis labels for a check's series chart."""
+    if not isinstance(value, dict):
+        return {}
+    cleaned: dict[str, str] = {}
+    for key in ("title", "x", "y"):
+        text = value.get(key)
+        if not isinstance(text, str):
+            continue
+        text = " ".join(text.split())
+        if text and len(text) <= 160:
+            cleaned[key] = text
+    return cleaned
 
 
 def _clean_series(value: Any) -> dict[str, list[float]]:
