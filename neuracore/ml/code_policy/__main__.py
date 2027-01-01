@@ -214,6 +214,11 @@ def main() -> None:
         ",".join(data_type.value for data_type in job.input_data_types),
         ",".join(data_type.value for data_type in job.output_data_types),
     )
+    logger.info(
+        "Claude version requested for job %s: model=%s",
+        job.id,
+        job.model,
+    )
     log_streamer: CodePolicyLogStreamer | None = None
     try:
         _login(args.org_id)

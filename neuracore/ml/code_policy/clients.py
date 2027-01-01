@@ -261,6 +261,22 @@ def _emit_claude_log(message: str, on_log: Callable[[str], None] | None) -> None
         on_log(text)
 
 
+def _claude_cli_version() -> str:
+    """Return the installed Claude CLI version string, or unknown."""
+    try:
+        completed = subprocess.run(
+            ["claude", "--version"],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return "unknown"
+    text = (completed.stdout or completed.stderr or "").strip()
+    return text.splitlines()[0] if text else "unknown"
+
+
 def _claude_tool_summary(name: str, payload: Any) -> str:
     """Tool name plus a path or command, without written file text."""
     if not isinstance(payload, dict):
@@ -325,12 +341,17 @@ def _claude_event_logs(event: dict, tool_names: dict[str, str]) -> list[str]:
                 tool_text = ",".join(str(item) for item in tools if item)
             else:
                 tool_text = _preview(tools, 120) if tools else "none"
+            resolved = event.get("model") or "unknown"
+            cli_version = event.get("claude_code_version") or "unknown"
             logs.append(
                 "Claude session started "
-                f"model={event.get('model') or 'unknown'} "
+                f"model={resolved} "
                 f"tools={tool_text or 'none'} "
                 f"permission={event.get('permissionMode') or 'unknown'} "
-                f"version={event.get('claude_code_version') or 'unknown'}"
+                f"version={cli_version}"
+            )
+            logs.append(
+                "Claude version in use: " f"resolved_model={resolved} cli={cli_version}"
             )
         elif subtype == "api_retry":
             logs.append(
@@ -1158,10 +1179,16 @@ def run_claude_cli(
         raise RuntimeError(
             "The claude CLI is not installed on the machine running this job."
         )
+    cli_version = _claude_cli_version()
     _emit_claude_log(
         "Running the local Claude CLI "
-        f"model={model} effort={_usable_effort(effort) or 'default'} "
+        f"cli={cli_version} model={model} "
+        f"effort={_usable_effort(effort) or 'default'} "
         f"workspace={'yes' if workspace else 'no'}",
+        on_log,
+    )
+    _emit_claude_log(
+        "Claude version in use: " f"requested_model={model} cli={cli_version}",
         on_log,
     )
     command = [

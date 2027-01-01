@@ -23,6 +23,14 @@ from neuracore.ml.code_policy.clients import (
 )
 
 
+@pytest.fixture(autouse=True)
+def _stub_claude_cli_version(monkeypatch):
+    monkeypatch.setattr(
+        "neuracore.ml.code_policy.clients._claude_cli_version",
+        lambda: "2.1.0",
+    )
+
+
 def _response(payload: bytes, chunk: int | None = None):
     """A response whose ``read`` can return the body in pieces."""
 
@@ -197,6 +205,7 @@ def test_cli_client_logs_thinking_tools_and_the_session_end(monkeypatch, caplog)
 
     assert bundle.policy_source == "class Policy:\n    pass"
     assert "Claude session started model=sonnet" in caplog.text
+    assert "Claude version in use: resolved_model=sonnet cli=2.1.0" in caplog.text
     assert f"Claude thinking ({len(thinking)} chars):" in caplog.text
     assert "The grasp pose depends on the yellow blob." in caplog.text
     assert thinking not in caplog.text
