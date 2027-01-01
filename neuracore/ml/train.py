@@ -8,6 +8,7 @@ import os
 import sys
 import time
 import traceback
+from datetime import datetime, timezone
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -24,6 +25,7 @@ import torch.multiprocessing as mp
 from neuracore_types import (
     CrossEmbodimentDescription,
     CrossEmbodimentUnion,
+    DataType,
     LocalTrainingJobRequest,
     ModelInitDescription,
     SynchronizationDetails,
@@ -37,6 +39,7 @@ from torch.utils.data import DataLoader, DistributedSampler
 import neuracore as nc
 from neuracore.core.config.get_current_org import get_current_org
 from neuracore.core.const import DEFAULT_RECORDING_CACHE_DIR
+from neuracore.core.data.dataset import Dataset
 from neuracore.core.utils.embodiment_description_utils import (
     extract_data_types,
     merge_cross_embodiment_description,
@@ -78,6 +81,7 @@ from neuracore.ml.utils.algorithm_storage_handler import AlgorithmStorageHandler
 from neuracore.ml.utils.dataset_utils import split_train_val_datasets
 from neuracore.ml.utils.device_utils import cpu_count, get_default_device
 from neuracore.ml.utils.preprocessing import resolve_input_output_preprocessing
+from neuracore.ml.utils.run_time_estimator import estimate_remaining_seconds
 from neuracore.ml.utils.step_timer import StepTimer
 from neuracore.ml.utils.training_config import (
     hydra_algorithm_name,
@@ -169,6 +173,39 @@ def _log_sample_cache_sizes(dataset: PytorchSynchronizedDataset) -> None:
             f"min {min(sizes)} bytes, max {max(sizes)} bytes, "
             f"total {sum(sizes)} bytes"
         )
+
+
+def _count_cameras(union: CrossEmbodimentUnion, data_type: DataType) -> int:
+    """Number of distinct cameras of one type that the run uses."""
+    return len({name for robot in union.values() for name in robot.get(data_type, [])})
+
+
+def _log_estimated_finish(
+    cfg: DictConfig, dataset: Dataset, union: CrossEmbodimentUnion
+) -> None:
+    """Log when a cloud run is expected to finish, if its algorithm has a fit."""
+    if dataset.total_duration_seconds is None or "algorithm" not in cfg:
+        return
+    remaining = estimate_remaining_seconds(
+        algorithm=cfg.algorithm._target_.rsplit(".", 1)[-1],
+        num_gpus=max(torch.cuda.device_count(), 1),
+        epochs=cfg.epochs,
+        frequency_hz=cfg.frequency,
+        num_recordings=len(dataset),
+        dataset_duration_s=dataset.total_duration_seconds,
+        rgb_cameras=_count_cameras(union, DataType.RGB_IMAGES),
+        depth_cameras=_count_cameras(union, DataType.DEPTH_IMAGES),
+        observation_horizon=cfg.input_observation_horizon,
+        batch_size=None if isinstance(cfg.batch_size, str) else int(cfg.batch_size),
+    )
+    if remaining is None:
+        return
+    finish = datetime.fromtimestamp(time.time() + remaining, tz=timezone.utc)
+    logger.info(
+        "[timing] main/estimated_finish: %s (%.0fs from now)",
+        finish.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        remaining,
+    )
 
 
 def _save_local_training_metadata(
@@ -961,6 +998,8 @@ def _main(cfg: DictConfig) -> None:
             cross_embodiment_union=cross_embodiment_union,
         )
         timer.lap("resolve_full_config")
+        if training_id is not None:
+            _log_estimated_finish(cfg, dataset, cross_embodiment_union)
 
         backend_sync_lapped = False
         sync_at_pod_start_logged = False

@@ -66,6 +66,7 @@ class Dataset:
         description: str | None = None,
         recordings: list[dict] | list[Recording] | None = None,
         dataset_index: int | None = None,
+        total_duration_seconds: float | None = None,
     ):
         """Initialize a Dataset instance.
 
@@ -83,6 +84,8 @@ class Dataset:
             dataset_index: The data daemon's row for the dataset, when it was
                 selected through the daemon. ``id`` is then ``None`` until the
                 server confirms it, and is fetched when first needed.
+            total_duration_seconds: Combined length of the dataset's recordings,
+                if known.
 
         Attributes:
             cache_dir: Directory path for caching dataset recordings.
@@ -97,6 +100,7 @@ class Dataset:
         self.org_id = org_id
         self.name = name
         self.size_bytes = size_bytes
+        self.total_duration_seconds = total_duration_seconds
         self.tags = tags
         self.is_shared = is_shared
         self.description = description
@@ -493,6 +497,7 @@ class Dataset:
             is_shared=dataset_model.is_shared,
             description=dataset_model.description,
             data_types=list(dataset_model.all_data_types.keys()),
+            total_duration_seconds=dataset_model.total_duration_seconds,
         )
 
     @staticmethod
@@ -539,6 +544,7 @@ class Dataset:
                 is_shared=dataset_model.is_shared,
                 description=dataset_model.description,
                 data_types=list(dataset_model.all_data_types.keys()),
+                total_duration_seconds=dataset_model.total_duration_seconds,
             )
         except requests.exceptions.ConnectionError:
             if non_exist_ok:
@@ -693,6 +699,7 @@ class Dataset:
             is_shared=dataset_model.is_shared,
             description=dataset_model.description,
             data_types=list(dataset_model.all_data_types.keys()),
+            total_duration_seconds=dataset_model.total_duration_seconds,
         )
 
     def delete(self) -> None:
@@ -1109,6 +1116,7 @@ class Dataset:
 
             self.name = dataset_model.name
             self.size_bytes = dataset_model.size_bytes
+            self.total_duration_seconds = dataset_model.total_duration_seconds
             self.tags = dataset_model.tags
             self.description = dataset_model.description
             self.is_shared = dataset_model.is_shared
