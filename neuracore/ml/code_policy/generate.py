@@ -140,6 +140,7 @@ def _prompt(
     previous: str | None = None,
     failure: str | None = None,
     continuation: bool = False,
+    rejected: bool = False,
 ) -> str:
     """Describe the directory and the method the agent has to follow."""
     del episodes
@@ -266,24 +267,34 @@ def _prompt(
         "Camera frames are recordings/{id}/rgb/{camera}/{frame}.jpg.",
     ]
     if continuation:
-        lines.append("The worker scored the program already in this directory.")
         lines.append(
             "Fit parameters on the fit recordings only. Do not fit on"
             " held-out recordings or held-out frames."
         )
-        if failure:
+        if rejected:
             lines.append(
-                "The worker checks did not all pass. Revise policy.py and"
-                " fit.py, then refit the parameters."
+                "The worker could not run the program already in this directory."
             )
-            lines.append(failure)
+            lines.append(
+                "Revise policy.py and fit.py so the worker can load and score"
+                " them, then refit the parameters."
+            )
+            lines.append(failure or "The worker rejected the program.")
         else:
-            lines.append(
-                "The worker checks passed. If validation still changes the"
-                " program, revise and refit. If the program is already stable,"
-                " leave policy.py, fit.py, parameters.json, fit_report.json,"
-                " and README.md unchanged."
-            )
+            lines.append("The worker scored the program already in this directory.")
+            if failure:
+                lines.append(
+                    "The worker checks did not all pass. Revise policy.py and"
+                    " fit.py, then refit the parameters."
+                )
+                lines.append(failure)
+            else:
+                lines.append(
+                    "The worker checks passed. If validation still changes the"
+                    " program, revise and refit. If the program is already stable,"
+                    " leave policy.py, fit.py, parameters.json, fit_report.json,"
+                    " and README.md unchanged."
+                )
         if previous:
             lines.append("The previous policy.py was:\n" + previous)
     elif previous:
@@ -1050,23 +1061,12 @@ def _tag_images(
     return [image.model_copy(update={"epoch": candidate}) for image in images]
 
 
-def _try_bundle(
-    client: ModelClient,
-    prompt: str,
-    recordings: list[CodePolicyRecording],
-    output_types: list[str],
-    horizon: int,
-    images: Any,
-    on_output: Callable[[PolicyBundle], None] | None,
-) -> tuple[float, list[PolicyRollout], list[CodePolicyRolloutImage], PolicyBundle]:
-    bundle = _as_bundle(client.complete(prompt))
-    _notify(on_output, bundle)
-    logger.info("Scoring the returned program.")
-    error, rollouts, seen, ready = _accept(
-        bundle, recordings, output_types, horizon, images
-    )
-    _log_worker_checks(ready.fit_report, error)
-    return error, rollouts, seen, ready
+def _policy_text(bundle: PolicyBundle | None) -> str | None:
+    """The policy source a repair prompt should show, if the agent wrote one."""
+    if bundle is None:
+        return None
+    text = extract_python(bundle.policy_source) or bundle.policy_source
+    return text or None
 
 
 def _run_candidate(
@@ -1089,6 +1089,8 @@ def _run_candidate(
         | None
     ) = None
     prompt = _prompt(episodes, fit, held_out, input_types, output_types, horizon)
+    previous_source: str | None = None
+    last_failure: Exception | None = None
     try:
         for round_index in range(1, _MAX_SESSION_ROUNDS + 1):
             logger.info(
@@ -1097,25 +1099,57 @@ def _run_candidate(
                 round_index,
                 _MAX_SESSION_ROUNDS,
             )
+            bundle: PolicyBundle | None = None
             try:
-                error, rollouts, seen, ready = _try_bundle(
-                    client,
-                    prompt,
+                bundle = _as_bundle(client.complete(prompt))
+                _notify(on_output, bundle)
+                previous_source = _policy_text(bundle) or previous_source
+                logger.info("Scoring the returned program.")
+                error, rollouts, seen, ready = _accept(
+                    bundle,
                     episodes.recordings,
                     output_types,
                     horizon,
                     images,
-                    on_output,
                 )
-            except Exception:
-                if kept is None:
-                    raise
-                logger.warning(
-                    "Candidate %s revision failed; keeping the last scored program.",
+                _log_worker_checks(ready.fit_report, error)
+            except Exception as failure:
+                last_failure = failure
+                previous_source = _policy_text(bundle) or previous_source
+                if isinstance(failure, PolicyRejected):
+                    logger.info(
+                        "Candidate %s program rejected: %s",
+                        index,
+                        failure,
+                    )
+                else:
+                    logger.warning(
+                        "Candidate %s could not score the program: %s",
+                        index,
+                        failure,
+                        exc_info=True,
+                    )
+                if round_index == _MAX_SESSION_ROUNDS:
+                    break
+                logger.info(
+                    "Candidate %s session continues so the agent can fix the program.",
                     index,
-                    exc_info=True,
                 )
-                break
+                prompt = _prompt(
+                    episodes,
+                    fit,
+                    held_out,
+                    input_types,
+                    output_types,
+                    horizon,
+                    previous=previous_source,
+                    failure=str(failure),
+                    continuation=True,
+                    rejected=True,
+                )
+                continue
+            last_failure = None
+            previous_source = ready.policy_source
             signature = _bundle_signature(ready)
             report = json.loads(ready.fit_report or "{}")
             checks_passed = not _checks_failed(report)
@@ -1143,6 +1177,8 @@ def _run_candidate(
                 continuation=True,
             )
         if kept is None:
+            if last_failure is not None:
+                raise last_failure
             raise PolicyRejected("The candidate produced no program.")
         return kept
     finally:
@@ -1165,9 +1201,10 @@ def generate(
     Each session fits parameters on the fit demonstrations, scores visual
     features, motions, and task logic on the held-out demonstrations, and
     revises and refits until validation stops changing the code and the
-    worker checks pass. The worker scores every held-out frame. Playback
-    saves one point per action chunk. The job keeps the lowest held-out
-    error.
+    worker checks pass. A program the worker cannot run is returned to the
+    same session with the rejection message. The worker scores every
+    held-out frame. Playback saves one point per action chunk. The job
+    keeps the lowest held-out error.
 
     Args:
         episodes: Every recording the job loaded.

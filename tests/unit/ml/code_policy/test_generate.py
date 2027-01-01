@@ -545,6 +545,63 @@ def test_each_candidate_is_one_session_and_the_job_keeps_the_best():
     assert result.selected_candidate in {1, 2, 3}
 
 
+def test_a_rejected_program_is_returned_to_the_same_session():
+    class RepairClient:
+        def __init__(self) -> None:
+            self.prompts: list[str] = []
+
+        def complete(self, prompt: str) -> PolicyBundle:
+            self.prompts.append(prompt)
+            if len(self.prompts) == 1:
+                return _bundle("import sys\n\nclass Policy:\n    pass\n")
+            return _bundle(MATCH)
+
+    client = RepairClient()
+    result = generate(
+        _episodes(),
+        client,
+        candidate_count=1,
+        horizon=2,
+        input_types=["JOINT_POSITIONS"],
+        output_types=["JOINT_POSITIONS"],
+    )
+
+    assert len(client.prompts) == 3
+    assert "could not run the program" in client.prompts[1]
+    assert "import sys" in client.prompts[1]
+    assert result.selected_candidate == 1
+    assert result.candidates[0].error is None
+    assert result.candidates[0].held_out_error == 0.0
+    assert result.policy_source is not None
+    assert "import sys" not in result.policy_source
+
+
+def test_a_candidate_fails_only_after_the_session_cannot_repair_the_program():
+    class AlwaysRejected:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def complete(self, prompt: str) -> PolicyBundle:
+            del prompt
+            self.calls += 1
+            return _bundle("import sys\n\nclass Policy:\n    pass\n")
+
+    client = AlwaysRejected()
+    result = generate(
+        _episodes(),
+        client,
+        candidate_count=1,
+        horizon=2,
+        input_types=["JOINT_POSITIONS"],
+        output_types=["JOINT_POSITIONS"],
+    )
+
+    assert client.calls == 6
+    assert result.selected_candidate is None
+    assert result.candidates[0].error is not None
+    assert "import sys" in result.candidates[0].error
+
+
 def test_continuity_compares_consecutive_joint_targets():
     from neuracore.ml.code_policy.generate import _worker_checks
 

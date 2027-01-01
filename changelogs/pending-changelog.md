@@ -11,7 +11,7 @@ Example: "This release adds support for multi-GPU training and improves streamin
 
 <!-- Append your summary here -->
 
-A code policy job now runs one coding-agent session per candidate. That session fits on the fit recordings, scores the held-out recordings, and revises until validation stops changing the program and the worker checks pass. The correction-round setting is gone. Continuity compares consecutive joint target positions. Playback is saved for every candidate, one point per action chunk.
+A code policy job now runs one coding-agent session per candidate. That session fits on the fit recordings, scores the held-out recordings, and revises until validation stops changing the program and the worker checks pass. If the worker cannot run a program, the same session gets the rejection message and can repair it. The correction-round setting is gone. Continuity compares consecutive joint target positions. Playback is saved for every candidate, one point per action chunk.
 
 ACT and CNNMLP now default `done_use_proprio` to true, so their done head also reads the current joint positions and gripper opening, not only the images. A model with images as its only input must set `done_use_proprio: false`. Diffusion Policy, Pi0, Pi05 and GR00T keep the default of false.
 
