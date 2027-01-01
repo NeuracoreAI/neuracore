@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import copy
 import io
 import itertools
 import json
@@ -50,16 +51,28 @@ _WORKER_CHECKS = (
     "execution_continuity",
     "skill_transitions",
     "action_interface",
+    "contact_pose",
+    "observation_independence",
+    "failure_recovery",
 )
 _GRIPPER_TYPES = (
     "PARALLEL_GRIPPER_TARGET_OPEN_AMOUNTS",
     "GRIPPER_TARGET_OPEN_AMOUNTS",
 )
+_GRIPPER_INPUT_TYPES = (
+    "PARALLEL_GRIPPER_OPEN_AMOUNTS",
+    "GRIPPER_OPEN_AMOUNTS",
+    "PARALLEL_GRIPPER_TARGET_OPEN_AMOUNTS",
+    "GRIPPER_TARGET_OPEN_AMOUNTS",
+)
 _JOINT_TARGET_TYPES = ("JOINT_TARGET_POSITIONS", "JOINT_POSITIONS")
 _JOINT_INPUT_TYPES = ("JOINT_POSITIONS", "JOINT_TARGET_POSITIONS")
+_CONTACT_NAME_MARKERS = ("gripper", "finger", "jaw", "suction")
 _EVENT_TOLERANCE = 2
 _CONTINUITY_LIMIT = 0.15
 _STABILITY_LIMIT = 2.0
+_CONTACT_SPAN = 0.2
+_CONTACT_POSE_LIMIT = 0.15
 _MAX_SESSION_ROUNDS = 6
 
 
@@ -90,7 +103,7 @@ class GenerationResult:
         policy_source: The program that scored best. None when nothing ran.
         fit_source: The fitting script that imports features from the policy.
         parameters: The fitted constants, as JSON text.
-        fit_report: The seven checks plus the worker's trajectory numbers.
+        fit_report: The agent checks, the worker checks, and the trajectory numbers.
         readme: The English account of goals, features, and limits.
         check_figures: Base64 PNG or JPEG bytes keyed by the checks/ path in
             the report. Empty when the checker saved no image.
@@ -158,7 +171,8 @@ def _prompt(
         "demonstrations. You may check those recordings. Do not fit on them.",
         "Revise and refit the code until that validation stops changing it.",
         "The worker then scores the program. This session continues until",
-        "the worker checks pass and a later revision leaves the files unchanged.",
+        "the agent checks and the worker checks both pass and a later",
+        "revision leaves the files unchanged.",
         "The task is whatever those demonstrations show. Do not assume a name.",
         "Discover the goals, the constraints, and the skills from the recordings.",
         "Segment skills by the motion, and let their durations vary.",
@@ -166,10 +180,21 @@ def _prompt(
         "The same feature functions must run in fit.py and in predict.",
         "Fit one controller per skill from the fit steps.",
         "fit.py must read every step in steps.jsonl and every camera frame.",
-        "Skill changes and gripper commands must be decided on every frame.",
+        "Skill changes and contact commands must be decided on every frame.",
+        "A contact command may be a gripper opening or a joint whose name",
+        "marks a gripper, finger, jaw, or suction tool. Discover from the",
+        "demonstrations whether a low value means open or closed.",
         "A grasp or a release that happens between two frames must be visible",
         "to the fitter and to predict.",
-        "Replan only when the recorded evidence shows a real failure.",
+        "At a contact event, command the demonstrated pose of the other joints,",
+        "not only the contact timing.",
+        "Decide a contact command from the scene and from the commands already",
+        "issued. Do not wait for the measured contact actuator to move.",
+        "The demonstrations may show only success. After commanding contact,",
+        "if the observation still matches the scene from before that contact,",
+        "retry: reverse the contact command and return to the earlier skill.",
+        "Do not treat an issued command as proof that the contact succeeded.",
+        "Replan when the recorded evidence shows a real failure.",
         "A missing or ambiguous feature is unknown, not a reason to restart.",
         "Perceive from observation['images'], a {camera: HxWx3 uint8} map.",
         "The map is empty when the job has no RGB input.",
@@ -204,7 +229,7 @@ def _prompt(
         "frame. Remember each command on_action_issued reports. Do not",
         "read those commands from anywhere else.",
         "Consecutive predicted joint targets must stay close across timesteps.",
-        "The gripper may open or close on any frame.",
+        "A contact actuator may open or close on any frame.",
         "Read manifest.json for the frequency, the horizon, and the split.",
         "You may check features on held-out steps, and you must not fit on them.",
         "Run these checks on every frame and record each in fit_report.json.",
@@ -227,11 +252,19 @@ def _prompt(
         "the next. Joints are in radians. Do not compare those targets with",
         "JOINT_POSITIONS.",
         "skill_transitions: the policy changes skill, including closing and",
-        "opening the gripper, on the same synchronized frames as the",
-        "demonstration.",
+        "opening a contact actuator, on the same synchronized frames as the",
+        "demonstration. At those frames the other joints must match the",
+        "demonstrated contact pose. The contact command must not depend on",
+        "seeing the measured contact actuator change. If the scene still",
+        "looks like the contact has not happened, the policy must retry.",
         "action_interface: predict returns every requested output sensor,",
         "with the requested number of future steps, and each step is a list",
         "of numbers.",
+        "The worker keeps its own measurements of motion, continuity, contact",
+        "timing, pose at each contact event, a replay that holds the measured",
+        "contact actuator at its start value, and a replay that holds the",
+        "pre-contact observation after contact. Those worker results do not",
+        "replace the checks you write.",
         'fit_report.json is {"checks": {name: {"passed": bool, "note": str}}}',
         "for feature_robustness, feature_updates, motion_accuracy,",
         "controller_stability, execution_continuity, skill_transitions,",
@@ -284,16 +317,17 @@ def _prompt(
             lines.append("The worker scored the program already in this directory.")
             if failure:
                 lines.append(
-                    "The worker checks did not all pass. Revise policy.py and"
-                    " fit.py, then refit the parameters."
+                    "The agent checks or the worker checks did not all pass."
+                    " Revise policy.py and fit.py, then refit the parameters."
                 )
                 lines.append(failure)
             else:
                 lines.append(
-                    "The worker checks passed. If validation still changes the"
-                    " program, revise and refit. If the program is already stable,"
-                    " leave policy.py, fit.py, parameters.json, fit_report.json,"
-                    " and README.md unchanged."
+                    "The agent checks and the worker checks passed. If"
+                    " validation still changes the program, revise and refit."
+                    " If the program is already stable, leave policy.py,"
+                    " fit.py, parameters.json, fit_report.json, and README.md"
+                    " unchanged."
                 )
         if previous:
             lines.append("The previous policy.py was:\n" + previous)
@@ -643,24 +677,215 @@ def _named_values(block: Any, names: tuple[str, ...]) -> dict[str, list[float]]:
     return {}
 
 
-def _first_scalar(values: dict[str, list[float]]) -> float | None:
-    for series in values.values():
+def _is_contact_name(name: str) -> bool:
+    """Whether a sensor name marks a contact actuator."""
+    lowered = name.lower()
+    return any(marker in lowered for marker in _CONTACT_NAME_MARKERS)
+
+
+def _contact_values(block: Any) -> dict[str, float]:
+    """First-step contact commands or measurements, keyed by sensor name."""
+    values: dict[str, float] = {}
+    if not isinstance(block, dict):
+        return values
+    for name, series in _named_values(block, _GRIPPER_TYPES).items():
         if series:
-            return float(series[0])
-    return None
+            values[name] = float(series[0])
+    for name, series in _named_values(block, _JOINT_TARGET_TYPES).items():
+        if series and _is_contact_name(name):
+            values[name] = float(series[0])
+    return values
 
 
-def _event_frames(commands: list[float | None]) -> tuple[int | None, int | None]:
-    close = None
-    opened = None
+def _non_contact_joints(block: Any) -> dict[str, float]:
+    """First-step joint values that are not contact actuators."""
+    joints = {}
+    for name, series in _named_values(block, _JOINT_TARGET_TYPES).items():
+        if series and not _is_contact_name(name):
+            joints[name] = float(series[0])
+    return joints
+
+
+def _transition_frames(commands: list[float | None]) -> tuple[int | None, int | None]:
+    """Find the first leave from the start side of a contact channel, then the return.
+
+    The demonstration decides which side is the start. A low value may mean
+    open or closed.
+    """
+    present = [value for value in commands if value is not None]
+    if len(present) < 2:
+        return None, None
+    low = min(present)
+    high = max(present)
+    if high - low < _CONTACT_SPAN:
+        return None, None
+    mid = (low + high) / 2.0
+    start_low = present[0] <= mid
+    first = None
+    second = None
     for index, value in enumerate(commands):
         if value is None:
             continue
-        if close is None and value < 0.5:
-            close = index
-        elif close is not None and opened is None and value > 0.5:
-            opened = index
-    return close, opened
+        far = value > mid if start_low else value < mid
+        near = value <= mid if start_low else value >= mid
+        if first is None and far:
+            first = index
+        elif first is not None and second is None and near:
+            second = index
+    return first, second
+
+
+def _event_lag(predicted: int | None, recorded: int | None, horizon: int) -> int | None:
+    """Frames between a predicted contact event and the recorded event."""
+    if recorded is None:
+        return None
+    if predicted is None:
+        return max(horizon, _EVENT_TOLERANCE + 1)
+    return abs(predicted - recorded)
+
+
+def _pose_error(
+    predicted: dict[str, float], recorded: dict[str, float]
+) -> float | None:
+    """Mean absolute joint error, ignoring contact actuators."""
+    names = [name for name in recorded if name in predicted]
+    if not names:
+        return None
+    return sum(abs(predicted[name] - recorded[name]) for name in names) / len(names)
+
+
+def _on_start_side(value: float, start: float, low: float, high: float) -> bool:
+    """Whether a contact value is still on the demonstration's start side."""
+    mid = (low + high) / 2.0
+    if start <= mid:
+        return value <= mid
+    return value >= mid
+
+
+def _initial_contact_inputs(
+    frame: CodePolicyFrame,
+) -> dict[str, dict[str, list[float]]]:
+    """Measured contact actuators on the first frame, ready to hold still."""
+    frozen: dict[str, dict[str, list[float]]] = {}
+    for data_type, sensors in frame.inputs.items():
+        if not isinstance(sensors, dict):
+            continue
+        chosen: dict[str, list[float]] = {}
+        if data_type in _GRIPPER_INPUT_TYPES:
+            chosen = {
+                str(name): [float(item) for item in value]
+                for name, value in sensors.items()
+                if isinstance(value, list)
+            }
+        else:
+            chosen = {
+                str(name): [float(item) for item in value]
+                for name, value in sensors.items()
+                if _is_contact_name(str(name)) and isinstance(value, list)
+            }
+        if chosen:
+            frozen[str(data_type)] = chosen
+    return frozen
+
+
+def _freeze_contact_inputs(
+    recording: CodePolicyRecording,
+    initial: dict[str, dict[str, list[float]]],
+) -> CodePolicyRecording:
+    """Copy a recording with the measured contact actuators held at the start."""
+    frames = []
+    for frame in recording.frames:
+        inputs = copy.deepcopy(frame.inputs)
+        for data_type, sensors in initial.items():
+            current = inputs.get(data_type)
+            if not isinstance(current, dict):
+                continue
+            for name, value in sensors.items():
+                if name in current:
+                    current[name] = list(value)
+        frames.append(frame.model_copy(update={"inputs": inputs}))
+    return recording.model_copy(update={"frames": frames})
+
+
+def _contact_trace(
+    policy: Any,
+    recording: CodePolicyRecording,
+    horizon: int,
+    images: Any,
+) -> tuple[
+    list[dict[str, float]],
+    list[dict[str, float]],
+    list[dict[str, float]],
+    list[dict[str, float]],
+]:
+    """Replay a recording and keep contact commands and the other joints."""
+    predicted: list[dict[str, float]] = []
+    recorded: list[dict[str, float]] = []
+    predicted_pose: list[dict[str, float]] = []
+    recorded_pose: list[dict[str, float]] = []
+    for frame, action in _walk(policy, recording, horizon, images):
+        command = _first_step_command(action)
+        predicted.append(_contact_values(command))
+        recorded.append(_contact_values(frame.outputs))
+        predicted_pose.append(_non_contact_joints(command))
+        recorded_pose.append(_non_contact_joints(frame.outputs))
+    return predicted, recorded, predicted_pose, recorded_pose
+
+
+def _channel_events(
+    rows: list[dict[str, float]],
+) -> dict[str, tuple[int | None, int | None]]:
+    """Contact events for every channel that appears in the rows."""
+    names = sorted({name for row in rows for name in row})
+    events = {}
+    for name in names:
+        events[name] = _transition_frames([row.get(name) for row in rows])
+    return events
+
+
+def _recovery_retry(
+    policy: Any,
+    recording: CodePolicyRecording,
+    horizon: int,
+    images: Any,
+    channel: str,
+    event: int,
+    recorded: list[dict[str, float]],
+) -> bool:
+    """Hold the pre-contact observation and see whether the policy retries."""
+    series = [float(row[channel]) for row in recorded if channel in row]
+    if len(series) < 2 or event >= len(recording.frames):
+        return False
+    start = series[0]
+    low = min(series)
+    high = max(series)
+    pre = recording.frames[max(0, event - 1)]
+    if hasattr(policy, "reset"):
+        policy.reset()
+    contacted = False
+    for index, frame in enumerate(recording.frames):
+        action = policy.predict(
+            _observation(frame, images, recording.recording_id), horizon
+        )
+        command = _contact_values(_first_step_command(action))
+        value = command.get(channel)
+        if value is not None and not _on_start_side(value, start, low, high):
+            contacted = True
+        _issue(policy, action)
+        if index >= event:
+            break
+    if not contacted:
+        return False
+    hold = _observation(pre, images, recording.recording_id)
+    steps = max(4, min(horizon, 8))
+    for _ in range(steps):
+        action = policy.predict(hold, horizon)
+        command = _contact_values(_first_step_command(action))
+        value = command.get(channel)
+        _issue(policy, action)
+        if value is not None and _on_start_side(value, start, low, high):
+            return True
+    return False
 
 
 def _joint_window(action: Any, name: str, horizon: int) -> list[list[float]] | None:
@@ -719,11 +944,17 @@ def _worker_checks(
     demo_jumps: list[float] = []
     displacements: list[float] = []
     grip_lags: list[int] = []
+    pose_errors: list[float] = []
+    pose_missing = False
+    pose_compared = False
+    leak_lags: list[int] = []
+    leak_applicable = False
+    recovery_ok = True
+    recovery_applicable = False
+    saw_contact_event = False
     interface_ok = True
     for recording, frames in scored:
         wanted = {frame.frame for frame in frames}
-        predicted_grip: list[float | None] = []
-        truth_grip: list[float | None] = []
         previous_targets: dict[str, float] = {}
         previous_demo: dict[str, float] = {}
         for frame, action in _walk(policy, recording, horizon, images, wanted):
@@ -755,25 +986,80 @@ def _worker_checks(
                     if earlier is not None:
                         demo_jumps.append(abs(steps[0][0] - earlier))
                     previous_demo[name] = steps[0][0]
-            predicted_grip.append(_first_scalar(_named_values(command, _GRIPPER_TYPES)))
-            truth_grip.append(
-                _first_scalar(_named_values(frame.outputs, _GRIPPER_TYPES))
-            )
-        pred_close, pred_open = _event_frames(predicted_grip)
-        true_close, true_open = _event_frames(truth_grip)
-        if true_close is not None:
-            grip_lags.append(
-                horizon if pred_close is None else abs(pred_close - true_close)
-            )
-        if true_open is not None:
-            grip_lags.append(
-                horizon if pred_open is None else abs(pred_open - true_open)
-            )
+        predicted, recorded, predicted_pose, recorded_pose = _contact_trace(
+            policy, recording, horizon, images
+        )
+        recorded_events = _channel_events(recorded)
+        predicted_events = _channel_events(predicted)
+        recording_has_event = False
+        earliest_event: tuple[int, str] | None = None
+        for name, (true_first, true_second) in recorded_events.items():
+            pred_first, pred_second = predicted_events.get(name, (None, None))
+            for true_event, pred_event in (
+                (true_first, pred_first),
+                (true_second, pred_second),
+            ):
+                lag = _event_lag(pred_event, true_event, horizon)
+                if lag is None:
+                    continue
+                saw_contact_event = True
+                recording_has_event = True
+                grip_lags.append(lag)
+                if true_event is not None and (
+                    earliest_event is None or true_event < earliest_event[0]
+                ):
+                    earliest_event = (true_event, name)
+                if pred_event is None or true_event is None:
+                    pose_missing = True
+                    continue
+                error = _pose_error(
+                    predicted_pose[pred_event], recorded_pose[true_event]
+                )
+                if error is not None:
+                    pose_compared = True
+                    pose_errors.append(error)
+        if recording_has_event and recording.frames:
+            initial = _initial_contact_inputs(recording.frames[0])
+            if initial:
+                leak_applicable = True
+                frozen = _freeze_contact_inputs(recording, initial)
+                frozen_predicted, _, _, _ = _contact_trace(
+                    policy, frozen, horizon, images
+                )
+                frozen_events = _channel_events(frozen_predicted)
+                for name, (true_first, true_second) in recorded_events.items():
+                    pred_first, pred_second = frozen_events.get(name, (None, None))
+                    for true_event, pred_event in (
+                        (true_first, pred_first),
+                        (true_second, pred_second),
+                    ):
+                        lag = _event_lag(pred_event, true_event, horizon)
+                        if lag is not None:
+                            leak_lags.append(lag)
+            if earliest_event is not None:
+                recovery_applicable = True
+                if not _recovery_retry(
+                    policy,
+                    recording,
+                    horizon,
+                    images,
+                    earliest_event[1],
+                    earliest_event[0],
+                    recorded,
+                ):
+                    recovery_ok = False
     max_jump = max(continuity_jumps) if continuity_jumps else 0.0
     demo_jump = max(demo_jumps) if demo_jumps else 0.0
     allowed_jump = max(demo_jump, _CONTINUITY_LIMIT)
     max_disp = max(displacements) if displacements else 0.0
     max_lag = max(grip_lags) if grip_lags else 0
+    max_pose = max(pose_errors) if pose_errors else 0.0
+    max_leak = max(leak_lags) if leak_lags else 0
+    contact_pose_passed = (not pose_missing) and (
+        (not pose_compared) or max_pose <= _CONTACT_POSE_LIMIT
+    )
+    leak_passed = (not leak_applicable) or max_leak <= _EVENT_TOLERANCE
+    recovery_passed = (not recovery_applicable) or recovery_ok
     return {
         "motion_accuracy": {
             "passed": trajectory_error < 0.05,
@@ -812,12 +1098,24 @@ def _worker_checks(
         "skill_transitions": {
             "passed": max_lag <= _EVENT_TOLERANCE,
             "note": (
-                "This check asks whether the gripper closes and opens on the "
-                "same synchronized frame as the demonstration. A frame is one "
-                "recorded step. The largest gap between a predicted gripper "
-                f"event and the recorded event is {max_lag} frames. A missing "
-                "predicted event counts as the full action horizon. It passes "
-                f"when every event is at most {_EVENT_TOLERANCE} frames away."
+                "This check asks whether each contact actuator closes and "
+                "opens on the same synchronized frame as the demonstration. "
+                "A contact actuator is a gripper opening or a joint whose "
+                "name marks a gripper, finger, jaw, or suction tool. The "
+                "worker reads the demonstration to see which side is the "
+                "start, so a low value may mean open or closed. A frame is "
+                "one recorded step. The largest gap between a predicted "
+                f"contact event and the recorded event is {max_lag} frames. "
+                "A missing predicted event fails the check. "
+                + (
+                    "The demonstrations have no contact command change, so "
+                    "this check passes."
+                    if not saw_contact_event
+                    else (
+                        "It passes when every event is at most "
+                        f"{_EVENT_TOLERANCE} frames away."
+                    )
+                )
             ),
         },
         "action_interface": {
@@ -834,6 +1132,74 @@ def _worker_checks(
                 "frame was missing a sensor or the requested number of steps."
             ),
         },
+        "contact_pose": {
+            "passed": contact_pose_passed,
+            "note": (
+                "This check asks whether the other joints match the "
+                "demonstration at each contact event, not only whether the "
+                "contact command happens on time. The worker compares the "
+                "predicted joint targets at the predicted event with the "
+                "recorded joint targets at the recorded event. "
+                + (
+                    "A predicted contact event was missing, so the pose at "
+                    "contact could not be scored."
+                    if pose_missing
+                    else (
+                        "The recordings have no other joints to compare at a "
+                        "contact event, so this check passes."
+                        if not pose_compared
+                        else (
+                            "The largest mean absolute joint error at a "
+                            f"contact event is {max_pose:.4f} rad. It passes "
+                            f"when that error is at most "
+                            f"{_CONTACT_POSE_LIMIT:.2f} rad."
+                        )
+                    )
+                )
+            ),
+        },
+        "observation_independence": {
+            "passed": leak_passed,
+            "note": (
+                "This check asks whether a contact command still happens "
+                "when the measured contact actuator is held at its start "
+                "value for the whole recording. A policy that waits to see "
+                "that actuator move is using a recording-only cue. "
+                + (
+                    "The recordings have no measured contact actuator to "
+                    "hold, or no contact event, so this check passes."
+                    if not leak_applicable
+                    else (
+                        "The largest gap between a contact event on that "
+                        f"held replay and the recorded event is {max_leak} "
+                        "frames. A missing predicted event fails the check. "
+                        "It passes when every event is at most "
+                        f"{_EVENT_TOLERANCE} frames away."
+                    )
+                )
+            ),
+        },
+        "failure_recovery": {
+            "passed": recovery_passed,
+            "note": (
+                "This check asks whether the policy retries when, after a "
+                "contact command, the observation is held at the frame from "
+                "before that contact. The demonstrations may show only "
+                "success, so the worker creates that failed-contact view "
+                "from the recording. "
+                + (
+                    "The recordings have no contact event, so this check " "passes."
+                    if not recovery_applicable
+                    else (
+                        "The policy reversed the contact command after that "
+                        "held observation."
+                        if recovery_ok
+                        else "The policy kept the contact command or moved "
+                        "on, and did not retry."
+                    )
+                )
+            ),
+        },
     }, max_lag
 
 
@@ -847,19 +1213,35 @@ def _failure_summary(report: dict) -> str:
         lines.append(f"gripper_lag={worker.get('gripper_lag')}")
     checks = report.get("checks") if isinstance(report, dict) else None
     if isinstance(checks, dict):
-        for name in _WORKER_CHECKS:
+        for name in _CHECKS:
             row = checks.get(name)
             if isinstance(row, dict) and row.get("passed") is False:
-                lines.append(f"{name}: {row.get('note')}")
-    return "\n".join(lines) or "The worker checks failed."
+                lines.append(f"agent {name}: {row.get('note')}")
+    worker_checks = worker.get("checks") if isinstance(worker, dict) else None
+    if isinstance(worker_checks, dict):
+        for name in _WORKER_CHECKS:
+            row = worker_checks.get(name)
+            if isinstance(row, dict) and row.get("passed") is False:
+                lines.append(f"worker {name}: {row.get('note')}")
+    return "\n".join(lines) or "The agent checks or the worker checks failed."
 
 
 def _checks_failed(report: dict) -> bool:
     checks = report.get("checks") if isinstance(report, dict) else None
     if not isinstance(checks, dict):
         return True
+    if any(
+        not isinstance(checks.get(name), dict) or checks[name].get("passed") is not True
+        for name in _CHECKS
+    ):
+        return True
+    worker = report.get("worker") if isinstance(report, dict) else None
+    worker_checks = worker.get("checks") if isinstance(worker, dict) else None
+    if not isinstance(worker_checks, dict):
+        return True
     return any(
-        isinstance(checks.get(name), dict) and checks[name].get("passed") is False
+        not isinstance(worker_checks.get(name), dict)
+        or worker_checks[name].get("passed") is not True
         for name in _WORKER_CHECKS
     )
 
@@ -946,22 +1328,17 @@ def _accept(
     worker, gripper_lag = _worker_checks(
         policy, recordings, output_types, horizon, images, error
     )
-    for name, row in worker.items():
-        previous = report["checks"].get(name, {})
-        report["checks"][name] = clean_check({
-            "passed": row["passed"],
-            "note": row["note"],
-            "figures": previous.get("figures"),
-            "series": previous.get("series"),
-            "plot": previous.get("plot"),
-        })
     report["worker"] = {
         "trajectory_error": error,
         "continuity": summary,
         "interface_ok": worker["action_interface"]["passed"],
-        "checks_passed": not _checks_failed(report),
         "gripper_lag": gripper_lag,
+        "checks": {
+            name: clean_check({"passed": row["passed"], "note": row["note"]})
+            for name, row in worker.items()
+        },
     }
+    report["worker"]["checks_passed"] = not _checks_failed(report)
     rollouts = []
     seen: list[CodePolicyRolloutImage] = []
     for recording, frames in scored:
@@ -1019,15 +1396,22 @@ def _log_worker_checks(report_text: str, error: float) -> None:
     except json.JSONDecodeError:
         logger.warning("fit_report.json is not JSON after scoring.")
         return
-    checks = report.get("checks") if isinstance(report, dict) else None
     failed = []
+    checks = report.get("checks") if isinstance(report, dict) else None
     if isinstance(checks, dict):
-        for name in _WORKER_CHECKS:
+        for name in _CHECKS:
             row = checks.get(name)
             if isinstance(row, dict) and row.get("passed") is False:
-                failed.append(name)
+                failed.append("agent " + name)
+    worker = report.get("worker") if isinstance(report, dict) else None
+    worker_checks = worker.get("checks") if isinstance(worker, dict) else None
+    if isinstance(worker_checks, dict):
+        for name in _WORKER_CHECKS:
+            row = worker_checks.get(name)
+            if isinstance(row, dict) and row.get("passed") is False:
+                failed.append("worker " + name)
     logger.info(
-        "Held-out error %.4f. Worker checks %s.",
+        "Held-out error %.4f. Agent and worker checks %s.",
         error,
         "passed" if not failed else "failed: " + ", ".join(failed),
     )
@@ -1160,7 +1544,7 @@ def _run_candidate(
             if checks_passed and unchanged:
                 logger.info(
                     "Candidate %s stopped; validation left the program unchanged"
-                    " and the worker checks passed.",
+                    " and the agent and worker checks passed.",
                     index,
                 )
                 break

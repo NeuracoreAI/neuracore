@@ -59,7 +59,7 @@ class PolicyBundle:
         policy_source: The program that runs at prediction time.
         fit_source: The script that fits constants by importing the policy.
         parameters: Fitted constants as JSON text.
-        fit_report: The seven checks as JSON text.
+        fit_report: The agent checks as JSON text.
         readme: The English account of goals, features, and limits.
         figures: Base64 PNG or JPEG bytes keyed by a checks/ path. Empty when
             the checker saved no image.

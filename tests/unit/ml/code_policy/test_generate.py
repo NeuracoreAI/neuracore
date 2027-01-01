@@ -129,7 +129,7 @@ def test_stub_predictions_match_the_rollout_the_console_reads(caplog):
     assert "Writing candidate 1." in caplog.text
     assert "Scoring the returned program." in caplog.text
     assert "Held-out error" in caplog.text
-    assert "Worker checks" in caplog.text
+    assert "Agent and worker checks" in caplog.text
 
     rollout = PolicyRollout.model_validate(result.rollouts[0].rollouts[0].model_dump())
     series = rollout.series[DataType.JOINT_POSITIONS]["joint"]
@@ -361,7 +361,9 @@ def test_prompt_points_at_the_demonstration_directory():
     assert "fit.py" in text
     assert "README.md" in text
     assert "feature_robustness" in text
-    assert "Replan only when" in text
+    assert "Replan when" in text
+    assert "measured contact actuator" in text
+    assert "retry" in text
     assert "every frame" in text
     assert "one coding-agent session" in text
     assert "JOINT_TARGET_POSITIONS" in text
@@ -432,6 +434,8 @@ def test_a_named_figure_is_kept_and_a_bad_path_is_dropped():
     }
     assert result.check_figures == {"checks/feature_robustness.png": encoded}
     assert report["checks"]["action_interface"]["passed"] is True
+    assert report["checks"]["motion_accuracy"]["passed"] is True
+    assert report["worker"]["checks"]["motion_accuracy"]["passed"] is False
     assert report["worker"]["checks_passed"] is False
 
 
@@ -648,3 +652,262 @@ def test_continuity_compares_consecutive_joint_targets():
     assert smooth["execution_continuity"]["passed"] is True
     assert "JOINT_TARGET_POSITIONS" in smooth["execution_continuity"]["note"]
     assert jumped["execution_continuity"]["passed"] is False
+    assert smooth["contact_pose"]["passed"] is True
+    assert smooth["observation_independence"]["passed"] is True
+    assert smooth["failure_recovery"]["passed"] is True
+
+
+def _contact_recording() -> CodePolicyRecording:
+    frames = []
+    for index in range(8):
+        closed = 3 <= index < 6
+        grip = 1.0 if closed else 0.0
+        arm = 1.0 if closed else (0.2 if index >= 6 else 0.0)
+        frames.append(
+            CodePolicyFrame(
+                frame=index,
+                inputs={"JOINT_POSITIONS": {"arm": [arm], "gripper_left": [grip]}},
+                outputs={
+                    "JOINT_TARGET_POSITIONS": {
+                        "arm": [[arm], [arm]],
+                        "gripper_left": [[grip], [grip]],
+                    }
+                },
+            )
+        )
+    return CodePolicyRecording(
+        recording_id="contact",
+        recording_name="contact",
+        robot_id="robot",
+        frames=frames,
+    )
+
+
+def _contact_action(arm: float, grip: float, horizon: int) -> dict:
+    return {
+        "JOINT_TARGET_POSITIONS": {
+            "arm": [[arm] for _ in range(horizon)],
+            "gripper_left": [[grip] for _ in range(horizon)],
+        }
+    }
+
+
+class _HonestContact:
+    def reset(self) -> None:
+        self.issued = 0
+        self.closed = False
+
+    def on_action_issued(self, action: dict) -> None:
+        grip = action["JOINT_TARGET_POSITIONS"]["gripper_left"][0][0]
+        self.closed = grip > 0.5
+        self.issued += 1
+
+    def predict(self, observation: dict, horizon: int) -> dict:
+        arm_now = observation["inputs"]["JOINT_POSITIONS"]["arm"][0]
+        close = 3 <= self.issued < 6
+        if self.closed and arm_now < 0.5:
+            close = False
+        arm = 1.0 if close else (0.2 if self.issued >= 6 else 0.0)
+        return _contact_action(arm, 1.0 if close else 0.0, horizon)
+
+
+class _LeakyContact:
+    def predict(self, observation: dict, horizon: int) -> dict:
+        grip = observation["inputs"]["JOINT_POSITIONS"]["gripper_left"][0]
+        arm = observation["inputs"]["JOINT_POSITIONS"]["arm"][0]
+        close = grip > 0.5
+        return _contact_action(arm, 1.0 if close else 0.0, horizon)
+
+
+class _WrongPoseContact:
+    def reset(self) -> None:
+        self.issued = 0
+
+    def on_action_issued(self, action: dict) -> None:
+        del action
+        self.issued += 1
+
+    def predict(self, observation: dict, horizon: int) -> dict:
+        del observation
+        close = 3 <= self.issued < 6
+        return _contact_action(0.0, 1.0 if close else 0.0, horizon)
+
+
+class _NoRetryContact:
+    def reset(self) -> None:
+        self.issued = 0
+
+    def on_action_issued(self, action: dict) -> None:
+        del action
+        self.issued += 1
+
+    def predict(self, observation: dict, horizon: int) -> dict:
+        del observation
+        close = self.issued >= 3
+        arm = 1.0 if close else 0.0
+        return _contact_action(arm, 1.0 if close else 0.0, horizon)
+
+
+def test_joint_contact_events_are_scored_without_assuming_open_is_low():
+    from neuracore.ml.code_policy.generate import _worker_checks
+
+    checks, lag = _worker_checks(
+        _HonestContact(),
+        [_contact_recording()],
+        ["JOINT_TARGET_POSITIONS"],
+        2,
+        None,
+        0.0,
+    )
+
+    assert lag == 0
+    assert checks["skill_transitions"]["passed"] is True
+    assert checks["contact_pose"]["passed"] is True
+    assert checks["observation_independence"]["passed"] is True
+    assert checks["failure_recovery"]["passed"] is True
+
+
+def test_a_contact_command_that_waits_for_the_measured_actuator_fails():
+    from neuracore.ml.code_policy.generate import _worker_checks
+
+    checks, lag = _worker_checks(
+        _LeakyContact(),
+        [_contact_recording()],
+        ["JOINT_TARGET_POSITIONS"],
+        2,
+        None,
+        0.0,
+    )
+
+    assert lag == 0
+    assert checks["skill_transitions"]["passed"] is True
+    assert checks["observation_independence"]["passed"] is False
+
+
+def test_contact_pose_fails_when_the_other_joints_miss_the_grasp():
+    from neuracore.ml.code_policy.generate import _worker_checks
+
+    checks, lag = _worker_checks(
+        _WrongPoseContact(),
+        [_contact_recording()],
+        ["JOINT_TARGET_POSITIONS"],
+        2,
+        None,
+        0.0,
+    )
+
+    assert lag == 0
+    assert checks["skill_transitions"]["passed"] is True
+    assert checks["contact_pose"]["passed"] is False
+
+
+def test_recovery_fails_when_the_policy_keeps_contact_after_the_scene_rewinds():
+    from neuracore.ml.code_policy.generate import _worker_checks
+
+    checks, _ = _worker_checks(
+        _NoRetryContact(),
+        [_contact_recording()],
+        ["JOINT_TARGET_POSITIONS"],
+        2,
+        None,
+        0.0,
+    )
+
+    assert checks["failure_recovery"]["passed"] is False
+
+
+def test_open_amount_contact_events_still_count():
+    from neuracore.ml.code_policy.generate import _worker_checks
+
+    frames = []
+    for index in range(6):
+        opened = 0.0 if 2 <= index < 4 else 1.0
+        frames.append(
+            CodePolicyFrame(
+                frame=index,
+                inputs={
+                    "JOINT_POSITIONS": {"arm": [float(index)]},
+                    "PARALLEL_GRIPPER_OPEN_AMOUNTS": {"left": [opened]},
+                },
+                outputs={
+                    "JOINT_TARGET_POSITIONS": {"arm": [[float(index)], [float(index)]]},
+                    "PARALLEL_GRIPPER_TARGET_OPEN_AMOUNTS": {
+                        "left": [[opened], [opened]]
+                    },
+                },
+            )
+        )
+    recording = CodePolicyRecording(
+        recording_id="open",
+        recording_name="open",
+        robot_id="robot",
+        frames=frames,
+    )
+
+    class CopyOpen:
+        def predict(self, observation: dict, horizon: int) -> dict:
+            opened = observation["inputs"]["PARALLEL_GRIPPER_OPEN_AMOUNTS"]["left"][0]
+            arm = observation["inputs"]["JOINT_POSITIONS"]["arm"][0]
+            return {
+                "JOINT_TARGET_POSITIONS": {
+                    "arm": [[arm] for _ in range(horizon)],
+                },
+                "PARALLEL_GRIPPER_TARGET_OPEN_AMOUNTS": {
+                    "left": [[opened] for _ in range(horizon)],
+                },
+            }
+
+    checks, lag = _worker_checks(
+        CopyOpen(),
+        [recording],
+        ["JOINT_TARGET_POSITIONS", "PARALLEL_GRIPPER_TARGET_OPEN_AMOUNTS"],
+        2,
+        None,
+        0.0,
+    )
+
+    assert lag == 0
+    assert checks["skill_transitions"]["passed"] is True
+    assert checks["observation_independence"]["passed"] is False
+
+
+def test_agent_checks_stay_when_the_worker_disagrees():
+    failed = {name: dict(row) for name, row in _CHECKS.items()}
+    failed["skill_transitions"] = {
+        "passed": False,
+        "note": "The close was late.",
+    }
+
+    class DisagreeingClient:
+        def __init__(self) -> None:
+            self.calls = 0
+            self.prompts: list[str] = []
+
+        def complete(self, prompt: str) -> PolicyBundle:
+            self.calls += 1
+            self.prompts.append(prompt)
+            return PolicyBundle(
+                policy_source=MATCH,
+                fit_source="from policy import Policy\n",
+                parameters="{}",
+                fit_report=json.dumps({"checks": failed}),
+                readme="The demonstrations show the motion.\n",
+            )
+
+    client = DisagreeingClient()
+    result = generate(
+        _episodes(),
+        client,
+        candidate_count=1,
+        horizon=2,
+        input_types=["JOINT_POSITIONS"],
+        output_types=["JOINT_POSITIONS"],
+    )
+
+    report = json.loads(result.fit_report or "{}")
+    assert client.calls == 6
+    assert report["checks"]["skill_transitions"]["passed"] is False
+    assert report["checks"]["skill_transitions"]["note"] == "The close was late."
+    assert report["worker"]["checks"]["skill_transitions"]["passed"] is True
+    assert report["worker"]["checks_passed"] is False
+    assert "agent skill_transitions" in client.prompts[1]
