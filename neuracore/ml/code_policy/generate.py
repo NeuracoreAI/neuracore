@@ -59,7 +59,7 @@ _JOINT_INPUT_TYPES = ("JOINT_POSITIONS", "JOINT_TARGET_POSITIONS")
 _EVENT_TOLERANCE = 2
 _CONTINUITY_LIMIT = 0.15
 _STABILITY_LIMIT = 2.0
-_MAX_REPAIR_ROUNDS = 2
+_DEFAULT_CORRECTION_ROUNDS = 1
 
 
 @dataclass
@@ -244,7 +244,7 @@ def _prompt(
     if failure:
         lines.append(
             "The worker scored the previous program and found these failures."
-            " Repair policy.py and fit.py against them."
+            " Correct policy.py and fit.py against them."
         )
         lines.append(failure)
     return "\n".join(lines)
@@ -926,6 +926,51 @@ def _try_bundle(
     return error, rollouts, seen, ready
 
 
+_CandidateBest = tuple[
+    float, list[PolicyRollout], list[CodePolicyRolloutImage], PolicyBundle, int
+]
+
+
+def _write_round(
+    client: ModelClient,
+    prompt: str,
+    recordings: list[CodePolicyRecording],
+    output_types: list[str],
+    horizon: int,
+    images: Any,
+    on_output: Callable[[PolicyBundle], None] | None,
+    candidate_count: int,
+    start_index: int,
+    label: str,
+) -> tuple[_CandidateBest | None, list[CodePolicyCandidateReport]]:
+    """Write and score one round of candidates, and keep the lowest error."""
+    reports: list[CodePolicyCandidateReport] = []
+    best: _CandidateBest | None = None
+    count = max(1, candidate_count)
+    for offset in range(count):
+        index = start_index + offset
+        logger.info("Writing %s %s.", label, index)
+        try:
+            error, rollouts, seen, kept = _try_bundle(
+                client,
+                prompt,
+                recordings,
+                output_types,
+                horizon,
+                images,
+                on_output,
+            )
+        except Exception as failure:
+            logger.warning("%s %s failed: %s", label.capitalize(), index, failure)
+            reports.append(CodePolicyCandidateReport(index=index, error=str(failure)))
+            continue
+        logger.info("%s %s held-out error %.4f.", label.capitalize(), index, error)
+        reports.append(CodePolicyCandidateReport(index=index, held_out_error=error))
+        if best is None or error < best[0]:
+            best = (error, rollouts, seen, kept, index)
+    return best, reports
+
+
 def generate(
     episodes: CodePolicyEpisodes,
     client: ModelClient,
@@ -935,19 +980,22 @@ def generate(
     output_types: list[str],
     images: Any = None,
     on_output: Callable[[PolicyBundle], None] | None = None,
+    correction_rounds: int = _DEFAULT_CORRECTION_ROUNDS,
 ) -> GenerationResult:
-    """Run the requested candidates, then refit and repair the best one.
+    """Run the requested candidates, then refit and correct the best one.
 
     Each session writes the policy, the fitting script, the parameters, the
-    check report, and the README. The worker scores every held-out frame and
-    keeps the refit when it is at least as accurate. Held-out recordings stay
-    hidden during the refit. If the worker checks still fail, the agent gets
-    at most two repair rounds.
+    check report, and the README. Each round writes ``candidate_count``
+    programs and keeps the lowest held-out error. The worker scores every
+    held-out frame and keeps the refit when it is at least as accurate.
+    Held-out recordings stay hidden during the refit. If the worker checks
+    still fail, the agent gets ``correction_rounds`` further rounds, each
+    writing the same number of candidates.
 
     Args:
         episodes: Every recording the job loaded.
         client: The coding agent.
-        candidate_count: How many independent programs to write.
+        candidate_count: How many independent programs to write in each round.
         horizon: Action rows each prediction returns.
         input_types: Observation data types.
         output_types: Action data types.
@@ -956,46 +1004,35 @@ def generate(
             Empty when the job has no RGB input.
         on_output: Called with each bundle as soon as the model returns it,
             before that bundle is scored and before the refit starts.
+        correction_rounds: How many correction rounds to run when the worker
+            checks fail. Zero skips correction.
 
     Returns:
         The program, the rest of the bundle, and the held-out rollouts.
     """
     fit, held_out = _hold_out(episodes.recordings)
     result = GenerationResult()
-    reports: list[CodePolicyCandidateReport] = []
-    best: (
-        tuple[
-            float, list[PolicyRollout], list[CodePolicyRolloutImage], PolicyBundle, int
-        ]
-        | None
-    ) = None
+    count = max(1, candidate_count)
+    rounds = max(0, correction_rounds)
     prompt = _prompt(episodes, fit, held_out, input_types, output_types, horizon)
     logger.info(
         "Generating %s candidate(s) from %s fit and %s held-out recordings.",
-        max(1, candidate_count),
+        count,
         len(fit),
         len(held_out),
     )
-    for index in range(1, max(1, candidate_count) + 1):
-        logger.info("Writing candidate %s.", index)
-        try:
-            error, rollouts, seen, kept = _try_bundle(
-                client,
-                prompt,
-                episodes.recordings,
-                output_types,
-                horizon,
-                images,
-                on_output,
-            )
-        except Exception as failure:
-            logger.warning("Candidate %s failed: %s", index, failure)
-            reports.append(CodePolicyCandidateReport(index=index, error=str(failure)))
-            continue
-        logger.info("Candidate %s held-out error %.4f.", index, error)
-        reports.append(CodePolicyCandidateReport(index=index, held_out_error=error))
-        if best is None or error < best[0]:
-            best = (error, rollouts, seen, kept, index)
+    best, reports = _write_round(
+        client,
+        prompt,
+        episodes.recordings,
+        output_types,
+        horizon,
+        images,
+        on_output,
+        count,
+        1,
+        "candidate",
+    )
     if best is None:
         result.candidates = reports
         result.error = (
@@ -1037,51 +1074,65 @@ def generate(
             refit_seen,
             refit_kept,
         )
-    for round_index in range(1, _MAX_REPAIR_ROUNDS + 1):
+    next_index = count + 1
+    for round_index in range(1, rounds + 1):
         report = json.loads(kept.fit_report or "{}")
         if not _checks_failed(report):
-            logger.info("Worker checks passed; skipping remaining repair rounds.")
+            logger.info("Worker checks passed; skipping remaining correction rounds.")
             break
-        logger.info("Repair round %s of %s.", round_index, _MAX_REPAIR_ROUNDS)
-        try:
-            repair_error, repair_rollouts, repair_seen, repair_kept = _try_bundle(
-                client,
-                _prompt(
-                    episodes,
-                    fit,
-                    held_out,
-                    input_types,
-                    output_types,
-                    horizon,
-                    previous=kept.policy_source,
-                    failure=_failure_summary(report),
-                ),
-                episodes.recordings,
+        logger.info("Correction round %s of %s.", round_index, rounds)
+        correction, correction_reports = _write_round(
+            client,
+            _prompt(
+                episodes,
+                fit,
+                held_out,
+                input_types,
                 output_types,
                 horizon,
-                images,
-                on_output,
-            )
-        except Exception:
-            logger.warning("Repair round %s failed.", round_index, exc_info=True)
+                previous=kept.policy_source,
+                failure=_failure_summary(report),
+            ),
+            episodes.recordings,
+            output_types,
+            horizon,
+            images,
+            on_output,
+            count,
+            next_index,
+            "correction candidate",
+        )
+        reports.extend(correction_reports)
+        next_index += count
+        if correction is None:
+            logger.warning("Correction round %s produced no policy.", round_index)
             continue
-        if repair_error <= error:
+        (
+            correction_error,
+            correction_rollouts,
+            correction_seen,
+            correction_kept,
+            correction_index,
+        ) = correction
+        if correction_error <= error:
             logger.info(
-                "Keeping repair round %s; held-out error %.4f.",
-                round_index,
-                repair_error,
+                "Keeping correction candidate %s; held-out error %.4f.",
+                correction_index,
+                correction_error,
             )
-            error, rollouts, seen, kept = (
-                repair_error,
-                repair_rollouts,
-                repair_seen,
-                repair_kept,
+            error, rollouts, seen, kept, selected = (
+                correction_error,
+                correction_rollouts,
+                correction_seen,
+                correction_kept,
+                correction_index,
             )
         else:
             logger.info(
-                "Discarding repair round %s; held-out error %.4f is worse than %.4f.",
+                "Discarding correction round %s; held-out error %.4f is worse"
+                " than %.4f.",
                 round_index,
-                repair_error,
+                correction_error,
                 error,
             )
     reports = [

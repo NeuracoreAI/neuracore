@@ -102,6 +102,7 @@ def test_stub_predictions_match_the_rollout_the_console_reads(caplog):
             horizon=2,
             input_types=["JOINT_POSITIONS"],
             output_types=["JOINT_POSITIONS"],
+            correction_rounds=0,
         )
 
     assert result.selected_candidate == 1
@@ -298,6 +299,7 @@ class Policy:
         input_types=["JOINT_POSITIONS"],
         output_types=["JOINT_POSITIONS"],
         images={"rec": {0: {"cam": image}}},
+        correction_rounds=0,
     )
 
     assert result.selected_candidate == 1
@@ -461,11 +463,10 @@ def test_each_model_reply_is_reported_before_the_next_starts():
         "first\n",
         "second\n",
         "repair-1\n",
-        "repair-2\n",
     ]
 
 
-def test_repair_stops_after_two_rounds():
+def test_correction_stops_after_one_round():
     class CountingClient:
         def __init__(self) -> None:
             self.calls = 0
@@ -473,7 +474,7 @@ def test_repair_stops_after_two_rounds():
 
         def complete(self, prompt: str) -> PolicyBundle:
             self.calls += 1
-            if "Repair policy.py" in prompt:
+            if "Correct policy.py" in prompt:
                 self.failures.append(prompt)
             return _bundle(STUB)
 
@@ -487,5 +488,36 @@ def test_repair_stops_after_two_rounds():
         output_types=["JOINT_POSITIONS"],
     )
 
-    assert client.calls == 4
-    assert len(client.failures) == 2
+    assert client.calls == 3
+    assert len(client.failures) == 1
+
+
+def test_each_round_writes_the_requested_candidates_and_keeps_the_best():
+    class CountingClient:
+        def __init__(self) -> None:
+            self.calls = 0
+            self.correction_prompts = 0
+
+        def complete(self, prompt: str) -> PolicyBundle:
+            self.calls += 1
+            if "Correct policy.py" in prompt:
+                self.correction_prompts += 1
+            return _bundle(STUB)
+
+    client = CountingClient()
+    result = generate(
+        _episodes(),
+        client,
+        candidate_count=3,
+        horizon=2,
+        input_types=["JOINT_POSITIONS"],
+        output_types=["JOINT_POSITIONS"],
+        correction_rounds=1,
+    )
+
+    # Three first-round candidates, one refit, then three correction candidates
+    # because the stub fails the worker checks.
+    assert client.calls == 7
+    assert client.correction_prompts == 3
+    assert [report.index for report in result.candidates] == [1, 2, 3, 4, 5, 6]
+    assert result.selected_candidate in {1, 2, 3, 4, 5, 6}

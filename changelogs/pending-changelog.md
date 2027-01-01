@@ -30,3 +30,5 @@ Claude code policy jobs now stream session details into the job log while the CL
 Code policy checks now explain each question in plain language, including the worker notes and the numbers under the table. A check figure or series chart is required to carry a title, named axes with units, and a legend. A check may also store `plot` labels that the console uses for the series chart.
 
 A code policy may now call `id`. The worker sandbox used to omit that builtin, so a policy that cached fitted constants with `id(PARAMETERS)` loaded and then failed on the first `predict` with `name 'id' is not defined`. The generation prompt now says that `id` and the other allowed builtins may be used.
+
+A code policy job now writes three candidates in each round by default and keeps the lowest held-out error. After the first write and the refit, the worker runs one correction round when its checks fail. The wizard sets both the candidates per round and the number of correction rounds.

@@ -200,12 +200,14 @@ def main() -> None:
     job = CodePolicyJob.model_validate(_request("GET", job_url, token))
     logger.info(
         "Starting code policy job %s provider=%s model=%s effort=%s "
-        "candidates=%s horizon=%s frequency=%s dataset=%s inputs=%s outputs=%s",
+        "candidates=%s correction_rounds=%s horizon=%s frequency=%s "
+        "dataset=%s inputs=%s outputs=%s",
         job.id,
         job.provider.value,
         job.model,
         job.effort.value if job.effort is not None else "default",
         job.candidate_count,
+        job.correction_rounds,
         job.horizon,
         job.frequency,
         job.dataset_id,
@@ -323,6 +325,7 @@ def main() -> None:
             output_types,
             WorkspaceFrames(directory),
             on_output=save,
+            correction_rounds=job.correction_rounds,
         )
         status = (
             CodePolicyJobStatus.COMPLETED
