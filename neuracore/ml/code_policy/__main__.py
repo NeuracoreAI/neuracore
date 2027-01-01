@@ -22,7 +22,7 @@ from neuracore.ml.code_policy.clients import (
     ModelClient,
     PolicyBundle,
 )
-from neuracore.ml.code_policy.generate import generate
+from neuracore.ml.code_policy.generate import CandidateProgram, generate
 from neuracore.ml.code_policy.workspace import (
     WorkspaceFrames,
     recording_from_synced,
@@ -157,13 +157,26 @@ def _output_payload(bundle: PolicyBundle) -> dict:
     return payload
 
 
-def _post_output(url: str, bearer: str, bundle: PolicyBundle) -> None:
+def _post_output(
+    url: str,
+    bearer: str,
+    bundle: PolicyBundle,
+    candidate: int | None = None,
+    held_out_error: float | None = None,
+    error: str | None = None,
+) -> None:
     """Store one bundle without finishing the job.
 
     A failed post is logged. The final complete call still writes the kept
     program.
     """
     payload = _output_payload(bundle)
+    if candidate is not None:
+        payload["candidate"] = candidate
+    if held_out_error is not None:
+        payload["held_out_error"] = held_out_error
+    if error:
+        payload["error"] = error
     if not payload:
         return
     try:
@@ -200,14 +213,13 @@ def main() -> None:
     job = CodePolicyJob.model_validate(_request("GET", job_url, token))
     logger.info(
         "Starting code policy job %s provider=%s model=%s effort=%s "
-        "candidates=%s correction_rounds=%s horizon=%s frequency=%s "
+        "candidates=%s horizon=%s frequency=%s "
         "dataset=%s inputs=%s outputs=%s",
         job.id,
         job.provider.value,
         job.model,
         job.effort.value if job.effort is not None else "default",
         job.candidate_count,
-        job.correction_rounds,
         job.horizon,
         job.frequency,
         job.dataset_id,
@@ -321,6 +333,16 @@ def main() -> None:
 
         if isinstance(client, (ClaudeCliClient, CodingAgentClient)):
             client.watch(save)
+
+        def save_candidate(program: CandidateProgram) -> None:
+            _post_output(
+                f"{job_url}/output",
+                token,
+                program.bundle,
+                candidate=program.index,
+                held_out_error=program.held_out_error,
+            )
+
         result = generate(
             episodes,
             client,
@@ -330,7 +352,7 @@ def main() -> None:
             output_types,
             WorkspaceFrames(directory),
             on_output=save,
-            correction_rounds=job.correction_rounds,
+            on_candidate=save_candidate,
         )
         status = (
             CodePolicyJobStatus.COMPLETED
@@ -358,6 +380,14 @@ def main() -> None:
                 ],
                 "rollout_images": [
                     image.model_dump() for image in result.rollout_images
+                ],
+                "programs": [
+                    {
+                        **_output_payload(program.bundle),
+                        "candidate": program.index,
+                        "held_out_error": program.held_out_error,
+                    }
+                    for program in result.programs
                 ],
             },
         )

@@ -12,6 +12,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, Protocol
@@ -43,6 +44,8 @@ _CLI_WORKSPACE_PROMPT = (
     "fit.py may import os and open the workspace under "
     'if __name__ == "__main__". '
     "fit.py must read every step and every camera frame. "
+    "Stay in this session. Fit on the fit recordings, score the held-out "
+    "recordings, and revise until validation stops changing the code. "
     "You may also save PNG or JPEG files under checks/."
 )
 _BUNDLE_FILES = ("fit.py", "parameters.json", "fit_report.json", "README.md")
@@ -127,6 +130,8 @@ _QWEN_WORKSPACE_PROMPT = (
     "fit.py may import os and open the workspace under "
     'if __name__ == "__main__". '
     "fit.py must read every step and every camera frame. "
+    "Stay in this session. Fit on the fit recordings, score the held-out "
+    "recordings, and revise until validation stops changing the code. "
     "Run fit.py with run_python before you finish. "
     "You may also save PNG or JPEG files under checks/. "
     "recordings/ is read-only."
@@ -695,6 +700,7 @@ class CodingAgentClient:
         self._workspace = ""
         self._on_output: Callable[[PolicyBundle], None] | None = None
         self._published: tuple | None = None
+        self._candidate_open = False
 
     def bind_workspace(self, directory: str) -> None:
         """Remember the demonstration directory Qwen may read and write.
@@ -711,6 +717,31 @@ class CodingAgentClient:
             on_output: Called when a bundle file changes.
         """
         self._on_output = on_output
+
+    def begin_candidate(self) -> None:
+        """Start one candidate. A later candidate does not reuse these files."""
+        self._candidate_open = True
+        if not self._workspace:
+            return
+        for name in (
+            "policy.py",
+            "fit.py",
+            "parameters.json",
+            "fit_report.json",
+            "README.md",
+        ):
+            path = os.path.join(self._workspace, name)
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+        checks = os.path.join(self._workspace, "checks")
+        if os.path.isdir(checks):
+            shutil.rmtree(checks, ignore_errors=True)
+
+    def end_candidate(self) -> None:
+        """Finish the candidate session."""
+        self._candidate_open = False
 
     def complete(self, prompt: str) -> PolicyBundle:
         """Ask the configured model to write a policy.
@@ -1148,6 +1179,8 @@ def run_claude_cli(
     workspace: str | None = None,
     effort: str | None = None,
     on_log: Callable[[str], None] | None = None,
+    session_id: str | None = None,
+    resume: bool = False,
 ) -> str | PolicyBundle:
     """Send one prompt to ``claude -p`` and return the program it wrote.
 
@@ -1166,6 +1199,8 @@ def run_claude_cli(
         effort: Claude reasoning effort. Empty keeps the model's default.
         on_log: Called with each clipped session line, for a bridge that
             forwards those lines to the job log.
+        session_id: Session to keep, so a later call can resume it.
+        resume: Continue ``session_id`` instead of starting a new session.
 
     Returns:
         The program text, or the bundle when a workspace was given. The call
@@ -1197,8 +1232,14 @@ def run_claude_cli(
         "--output-format",
         "stream-json",
         "--verbose",
-        "--no-session-persistence",
     ]
+    if session_id:
+        if resume:
+            command.extend(["--resume", session_id])
+        else:
+            command.extend(["--session-id", session_id])
+    else:
+        command.append("--no-session-persistence")
     if workspace:
         command.extend([
             "--permission-mode",
@@ -1319,6 +1360,9 @@ class ClaudeCliClient:
         self._effort = _usable_effort(effort)
         self._workspace_id = ""
         self._on_output: Callable[[PolicyBundle], None] | None = None
+        self._session_id = ""
+        self._resume = False
+        self._local_workspace = ""
 
     def watch(self, on_output: Callable[[PolicyBundle], None]) -> None:
         """Save each file snapshot the bridge sends before the CLI exits.
@@ -1335,6 +1379,21 @@ class ClaudeCliClient:
             workspace_id: The id returned by the bridge's workspace upload.
         """
         self._workspace_id = workspace_id
+
+    def begin_candidate(self) -> None:
+        """Start one Claude session for this candidate."""
+        self._session_id = str(uuid.uuid4())
+        self._resume = False
+
+    def end_candidate(self) -> None:
+        """Close the candidate session and drop a kept workspace."""
+        if self._bridge_url and self._session_id:
+            self._close_remote_session()
+        if self._local_workspace:
+            shutil.rmtree(self._local_workspace, ignore_errors=True)
+            self._local_workspace = ""
+        self._session_id = ""
+        self._resume = False
 
     def complete(self, prompt: str) -> PolicyBundle:
         """Send one prompt to the CLI and return the bundle it wrote.
@@ -1357,23 +1416,35 @@ class ClaudeCliClient:
         if self._bridge_url:
             bundle = self._complete_remote(prompt)
         else:
-            result = run_claude_cli(self._model, prompt, effort=self._effort or None)
+            result = run_claude_cli(
+                self._model,
+                prompt,
+                self._local_workspace or None,
+                effort=self._effort or None,
+                session_id=self._session_id or None,
+                resume=self._resume,
+            )
             bundle = (
                 result
                 if isinstance(result, PolicyBundle)
                 else PolicyBundle(policy_source=result)
             )
+        if self._session_id:
+            self._resume = True
         logger.info("Claude finished. %s", _bundle_summary(bundle))
         return bundle
 
     def _complete_remote(self, prompt: str) -> PolicyBundle:
         if not self._bridge_token:
             raise RuntimeError("The Claude bridge token is missing.")
-        payload = {"model": self._model, "prompt": prompt}
+        payload: dict[str, str | bool] = {"model": self._model, "prompt": prompt}
         if self._effort:
             payload["effort"] = self._effort
         if self._workspace_id:
             payload["workspace_id"] = self._workspace_id
+        if self._session_id:
+            payload["session_id"] = self._session_id
+            payload["resume"] = self._resume
         request = urllib.request.Request(
             f"{self._bridge_url}/complete",
             data=json.dumps(payload).encode(),
@@ -1406,3 +1477,22 @@ class ClaudeCliClient:
         if not isinstance(files, dict):
             files = {}
         return _bundle_from_maps(text, files, body.get("figures", {}))
+
+    def _close_remote_session(self) -> None:
+        if not self._bridge_token or not self._session_id:
+            return
+        request = urllib.request.Request(
+            f"{self._bridge_url}/session/close",
+            data=json.dumps({"session_id": self._session_id}).encode(),
+            method="POST",
+            headers={
+                "content-type": "application/json",
+                "authorization": f"Bearer {self._bridge_token}",
+                NGROK_SKIP_HEADER: "1",
+            },
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=30) as response:
+                response.read()
+        except Exception:
+            logger.warning("Could not close the Claude session.", exc_info=True)

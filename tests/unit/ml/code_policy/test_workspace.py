@@ -25,6 +25,14 @@ from neuracore.ml.code_policy.workspace import (
 _STREAM_JSON_OK = '{"type":"result","subtype":"success","is_error":false,"result":""}\n'
 
 
+@pytest.fixture(autouse=True)
+def _stub_claude_cli_version(monkeypatch):
+    monkeypatch.setattr(
+        "neuracore.ml.code_policy.clients._claude_cli_version",
+        lambda: "2.1.0",
+    )
+
+
 class _FakeClaudeProcess:
     def __init__(self) -> None:
         self.returncode = 0

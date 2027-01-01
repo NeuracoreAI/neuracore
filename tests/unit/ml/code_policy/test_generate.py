@@ -95,23 +95,28 @@ def _episodes() -> CodePolicyEpisodes:
 
 def test_stub_predictions_match_the_rollout_the_console_reads(caplog):
     with caplog.at_level("INFO", logger="neuracore.ml.code_policy.generate"):
+
+        class MatchingClient:
+            def complete(self, prompt: str) -> PolicyBundle:
+                del prompt
+                return _bundle(MATCH)
+
         result = generate(
             _episodes(),
-            FakeModelClient([_bundle(STUB), _bundle(STUB)]),
+            MatchingClient(),
             candidate_count=1,
             horizon=2,
             input_types=["JOINT_POSITIONS"],
             output_types=["JOINT_POSITIONS"],
-            correction_rounds=0,
         )
 
     assert result.selected_candidate == 1
     assert result.policy_source is not None
     assert "import socket" not in result.policy_source
     assert result.fit_source is not None and "import Policy" in result.fit_source
-    assert result.candidates[0].held_out_error == 2.5
+    assert result.candidates[0].held_out_error == 0.0
     report = json.loads(result.fit_report or "{}")
-    assert report["worker"]["trajectory_error"] == 2.5
+    assert report["worker"]["trajectory_error"] == 0.0
     assert set(report["worker"]["continuity"]) == {
         "quarter",
         "half",
@@ -120,6 +125,7 @@ def test_stub_predictions_match_the_rollout_the_console_reads(caplog):
     assert report["checks"]["feature_robustness"]["passed"] is True
     assert result.check_figures == {}
     assert [rollout.epoch for rollout in result.rollouts] == [1]
+    assert [program.index for program in result.programs] == [1]
     assert "Writing candidate 1." in caplog.text
     assert "Scoring the returned program." in caplog.text
     assert "Held-out error" in caplog.text
@@ -127,7 +133,7 @@ def test_stub_predictions_match_the_rollout_the_console_reads(caplog):
 
     rollout = PolicyRollout.model_validate(result.rollouts[0].rollouts[0].model_dump())
     series = rollout.series[DataType.JOINT_POSITIONS]["joint"]
-    assert series.predicted == [0.0, 0.0]
+    assert series.predicted == [1.0, 2.0]
     assert series.ground_truth == [1.0, 2.0]
     assert rollout.recording_id == "rec"
     assert rollout.frame == 0
@@ -195,7 +201,7 @@ def test_scoring_looks_at_every_frame():
     assert policy.seen == [0.0, 1.0, 2.0, 3.0, 4.0]
 
 
-def test_rollout_predicts_every_frame():
+def test_rollout_saves_one_point_per_action_chunk():
     frames = [
         CodePolicyFrame(
             frame=index,
@@ -225,7 +231,7 @@ def test_rollout_predicts_every_frame():
     policy = Counter()
     rollouts, pictures = _rollout(policy, recording, ["JOINT_POSITIONS"], 2)
 
-    assert [rollout.frame for rollout in rollouts] == [0, 1, 2, 3, 4]
+    assert [rollout.frame for rollout in rollouts] == [0, 2, 4]
     assert pictures == []
     assert policy.seen == [0.0, 1.0, 2.0, 3.0, 4.0]
 
@@ -299,7 +305,6 @@ class Policy:
         input_types=["JOINT_POSITIONS"],
         output_types=["JOINT_POSITIONS"],
         images={"rec": {0: {"cam": image}}},
-        correction_rounds=0,
     )
 
     assert result.selected_candidate == 1
@@ -358,6 +363,8 @@ def test_prompt_points_at_the_demonstration_directory():
     assert "feature_robustness" in text
     assert "Replan only when" in text
     assert "every frame" in text
+    assert "one coding-agent session" in text
+    assert "JOINT_TARGET_POSITIONS" in text
     assert "Omit figures, series, and plot" in text
     assert "legend" in text
     assert "unit of each" in text
@@ -428,6 +435,24 @@ def test_a_named_figure_is_kept_and_a_bad_path_is_dropped():
     assert report["worker"]["checks_passed"] is False
 
 
+MATCH = """
+class Policy:
+    def reset(self):
+        self.issued = 0
+
+    def on_action_issued(self, action):
+        self.issued += 1
+
+    def predict(self, observation, horizon=16):
+        del observation
+        return {
+            "JOINT_POSITIONS": {
+                "joint": [[1.0], [2.0]][:horizon]
+            }
+        }
+"""
+
+
 def test_each_model_reply_is_reported_before_the_next_starts():
     seen: list[PolicyBundle] = []
 
@@ -439,15 +464,10 @@ def test_each_model_reply_is_reported_before_the_next_starts():
             del prompt
             self.calls += 1
             if self.calls == 2:
-                assert [bundle.readme for bundle in seen] == ["first\n"]
-            bundle = _bundle(STUB)
-            if self.calls == 1:
-                bundle.readme = "first\n"
-            elif self.calls == 2:
-                bundle.readme = "second\n"
-            else:
-                bundle.readme = f"repair-{self.calls - 2}\n"
-            return bundle
+                assert [bundle.readme for bundle in seen] == [
+                    "The demonstrations show the motion.\n"
+                ]
+            return _bundle(MATCH)
 
     generate(
         _episodes(),
@@ -460,26 +480,25 @@ def test_each_model_reply_is_reported_before_the_next_starts():
     )
 
     assert [bundle.readme for bundle in seen] == [
-        "first\n",
-        "second\n",
-        "repair-1\n",
+        "The demonstrations show the motion.\n",
+        "The demonstrations show the motion.\n",
     ]
 
 
-def test_correction_stops_after_one_round():
+def test_a_candidate_session_stops_when_validation_leaves_the_files_unchanged():
     class CountingClient:
         def __init__(self) -> None:
             self.calls = 0
-            self.failures: list[str] = []
+            self.continuations = 0
 
         def complete(self, prompt: str) -> PolicyBundle:
             self.calls += 1
-            if "Correct policy.py" in prompt:
-                self.failures.append(prompt)
-            return _bundle(STUB)
+            if "already in this directory" in prompt:
+                self.continuations += 1
+            return _bundle(MATCH)
 
     client = CountingClient()
-    generate(
+    result = generate(
         _episodes(),
         client,
         candidate_count=1,
@@ -488,21 +507,26 @@ def test_correction_stops_after_one_round():
         output_types=["JOINT_POSITIONS"],
     )
 
-    assert client.calls == 3
-    assert len(client.failures) == 1
+    assert client.calls == 2
+    assert client.continuations == 1
+    assert result.selected_candidate == 1
+    report = json.loads(result.fit_report or "{}")
+    assert report["worker"]["checks_passed"] is True
 
 
-def test_each_round_writes_the_requested_candidates_and_keeps_the_best():
+def test_each_candidate_is_one_session_and_the_job_keeps_the_best():
     class CountingClient:
         def __init__(self) -> None:
             self.calls = 0
-            self.correction_prompts = 0
+            self.sessions = 0
+
+        def begin_candidate(self) -> None:
+            self.sessions += 1
 
         def complete(self, prompt: str) -> PolicyBundle:
+            del prompt
             self.calls += 1
-            if "Correct policy.py" in prompt:
-                self.correction_prompts += 1
-            return _bundle(STUB)
+            return _bundle(MATCH)
 
     client = CountingClient()
     result = generate(
@@ -512,12 +536,58 @@ def test_each_round_writes_the_requested_candidates_and_keeps_the_best():
         horizon=2,
         input_types=["JOINT_POSITIONS"],
         output_types=["JOINT_POSITIONS"],
-        correction_rounds=1,
     )
 
-    # Three first-round candidates, one refit, then three correction candidates
-    # because the stub fails the worker checks.
-    assert client.calls == 7
-    assert client.correction_prompts == 3
-    assert [report.index for report in result.candidates] == [1, 2, 3, 4, 5, 6]
-    assert result.selected_candidate in {1, 2, 3, 4, 5, 6}
+    assert client.sessions == 3
+    assert client.calls == 6
+    assert [report.index for report in result.candidates] == [1, 2, 3]
+    assert [rollout.epoch for rollout in result.rollouts] == [1, 2, 3]
+    assert result.selected_candidate in {1, 2, 3}
+
+
+def test_continuity_compares_consecutive_joint_targets():
+    from neuracore.ml.code_policy.generate import _worker_checks
+
+    frames = [
+        CodePolicyFrame(
+            frame=index,
+            inputs={"JOINT_POSITIONS": {"joint": [0.0]}},
+            outputs={"JOINT_TARGET_POSITIONS": {"joint": [[0.1], [0.2]]}},
+        )
+        for index in range(3)
+    ]
+    recording = CodePolicyRecording(
+        recording_id="rec",
+        recording_name="demo",
+        robot_id="robot",
+        frames=frames,
+    )
+
+    class Smooth:
+        def predict(self, observation: dict, horizon: int) -> dict:
+            del observation
+            return {"JOINT_TARGET_POSITIONS": {"joint": [[0.1], [0.2]][:horizon]}}
+
+    class Jump:
+        def __init__(self) -> None:
+            self.frame = 0
+
+        def reset(self) -> None:
+            self.frame = 0
+
+        def predict(self, observation: dict, horizon: int) -> dict:
+            del observation
+            value = 0.1 if self.frame == 0 else 1.5
+            self.frame += 1
+            return {"JOINT_TARGET_POSITIONS": {"joint": [[value], [value]][:horizon]}}
+
+    smooth, _ = _worker_checks(
+        Smooth(), [recording], ["JOINT_TARGET_POSITIONS"], 2, None, 0.0
+    )
+    jumped, _ = _worker_checks(
+        Jump(), [recording], ["JOINT_TARGET_POSITIONS"], 2, None, 0.0
+    )
+
+    assert smooth["execution_continuity"]["passed"] is True
+    assert "JOINT_TARGET_POSITIONS" in smooth["execution_continuity"]["note"]
+    assert jumped["execution_continuity"]["passed"] is False

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import io
+import itertools
 import json
 import logging
 from collections.abc import Callable
@@ -59,7 +60,26 @@ _JOINT_INPUT_TYPES = ("JOINT_POSITIONS", "JOINT_TARGET_POSITIONS")
 _EVENT_TOLERANCE = 2
 _CONTINUITY_LIMIT = 0.15
 _STABILITY_LIMIT = 2.0
-_DEFAULT_CORRECTION_ROUNDS = 1
+_MAX_SESSION_ROUNDS = 6
+
+
+@dataclass
+class CandidateProgram:
+    """The files and playback one candidate kept.
+
+    Attributes:
+        index: The candidate number.
+        bundle: The program, fitting script, parameters, report, and README.
+        held_out_error: Mean squared action error on the held-out recordings.
+        rollouts: Open-loop predictions, one point per action chunk.
+        rollout_images: The RGB frame each saved point saw.
+    """
+
+    index: int
+    bundle: PolicyBundle
+    held_out_error: float
+    rollouts: list[PolicyRollout]
+    rollout_images: list[CodePolicyRolloutImage]
 
 
 @dataclass
@@ -67,8 +87,7 @@ class GenerationResult:
     """What one generation run keeps.
 
     Attributes:
-        policy_source: The program that scored best, after its parameters were
-            refit on the fit recordings. None when nothing ran.
+        policy_source: The program that scored best. None when nothing ran.
         fit_source: The fitting script that imports features from the policy.
         parameters: The fitted constants, as JSON text.
         fit_report: The seven checks plus the worker's trajectory numbers.
@@ -77,7 +96,8 @@ class GenerationResult:
             the report. Empty when the checker saved no image.
         selected_candidate: That program's candidate index.
         candidates: One report per attempt.
-        rollouts: Predictions for each scored frame. The epoch is the
+        programs: The files each scored candidate kept.
+        rollouts: Predictions for each action chunk. The epoch is the
             candidate index.
         rollout_images: The RGB frame each saved point saw, one JPEG per camera.
         error: Why the job produced nothing, when it did.
@@ -91,6 +111,7 @@ class GenerationResult:
     check_figures: dict[str, str] = field(default_factory=dict)
     selected_candidate: int | None = None
     candidates: list[CodePolicyCandidateReport] = field(default_factory=list)
+    programs: list[CandidateProgram] = field(default_factory=list)
     rollouts: list[PolicyRolloutsResponse] = field(default_factory=list)
     rollout_images: list[CodePolicyRolloutImage] = field(default_factory=list)
     error: str | None = None
@@ -118,6 +139,7 @@ def _prompt(
     horizon: int,
     previous: str | None = None,
     failure: str | None = None,
+    continuation: bool = False,
 ) -> str:
     """Describe the directory and the method the agent has to follow."""
     del episodes
@@ -129,6 +151,13 @@ def _prompt(
     ]
     lines = [
         "Write a visuomotor policy for the demonstrations in this directory.",
+        "This candidate is one coding-agent session.",
+        "Fit parameters on the fit demonstrations.",
+        "Score visual features, motions, and task logic on the held-out",
+        "demonstrations. You may check those recordings. Do not fit on them.",
+        "Revise and refit the code until that validation stops changing it.",
+        "The worker then scores the program. This session continues until",
+        "the worker checks pass and a later revision leaves the files unchanged.",
         "The task is whatever those demonstrations show. Do not assume a name.",
         "Discover the goals, the constraints, and the skills from the recordings.",
         "Segment skills by the motion, and let their durations vary.",
@@ -173,7 +202,7 @@ def _prompt(
         "with the first step of that prediction, then moves to the next",
         "frame. Remember each command on_action_issued reports. Do not",
         "read those commands from anywhere else.",
-        "The first predicted step must stay close to the measured joints.",
+        "Consecutive predicted joint targets must stay close across timesteps.",
         "The gripper may open or close on any frame.",
         "Read manifest.json for the frequency, the horizon, and the split.",
         "You may check features on held-out steps, and you must not fit on them.",
@@ -192,9 +221,10 @@ def _prompt(
         "in radians.",
         "controller_stability: each predicted future command stays a bounded",
         "distance, in radians, from the joint angles measured on that frame.",
-        "execution_continuity: when prediction restarts from a measured pose",
-        "partway through a demonstration, the first new joint command stays",
-        "close, in radians, to the joints that were just measured.",
+        "execution_continuity: consecutive JOINT_TARGET_POSITIONS stay close",
+        "across timesteps, both inside one prediction and from one frame to",
+        "the next. Joints are in radians. Do not compare those targets with",
+        "JOINT_POSITIONS.",
         "skill_transitions: the policy changes skill, including closing and",
         "opening the gripper, on the same synchronized frames as the",
         "demonstration.",
@@ -235,18 +265,33 @@ def _prompt(
         "Held-out frames: " + (", ".join(held_frames) or "none") + ".",
         "Camera frames are recordings/{id}/rgb/{camera}/{frame}.jpg.",
     ]
-    if previous:
+    if continuation:
+        lines.append("The worker scored the program already in this directory.")
+        lines.append(
+            "Fit parameters on the fit recordings only. Do not fit on"
+            " held-out recordings or held-out frames."
+        )
+        if failure:
+            lines.append(
+                "The worker checks did not all pass. Revise policy.py and"
+                " fit.py, then refit the parameters."
+            )
+            lines.append(failure)
+        else:
+            lines.append(
+                "The worker checks passed. If validation still changes the"
+                " program, revise and refit. If the program is already stable,"
+                " leave policy.py, fit.py, parameters.json, fit_report.json,"
+                " and README.md unchanged."
+            )
+        if previous:
+            lines.append("The previous policy.py was:\n" + previous)
+    elif previous:
         lines.append(
             "Refit the constants on the fit recordings only. Do not fit on"
             " held-out recordings or held-out frames."
         )
         lines.append("Write all five files again.\n" + previous)
-    if failure:
-        lines.append(
-            "The worker scored the previous program and found these failures."
-            " Correct policy.py and fit.py against them."
-        )
-        lines.append(failure)
     return "\n".join(lines)
 
 
@@ -507,6 +552,11 @@ def _seen_frames(
     return saved
 
 
+def _chunk_frames(frames: list[CodePolicyFrame], horizon: int) -> list[CodePolicyFrame]:
+    """One playback point per action chunk, as the console used to save."""
+    return list(frames[:: max(1, horizon)])
+
+
 def _rollout(
     policy: Any,
     recording: CodePolicyRecording,
@@ -516,7 +566,7 @@ def _rollout(
     frames: list[CodePolicyFrame] | None = None,
 ) -> tuple[list[PolicyRollout], list[CodePolicyRolloutImage]]:
     chosen = recording.frames if frames is None else frames
-    wanted = {frame.frame for frame in chosen}
+    wanted = {frame.frame for frame in _chunk_frames(chosen, horizon)}
     rollouts = []
     seen: list[CodePolicyRolloutImage] = []
     if hasattr(policy, "reset"):
@@ -602,6 +652,48 @@ def _event_frames(commands: list[float | None]) -> tuple[int | None, int | None]
     return close, opened
 
 
+def _joint_window(action: Any, name: str, horizon: int) -> list[list[float]] | None:
+    """The predicted joint window for one sensor, if it has the horizon."""
+    if not isinstance(action, dict):
+        return None
+    window = action.get("JOINT_TARGET_POSITIONS") or action.get("JOINT_POSITIONS")
+    if not isinstance(window, dict):
+        return None
+    return _as_steps(window.get(name), horizon)
+
+
+def _target_values(block: Any) -> dict[str, list[list[float]]]:
+    """Recorded or predicted joint targets, one list of steps per sensor."""
+    if not isinstance(block, dict):
+        return {}
+    for data_type in _JOINT_TARGET_TYPES:
+        sensors = block.get(data_type)
+        if not isinstance(sensors, dict) or not sensors:
+            continue
+        values: dict[str, list[list[float]]] = {}
+        for name, raw in sensors.items():
+            if isinstance(raw, list) and raw and isinstance(raw[0], list):
+                values[str(name)] = [
+                    [float(item) for item in step]
+                    for step in raw
+                    if isinstance(step, list)
+                ]
+            elif isinstance(raw, list) and raw:
+                values[str(name)] = [[float(item) for item in raw]]
+        if values:
+            return values
+    return {}
+
+
+def _step_jumps(steps: list[list[float]]) -> list[float]:
+    """Absolute change of the first value between consecutive target steps."""
+    jumps = []
+    for previous, current in itertools.pairwise(steps):
+        if previous and current:
+            jumps.append(abs(current[0] - previous[0]))
+    return jumps
+
+
 def _worker_checks(
     policy: Any,
     recordings: list[CodePolicyRecording],
@@ -613,6 +705,7 @@ def _worker_checks(
     """Measure the checks the worker can score from predictions and demos."""
     scored = _scored_frames(recordings)
     continuity_jumps: list[float] = []
+    demo_jumps: list[float] = []
     displacements: list[float] = []
     grip_lags: list[int] = []
     interface_ok = True
@@ -620,27 +713,37 @@ def _worker_checks(
         wanted = {frame.frame for frame in frames}
         predicted_grip: list[float | None] = []
         truth_grip: list[float | None] = []
+        previous_targets: dict[str, float] = {}
+        previous_demo: dict[str, float] = {}
         for frame, action in _walk(policy, recording, horizon, images, wanted):
             if _frame_error(action, frame, output_types) is None:
                 interface_ok = False
             command = _first_step_command(action)
             current = _named_values(frame.inputs, _JOINT_INPUT_TYPES)
             predicted_joints = _named_values(command, _JOINT_TARGET_TYPES)
-            for name, now in current.items():
-                guess = predicted_joints.get(name)
-                if not guess or not now:
+            demo_targets = _target_values(frame.outputs)
+            for name, guess in predicted_joints.items():
+                if not guess:
                     continue
-                continuity_jumps.append(abs(guess[0] - now[0]))
-                window = action.get("JOINT_TARGET_POSITIONS") or action.get(
-                    "JOINT_POSITIONS"
-                )
-                steps = None
-                if isinstance(window, dict):
-                    steps = _as_steps(window.get(name), horizon)
+                steps = _joint_window(action, name, horizon)
                 if steps:
-                    displacements.append(
-                        max(abs(step[0] - now[0]) for step in steps if step)
-                    )
+                    continuity_jumps.extend(_step_jumps(steps))
+                    now = current.get(name)
+                    if now:
+                        displacements.append(
+                            max(abs(step[0] - now[0]) for step in steps if step)
+                        )
+                earlier = previous_targets.get(name)
+                if earlier is not None:
+                    continuity_jumps.append(abs(guess[0] - earlier))
+                previous_targets[name] = guess[0]
+            for name, steps in demo_targets.items():
+                demo_jumps.extend(_step_jumps(steps))
+                if steps and steps[0]:
+                    earlier = previous_demo.get(name)
+                    if earlier is not None:
+                        demo_jumps.append(abs(steps[0][0] - earlier))
+                    previous_demo[name] = steps[0][0]
             predicted_grip.append(_first_scalar(_named_values(command, _GRIPPER_TYPES)))
             truth_grip.append(
                 _first_scalar(_named_values(frame.outputs, _GRIPPER_TYPES))
@@ -656,6 +759,8 @@ def _worker_checks(
                 horizon if pred_open is None else abs(pred_open - true_open)
             )
     max_jump = max(continuity_jumps) if continuity_jumps else 0.0
+    demo_jump = max(demo_jumps) if demo_jumps else 0.0
+    allowed_jump = max(demo_jump, _CONTINUITY_LIMIT)
     max_disp = max(displacements) if displacements else 0.0
     max_lag = max(grip_lags) if grip_lags else 0
     return {
@@ -681,14 +786,16 @@ def _worker_checks(
             ),
         },
         "execution_continuity": {
-            "passed": max_jump <= _CONTINUITY_LIMIT,
+            "passed": bool(continuity_jumps) and max_jump <= allowed_jump,
             "note": (
-                "This check asks whether the first command of a new "
-                "prediction continues from the joints just measured, instead "
-                "of jumping. The largest difference between that first joint "
-                f"command and the measured angle is {max_jump:.4f} rad. It "
-                f"passes when that difference is at most {_CONTINUITY_LIMIT:.2f} "
-                "rad."
+                "This check asks whether consecutive JOINT_TARGET_POSITIONS "
+                "stay close across timesteps, both inside one prediction and "
+                "from one scored frame to the next. It does not compare those "
+                "targets with JOINT_POSITIONS. The largest change between "
+                f"consecutive predicted targets is {max_jump:.4f} rad. The "
+                f"largest change in the demonstration is {demo_jump:.4f} rad. "
+                f"It passes when the predicted change is at most "
+                f"{allowed_jump:.4f} rad."
             ),
         },
         "skill_transitions": {
@@ -873,6 +980,7 @@ def _keep(
     rollout_images: list[CodePolicyRolloutImage],
     candidate: int,
     candidates: list[CodePolicyCandidateReport],
+    programs: list[CandidateProgram],
 ) -> None:
     result.policy_source = bundle.policy_source
     result.fit_source = bundle.fit_source
@@ -882,8 +990,15 @@ def _keep(
     result.check_figures = dict(bundle.figures)
     result.selected_candidate = candidate
     result.candidates = candidates
-    result.rollouts = [PolicyRolloutsResponse(epoch=candidate, rollouts=rollouts)]
-    result.rollout_images = rollout_images
+    result.programs = programs
+    result.rollouts = [
+        PolicyRolloutsResponse(epoch=program.index, rollouts=program.rollouts)
+        for program in programs
+    ]
+    result.rollout_images = [
+        image for program in programs for image in program.rollout_images
+    ]
+    del error, rollouts, rollout_images
 
 
 def _log_worker_checks(report_text: str, error: float) -> None:
@@ -907,6 +1022,34 @@ def _log_worker_checks(report_text: str, error: float) -> None:
     )
 
 
+def _bundle_signature(bundle: PolicyBundle) -> tuple[str, str, str, str]:
+    """The files whose change means validation is still revising the program."""
+    return (
+        bundle.policy_source,
+        bundle.fit_source,
+        bundle.parameters,
+        bundle.readme,
+    )
+
+
+def _begin_candidate(client: ModelClient) -> None:
+    starter = getattr(client, "begin_candidate", None)
+    if callable(starter):
+        starter()
+
+
+def _end_candidate(client: ModelClient) -> None:
+    closer = getattr(client, "end_candidate", None)
+    if callable(closer):
+        closer()
+
+
+def _tag_images(
+    images: list[CodePolicyRolloutImage], candidate: int
+) -> list[CodePolicyRolloutImage]:
+    return [image.model_copy(update={"epoch": candidate}) for image in images]
+
+
 def _try_bundle(
     client: ModelClient,
     prompt: str,
@@ -926,49 +1069,84 @@ def _try_bundle(
     return error, rollouts, seen, ready
 
 
-_CandidateBest = tuple[
-    float, list[PolicyRollout], list[CodePolicyRolloutImage], PolicyBundle, int
-]
-
-
-def _write_round(
+def _run_candidate(
     client: ModelClient,
-    prompt: str,
-    recordings: list[CodePolicyRecording],
+    episodes: CodePolicyEpisodes,
+    fit: list[CodePolicyRecording],
+    held_out: list[CodePolicyRecording],
+    input_types: list[str],
     output_types: list[str],
     horizon: int,
     images: Any,
     on_output: Callable[[PolicyBundle], None] | None,
-    candidate_count: int,
-    start_index: int,
-    label: str,
-) -> tuple[_CandidateBest | None, list[CodePolicyCandidateReport]]:
-    """Write and score one round of candidates, and keep the lowest error."""
-    reports: list[CodePolicyCandidateReport] = []
-    best: _CandidateBest | None = None
-    count = max(1, candidate_count)
-    for offset in range(count):
-        index = start_index + offset
-        logger.info("Writing %s %s.", label, index)
-        try:
-            error, rollouts, seen, kept = _try_bundle(
-                client,
-                prompt,
-                recordings,
+    index: int,
+) -> tuple[float, list[PolicyRollout], list[CodePolicyRolloutImage], PolicyBundle]:
+    """Run one candidate session until validation stops and the checks pass."""
+    _begin_candidate(client)
+    previous_signature: tuple[str, str, str, str] | None = None
+    kept: (
+        tuple[float, list[PolicyRollout], list[CodePolicyRolloutImage], PolicyBundle]
+        | None
+    ) = None
+    prompt = _prompt(episodes, fit, held_out, input_types, output_types, horizon)
+    try:
+        for round_index in range(1, _MAX_SESSION_ROUNDS + 1):
+            logger.info(
+                "Candidate %s session round %s of %s.",
+                index,
+                round_index,
+                _MAX_SESSION_ROUNDS,
+            )
+            try:
+                error, rollouts, seen, ready = _try_bundle(
+                    client,
+                    prompt,
+                    episodes.recordings,
+                    output_types,
+                    horizon,
+                    images,
+                    on_output,
+                )
+            except Exception:
+                if kept is None:
+                    raise
+                logger.warning(
+                    "Candidate %s revision failed; keeping the last scored program.",
+                    index,
+                    exc_info=True,
+                )
+                break
+            signature = _bundle_signature(ready)
+            report = json.loads(ready.fit_report or "{}")
+            checks_passed = not _checks_failed(report)
+            unchanged = (
+                previous_signature is not None and signature == previous_signature
+            )
+            kept = (error, rollouts, seen, ready)
+            if checks_passed and unchanged:
+                logger.info(
+                    "Candidate %s stopped; validation left the program unchanged"
+                    " and the worker checks passed.",
+                    index,
+                )
+                break
+            previous_signature = signature
+            prompt = _prompt(
+                episodes,
+                fit,
+                held_out,
+                input_types,
                 output_types,
                 horizon,
-                images,
-                on_output,
+                previous=ready.policy_source,
+                failure=None if checks_passed else _failure_summary(report),
+                continuation=True,
             )
-        except Exception as failure:
-            logger.warning("%s %s failed: %s", label.capitalize(), index, failure)
-            reports.append(CodePolicyCandidateReport(index=index, error=str(failure)))
-            continue
-        logger.info("%s %s held-out error %.4f.", label.capitalize(), index, error)
-        reports.append(CodePolicyCandidateReport(index=index, held_out_error=error))
-        if best is None or error < best[0]:
-            best = (error, rollouts, seen, kept, index)
-    return best, reports
+        if kept is None:
+            raise PolicyRejected("The candidate produced no program.")
+        return kept
+    finally:
+        _end_candidate(client)
 
 
 def generate(
@@ -980,22 +1158,21 @@ def generate(
     output_types: list[str],
     images: Any = None,
     on_output: Callable[[PolicyBundle], None] | None = None,
-    correction_rounds: int = _DEFAULT_CORRECTION_ROUNDS,
+    on_candidate: Callable[[CandidateProgram], None] | None = None,
 ) -> GenerationResult:
-    """Run the requested candidates, then refit and correct the best one.
+    """Run one coding-agent session per candidate and keep the best program.
 
-    Each session writes the policy, the fitting script, the parameters, the
-    check report, and the README. Each round writes ``candidate_count``
-    programs and keeps the lowest held-out error. The worker scores every
-    held-out frame and keeps the refit when it is at least as accurate.
-    Held-out recordings stay hidden during the refit. If the worker checks
-    still fail, the agent gets ``correction_rounds`` further rounds, each
-    writing the same number of candidates.
+    Each session fits parameters on the fit demonstrations, scores visual
+    features, motions, and task logic on the held-out demonstrations, and
+    revises and refits until validation stops changing the code and the
+    worker checks pass. The worker scores every held-out frame. Playback
+    saves one point per action chunk. The job keeps the lowest held-out
+    error.
 
     Args:
         episodes: Every recording the job loaded.
         client: The coding agent.
-        candidate_count: How many independent programs to write in each round.
+        candidate_count: How many independent sessions to run.
         horizon: Action rows each prediction returns.
         input_types: Observation data types.
         output_types: Action data types.
@@ -1003,9 +1180,8 @@ def generate(
             then camera name, or a loader with the same ``get`` shape.
             Empty when the job has no RGB input.
         on_output: Called with each bundle as soon as the model returns it,
-            before that bundle is scored and before the refit starts.
-        correction_rounds: How many correction rounds to run when the worker
-            checks fail. Zero skips correction.
+            before that bundle is scored.
+        on_candidate: Called with each candidate after its session finishes.
 
     Returns:
         The program, the rest of the bundle, and the held-out rollouts.
@@ -1013,26 +1189,48 @@ def generate(
     fit, held_out = _hold_out(episodes.recordings)
     result = GenerationResult()
     count = max(1, candidate_count)
-    rounds = max(0, correction_rounds)
-    prompt = _prompt(episodes, fit, held_out, input_types, output_types, horizon)
     logger.info(
         "Generating %s candidate(s) from %s fit and %s held-out recordings.",
         count,
         len(fit),
         len(held_out),
     )
-    best, reports = _write_round(
-        client,
-        prompt,
-        episodes.recordings,
-        output_types,
-        horizon,
-        images,
-        on_output,
-        count,
-        1,
-        "candidate",
-    )
+    reports: list[CodePolicyCandidateReport] = []
+    programs: list[CandidateProgram] = []
+    best: CandidateProgram | None = None
+    for index in range(1, count + 1):
+        logger.info("Writing candidate %s.", index)
+        try:
+            error, rollouts, seen, kept = _run_candidate(
+                client,
+                episodes,
+                fit,
+                held_out,
+                input_types,
+                output_types,
+                horizon,
+                images,
+                on_output,
+                index,
+            )
+        except Exception as failure:
+            logger.warning("Candidate %s failed: %s", index, failure)
+            reports.append(CodePolicyCandidateReport(index=index, error=str(failure)))
+            continue
+        logger.info("Candidate %s held-out error %.4f.", index, error)
+        reports.append(CodePolicyCandidateReport(index=index, held_out_error=error))
+        program = CandidateProgram(
+            index=index,
+            bundle=kept,
+            held_out_error=error,
+            rollouts=rollouts,
+            rollout_images=_tag_images(seen, index),
+        )
+        programs.append(program)
+        if on_candidate is not None:
+            on_candidate(program)
+        if best is None or error < best.held_out_error:
+            best = program
     if best is None:
         result.candidates = reports
         result.error = (
@@ -1040,113 +1238,19 @@ def generate(
         )
         logger.error("%s", result.error)
         return result
-    error, rollouts, seen, kept, selected = best
-    logger.info("Refitting candidate %s on the fit recordings.", selected)
-    try:
-        refit_error, refit_rollouts, refit_seen, refit_kept = _try_bundle(
-            client,
-            _prompt(
-                episodes,
-                fit,
-                held_out,
-                input_types,
-                output_types,
-                horizon,
-                previous=kept.policy_source,
-            ),
-            episodes.recordings,
-            output_types,
-            horizon,
-            images,
-            on_output,
-        )
-    except Exception:
-        logger.warning("Refit failed; keeping the selected candidate.", exc_info=True)
-        refit_error = float("inf")
-        refit_rollouts = []
-        refit_seen = []
-        refit_kept = None
-    if refit_kept is not None and refit_error <= error:
-        logger.info("Keeping the refit; held-out error %.4f.", refit_error)
-        error, rollouts, seen, kept = (
-            refit_error,
-            refit_rollouts,
-            refit_seen,
-            refit_kept,
-        )
-    next_index = count + 1
-    for round_index in range(1, rounds + 1):
-        report = json.loads(kept.fit_report or "{}")
-        if not _checks_failed(report):
-            logger.info("Worker checks passed; skipping remaining correction rounds.")
-            break
-        logger.info("Correction round %s of %s.", round_index, rounds)
-        correction, correction_reports = _write_round(
-            client,
-            _prompt(
-                episodes,
-                fit,
-                held_out,
-                input_types,
-                output_types,
-                horizon,
-                previous=kept.policy_source,
-                failure=_failure_summary(report),
-            ),
-            episodes.recordings,
-            output_types,
-            horizon,
-            images,
-            on_output,
-            count,
-            next_index,
-            "correction candidate",
-        )
-        reports.extend(correction_reports)
-        next_index += count
-        if correction is None:
-            logger.warning("Correction round %s produced no policy.", round_index)
-            continue
-        (
-            correction_error,
-            correction_rollouts,
-            correction_seen,
-            correction_kept,
-            correction_index,
-        ) = correction
-        if correction_error <= error:
-            logger.info(
-                "Keeping correction candidate %s; held-out error %.4f.",
-                correction_index,
-                correction_error,
-            )
-            error, rollouts, seen, kept, selected = (
-                correction_error,
-                correction_rollouts,
-                correction_seen,
-                correction_kept,
-                correction_index,
-            )
-        else:
-            logger.info(
-                "Discarding correction round %s; held-out error %.4f is worse"
-                " than %.4f.",
-                round_index,
-                correction_error,
-                error,
-            )
-    reports = [
-        (
-            report
-            if report.index != selected
-            else CodePolicyCandidateReport(index=selected, held_out_error=error)
-        )
-        for report in reports
-    ]
-    _keep(result, error, rollouts, kept, seen, selected, reports)
+    _keep(
+        result,
+        best.held_out_error,
+        best.rollouts,
+        best.bundle,
+        best.rollout_images,
+        best.index,
+        reports,
+        programs,
+    )
     logger.info(
         "Kept candidate %s with held-out error %.4f.",
-        selected,
-        error,
+        best.index,
+        best.held_out_error,
     )
     return result

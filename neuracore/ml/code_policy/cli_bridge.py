@@ -47,6 +47,8 @@ _PROXY_LIMIT = 32 * 1024 * 1024
 _WORKSPACE_LIMIT = 4 * 1024 * 1024 * 1024
 _workspaces: dict[str, str] = {}
 _workspace_lock = threading.Lock()
+_sessions: dict[str, str] = {}
+_session_lock = threading.Lock()
 # ngrok closes an HTTP connection after 5 minutes with no bytes from the
 # upstream. /complete sends a newline at least this often until Claude replies.
 _KEEPALIVE_INTERVAL_S = 60.0
@@ -197,6 +199,34 @@ def _extract_workspace(identifier: str) -> str:
     return destination
 
 
+def _session_workspace(session_id: str, workspace_id: str, resume: bool) -> str:
+    """Return the directory this candidate session keeps across revisions."""
+    with _session_lock:
+        existing = _sessions.get(session_id, "")
+    if resume:
+        if not existing or not os.path.isdir(existing):
+            raise FileNotFoundError("The candidate session is not on this bridge.")
+        return existing
+    if existing and os.path.isdir(existing):
+        return existing
+    destination = (
+        _extract_workspace(workspace_id)
+        if workspace_id
+        else tempfile.mkdtemp(prefix="code-policy-")
+    )
+    with _session_lock:
+        _sessions[session_id] = destination
+    return destination
+
+
+def _close_session(session_id: str) -> None:
+    """Drop the directory kept for one candidate session."""
+    with _session_lock:
+        path = _sessions.pop(session_id, "")
+    if path:
+        shutil.rmtree(path, ignore_errors=True)
+
+
 class _BridgeServer(ThreadingHTTPServer):
     """Serves the bridge until it is shut down."""
 
@@ -264,6 +294,9 @@ def build_handler(token: str, upstream: str) -> type[BaseHTTPRequestHandler]:
             if path == "/complete":
                 self._complete()
                 return
+            if path == "/session/close":
+                self._close_session()
+                return
             if path == "/workspace":
                 self._accept_workspace()
                 return
@@ -300,8 +333,24 @@ def build_handler(token: str, upstream: str) -> type[BaseHTTPRequestHandler]:
             workspace_id = (
                 payload.get("workspace_id") if isinstance(payload, dict) else None
             )
+            session_id = (
+                payload.get("session_id") if isinstance(payload, dict) else None
+            )
+            resume = bool(payload.get("resume")) if isinstance(payload, dict) else False
             if workspace_id is not None and not isinstance(workspace_id, str):
                 self._send(400, {"error": "workspace_id must be a string."})
+                return
+            if session_id is not None and not isinstance(session_id, str):
+                self._send(400, {"error": "session_id must be a string."})
+                return
+            if (
+                isinstance(session_id, str)
+                and session_id
+                and not all(
+                    character.isalnum() or character in "-" for character in session_id
+                )
+            ):
+                self._send(400, {"error": "The session id is not usable."})
                 return
             if isinstance(workspace_id, str) and workspace_id:
                 with _workspace_lock:
@@ -333,7 +382,14 @@ def build_handler(token: str, upstream: str) -> type[BaseHTTPRequestHandler]:
                 extract = ""
                 acquired = False
                 try:
-                    if isinstance(workspace_id, str) and workspace_id:
+                    if isinstance(session_id, str) and session_id:
+                        extract = _session_workspace(
+                            session_id,
+                            workspace_id if isinstance(workspace_id, str) else "",
+                            resume,
+                        )
+                        extracted["path"] = extract
+                    elif isinstance(workspace_id, str) and workspace_id:
                         extract = _extract_workspace(workspace_id)
                         extracted["path"] = extract
                     acquired = _cli_lock.acquire(blocking=False)
@@ -343,13 +399,24 @@ def build_handler(token: str, upstream: str) -> type[BaseHTTPRequestHandler]:
                         )
                         _cli_lock.acquire()
                         acquired = True
-                    result = run_claude_cli(
-                        model,
-                        prompt,
-                        extract or None,
-                        effort=effort if isinstance(effort, str) else None,
-                        on_log=on_log,
-                    )
+                    if isinstance(session_id, str) and session_id:
+                        result = run_claude_cli(
+                            model,
+                            prompt,
+                            extract or None,
+                            effort=effort if isinstance(effort, str) else None,
+                            on_log=on_log,
+                            session_id=session_id,
+                            resume=bool(resume),
+                        )
+                    else:
+                        result = run_claude_cli(
+                            model,
+                            prompt,
+                            extract or None,
+                            effort=effort if isinstance(effort, str) else None,
+                            on_log=on_log,
+                        )
                     if isinstance(result, PolicyBundle):
                         outcome["text"] = result.policy_source
                         outcome["files"] = json.dumps(result.files())
@@ -364,7 +431,8 @@ def build_handler(token: str, upstream: str) -> type[BaseHTTPRequestHandler]:
                 finally:
                     if acquired:
                         _cli_lock.release()
-                    if extract:
+                    keep = isinstance(session_id, str) and bool(session_id)
+                    if extract and not keep:
                         shutil.rmtree(extract, ignore_errors=True)
                         extracted.pop("path", None)
 
@@ -416,6 +484,32 @@ def build_handler(token: str, upstream: str) -> type[BaseHTTPRequestHandler]:
                 self._end_chunks()
             except (BrokenPipeError, ConnectionResetError):
                 return
+
+        def _close_session(self) -> None:
+            if self.command != "POST":
+                self._send(405, {"error": "POST only."})
+                return
+            presented = ""
+            authorization = self.headers.get("Authorization", "")
+            if authorization.startswith("Bearer "):
+                presented = authorization[len("Bearer ") :]
+            if not _authorized(presented, token):
+                self._send(401, {"error": "Unauthorized."})
+                return
+            try:
+                raw = self._read_body(_COMPLETE_LIMIT)
+                payload = json.loads(raw.decode())
+            except (ValueError, json.JSONDecodeError) as error:
+                self._send(400, {"error": str(error)})
+                return
+            session_id = (
+                payload.get("session_id") if isinstance(payload, dict) else None
+            )
+            if not isinstance(session_id, str) or not session_id:
+                self._send(400, {"error": "session_id is required."})
+                return
+            _close_session(session_id)
+            self._send(200, {"ok": True})
 
         def _accept_workspace(self) -> None:
             if self.command != "POST":
