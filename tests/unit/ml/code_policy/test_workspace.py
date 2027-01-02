@@ -12,7 +12,7 @@ from neuracore_types.code_policy.code_policy_requests import CodePolicyJobReques
 from PIL import Image
 from pydantic import ValidationError
 
-from neuracore.ml.code_policy.clients import PolicyBundle, run_claude_cli
+from neuracore.ml.code_policy.clients import PolicyBundle, run_claude_cli, run_grok_cli
 from neuracore.ml.code_policy.runtime import PolicyRejected, load_fit, load_policy
 from neuracore.ml.code_policy.workspace import (
     WorkspaceFrames,
@@ -63,6 +63,21 @@ def test_frequency_matches_the_training_options():
     assert _request(frequency=5).frequency == 5
     with pytest.raises(ValidationError):
         _request(frequency=7)
+
+
+def test_empty_grok_key_is_accepted():
+    request = _request(provider=CodePolicyProvider.GROK, model="grok-4.7")
+    assert request.api_key == ""
+
+
+def test_empty_openai_key_is_rejected():
+    with pytest.raises(ValidationError, match="Enter the API key"):
+        _request(provider=CodePolicyProvider.OPENAI, model="gpt-test")
+
+
+def test_empty_qwen_key_is_rejected():
+    with pytest.raises(ValidationError, match="Enter the API key"):
+        _request(provider=CodePolicyProvider.QWEN, model="qwen4")
 
 
 def test_workspace_writes_every_step_and_the_camera_frame(tmp_path: Path):
@@ -240,6 +255,52 @@ def test_workspace_cli_keeps_a_named_figure(tmp_path: Path, monkeypatch):
     assert list(bundle.figures) == ["checks/feature_robustness.png"]
     raw = base64.b64decode(bundle.figures["checks/feature_robustness.png"])
     assert raw.startswith(b"\x89PNG")
+
+
+def test_workspace_grok_cli_returns_policy_py(tmp_path: Path, monkeypatch):
+    def fake_popen(command, stdin, stdout, stderr, text, cwd=None, env=None):
+        del stdin, stdout, stderr, text, env
+        assert command[0] == "grok"
+        assert command[command.index("--cwd") + 1] == str(tmp_path)
+        assert command[command.index("--tools") + 1] == (
+            "read_file,search_replace,list_dir,grep,run_terminal_cmd"
+        )
+        assert "web_search" in command[command.index("--disallowed-tools") + 1]
+        assert cwd == str(tmp_path)
+        prompt_file = tmp_path / "code_policy_prompt.txt"
+        assert prompt_file.read_text(encoding="utf-8") == "write a policy"
+        (tmp_path / "policy.py").write_text(
+            "class Policy:\n    pass\n", encoding="utf-8"
+        )
+        (tmp_path / "fit.py").write_text(
+            "from policy import Policy\n", encoding="utf-8"
+        )
+        (tmp_path / "parameters.json").write_text("{}\n", encoding="utf-8")
+        (tmp_path / "fit_report.json").write_text("{}\n", encoding="utf-8")
+        (tmp_path / "README.md").write_text("Goals.\n", encoding="utf-8")
+        process = type("Process", (), {})()
+        process.returncode = 0
+        process.stdout = StringIO(
+            '{"type":"end","stopReason":"EndTurn","sessionId":"s"}\n'
+        )
+        process.stderr = StringIO("")
+        process.wait = lambda timeout=None: 0
+        return process
+
+    monkeypatch.setattr(
+        "neuracore.ml.code_policy.clients._grok_cli_version",
+        lambda: "1.0.0",
+    )
+    monkeypatch.setattr(
+        "neuracore.ml.code_policy.clients.shutil.which", lambda name: "/usr/bin/grok"
+    )
+    monkeypatch.setattr("neuracore.ml.code_policy.clients.subprocess.Popen", fake_popen)
+
+    bundle = run_grok_cli("grok-4.7", "write a policy", str(tmp_path))
+    assert isinstance(bundle, PolicyBundle)
+    assert bundle.policy_source == "class Policy:\n    pass\n"
+    assert bundle.fit_source.startswith("from policy import")
+    assert bundle.readme == "Goals.\n"
 
 
 def test_one_recording_holds_out_the_last_fifth(tmp_path: Path):

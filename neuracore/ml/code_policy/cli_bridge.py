@@ -1,8 +1,9 @@
-"""HTTP bridge that lets a cluster pod use the Claude CLI on this machine.
+"""HTTP bridge that lets a cluster pod use a coding CLI on this machine.
 
-The pod cannot see this machine's Claude login. It calls this process instead.
-``/complete`` runs ``claude -p``. Every other path is forwarded to the local
-Neuracore API, so the same tunnel carries the dataset calls.
+The pod cannot see this machine's Claude or Grok login. It calls this process
+instead. ``/complete`` runs ``claude -p`` or ``grok -p``. Every other path is
+forwarded to the local Neuracore API, so the same tunnel carries the dataset
+calls.
 
 Both kinds of request must present the bridge token. ``/complete`` uses
 ``Authorization: Bearer``. Forwarded requests use ``X-Code-Policy-Bridge``.
@@ -40,6 +41,7 @@ from neuracore.ml.code_policy.clients import (
     CLI_EFFORTS,
     PolicyBundle,
     run_claude_cli,
+    run_grok_cli,
 )
 
 _COMPLETE_LIMIT = 16 * 1024 * 1024
@@ -324,6 +326,18 @@ def build_handler(token: str, upstream: str) -> type[BaseHTTPRequestHandler]:
                 return
             model = payload.get("model") if isinstance(payload, dict) else None
             prompt = payload.get("prompt") if isinstance(payload, dict) else None
+            provider = payload.get("provider") if isinstance(payload, dict) else None
+            if provider is None or provider == "":
+                provider = "anthropic"
+            elif provider not in {"anthropic", "grok"}:
+                self._send(400, {"error": "The provider is not usable."})
+                return
+            api_key = payload.get("api_key") if isinstance(payload, dict) else None
+            if api_key is None:
+                api_key = ""
+            elif not isinstance(api_key, str):
+                self._send(400, {"error": "api_key must be a string."})
+                return
             effort = payload.get("effort") if isinstance(payload, dict) else None
             if effort is None or effort == "":
                 effort = None
@@ -393,18 +407,35 @@ def build_handler(token: str, upstream: str) -> type[BaseHTTPRequestHandler]:
                         extract = _extract_workspace(workspace_id)
                         extracted["path"] = extract
                     acquired = _cli_lock.acquire(blocking=False)
+                    cli_name = "Grok" if provider == "grok" else "Claude"
                     if not acquired:
                         on_log(
-                            "Waiting for the Claude CLI. Another session is using it."
+                            f"Waiting for the {cli_name} CLI. "
+                            "Another session is using it."
                         )
                         _cli_lock.acquire()
                         acquired = True
-                    if isinstance(session_id, str) and session_id:
+                    effort_value = effort if isinstance(effort, str) else None
+                    keep_session = isinstance(session_id, str) and bool(session_id)
+                    if provider == "grok":
+                        result = run_grok_cli(
+                            model,
+                            prompt,
+                            extract or None,
+                            effort=effort_value,
+                            on_log=on_log,
+                            session_id=(
+                                session_id if isinstance(session_id, str) else None
+                            ),
+                            resume=bool(resume) if keep_session else False,
+                            api_key=api_key,
+                        )
+                    elif keep_session:
                         result = run_claude_cli(
                             model,
                             prompt,
                             extract or None,
-                            effort=effort if isinstance(effort, str) else None,
+                            effort=effort_value,
                             on_log=on_log,
                             session_id=session_id,
                             resume=bool(resume),
@@ -414,7 +445,7 @@ def build_handler(token: str, upstream: str) -> type[BaseHTTPRequestHandler]:
                             model,
                             prompt,
                             extract or None,
-                            effort=effort if isinstance(effort, str) else None,
+                            effort=effort_value,
                             on_log=on_log,
                         )
                     if isinstance(result, PolicyBundle):
@@ -782,7 +813,7 @@ def main() -> None:
             daemon=True,
         ).start()
     server = serve(args.host, args.port, token, args.upstream)
-    print(f"Claude bridge listening on http://{args.host}:{args.port}", flush=True)
+    print(f"CLI bridge listening on http://{args.host}:{args.port}", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

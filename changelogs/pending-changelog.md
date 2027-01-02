@@ -11,6 +11,9 @@ Example: "This release adds support for multi-GPU training and improves streamin
 
 <!-- Append your summary here -->
 
+A code policy job can now use the Grok CLI. The model id may be a Grok model or any other id that CLI lists. An empty API key uses the Grok login on the machine that runs the CLI, and a key is passed to that CLI as `XAI_API_KEY`. Cluster jobs reach the login through the same bridge Claude uses.
+
+
 A code policy job now scores contact from the recordings themselves. The worker finds contact events in gripper openings and in joints named as a gripper, finger, jaw, or suction tool, without assuming that a low value means open. At each event it checks the pose of the other joints. It also replays the recording with the measured contact actuator held at its start value, and after contact it holds the pre-contact observation to see whether the policy retries. These checks use only the recorded frames, so they apply when a closed-loop rollout is not available. The agent report and the worker measurements are kept separately, and the session continues when either one fails.
 
 

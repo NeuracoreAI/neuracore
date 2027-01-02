@@ -8,6 +8,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -83,6 +84,9 @@ class PolicyBundle:
 
 
 _CLI_TOOLS = "Read,Write,Edit,Bash,Glob,Grep"
+_GROK_TOOLS = "read_file,search_replace,list_dir,grep,run_terminal_cmd"
+_GROK_DISALLOWED_TOOLS = "web_search,web_fetch,Agent"
+_GROK_PROMPT_FILE = "code_policy_prompt.txt"
 CLI_EFFORTS = frozenset({"low", "medium", "high", "xhigh", "max"})
 
 
@@ -1043,13 +1047,16 @@ def _json_object(line: bytes) -> dict | None:
 
 
 def _read_bridge_events(
-    response: Any, on_output: Callable[[PolicyBundle], None] | None
+    response: Any,
+    on_output: Callable[[PolicyBundle], None] | None,
+    agent: str = "Claude",
 ) -> dict:
     """Read the bridge body, saving each file snapshot as it arrives.
 
     Args:
         response: The HTTP response. ``read`` may return the body in pieces.
         on_output: Called with each snapshot that is not the final reply.
+        agent: Name written into the job log while the CLI is running.
 
     Returns:
         The last object, which carries ``text`` or ``error``.
@@ -1084,7 +1091,8 @@ def _read_bridge_events(
         seen_figures.update(new_figures)
         if new_files or new_figures:
             logger.info(
-                "Claude wrote %s%s.",
+                "%s wrote %s%s.",
+                agent,
                 ", ".join(new_files) if new_files else "no text files",
                 f" and {', '.join(new_figures)}" if new_figures else "",
             )
@@ -1094,7 +1102,8 @@ def _read_bridge_events(
 
     def wait_log() -> None:
         logger.info(
-            "Claude CLI still running after %.0f s. files=%s figures=%s",
+            "%s CLI still running after %.0f s. files=%s figures=%s",
+            agent,
             time.monotonic() - started,
             ",".join(sorted(seen_files)) or "none",
             len(seen_figures),
@@ -1116,7 +1125,7 @@ def _read_bridge_events(
     if event is not None:
         take(event)
     if final is None:
-        raise RuntimeError("The Claude bridge returned an empty reply.")
+        raise RuntimeError(f"The {agent} bridge returned an empty reply.")
     return final
 
 
@@ -1155,7 +1164,7 @@ def _read_bundle(workspace: str, writer: str = "claude CLI") -> PolicyBundle:
 
 
 def _usable_effort(effort: str | None) -> str:
-    """Return a Claude effort level, or an empty string for the model default.
+    """Return a CLI effort level, or an empty string for the model default.
 
     Args:
         effort: A level such as ``high``, or empty.
@@ -1164,7 +1173,7 @@ def _usable_effort(effort: str | None) -> str:
         The level, or ``""`` when the caller left it unset.
 
     Raises:
-        RuntimeError: The level is not one Claude Code accepts.
+        RuntimeError: The level is not one the CLI accepts.
     """
     if not effort:
         return ""
@@ -1496,3 +1505,400 @@ class ClaudeCliClient:
                 response.read()
         except Exception:
             logger.warning("Could not close the Claude session.", exc_info=True)
+
+
+def _grok_cli_version() -> str:
+    """Return the installed Grok CLI version string, or unknown."""
+    try:
+        completed = subprocess.run(
+            ["grok", "--version"],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return "unknown"
+    text = (completed.stdout or completed.stderr or "").strip()
+    return text.splitlines()[0] if text else "unknown"
+
+
+def _grok_event_logs(event: dict) -> list[str]:
+    """Turn one Grok streaming-json event into short job-log lines."""
+    kind = event.get("type")
+    logs: list[str] = []
+    if kind == "thought":
+        text = event.get("data")
+        if isinstance(text, str) and text.strip():
+            logs.append(
+                f"Grok thinking ({len(text)} chars): "
+                f"{_preview(text, _CLAUDE_LOG_CHARS)}"
+            )
+        return logs
+    if kind == "text":
+        text = event.get("data")
+        if isinstance(text, str) and text.strip():
+            logs.append(f"Grok: {_preview(text, _CLAUDE_LOG_CHARS)}")
+        return logs
+    if kind == "end":
+        logs.append(
+            "Grok session ended "
+            f"stop={event.get('stopReason') or 'unknown'} "
+            f"session={event.get('sessionId') or 'none'}"
+        )
+        return logs
+    if kind in {"tool", "tool_call", "tool_use"}:
+        name = event.get("name") or event.get("tool") or "tool"
+        logs.append(f"Grok tool {_preview(name, 80)}")
+        return logs
+    return logs
+
+
+def run_grok_cli(
+    model: str,
+    prompt: str,
+    workspace: str | None = None,
+    effort: str | None = None,
+    on_log: Callable[[str], None] | None = None,
+    session_id: str | None = None,
+    resume: bool = False,
+    api_key: str = "",
+) -> str | PolicyBundle:
+    """Send one prompt to ``grok -p`` and return the program it wrote.
+
+    The long demonstration prompt is written to a file so it stays off argv.
+    With a workspace, the CLI may read and run code in that directory, and
+    the reply is the ``policy.py`` it writes. The CLI uses the login on this
+    machine, or ``XAI_API_KEY`` when a job key is given.
+
+    Args:
+        model: A model id from ``grok models``, such as ``grok-4.7``.
+        prompt: The instruction and the demonstration summary.
+        workspace: Directory of demonstrations. Empty answers from the prompt.
+        effort: Grok reasoning effort. Empty keeps the model's default.
+        on_log: Called with each clipped session line.
+        session_id: Session to keep, so a later call can resume it.
+        resume: Continue ``session_id`` instead of starting a new session.
+        api_key: Optional xAI key. Empty uses the CLI login.
+
+    Returns:
+        The program text, or the bundle when a workspace was given.
+
+    Raises:
+        RuntimeError: The CLI is missing, it exits with an error, or it does
+            not write ``policy.py``.
+    """
+    del resume
+    if shutil.which("grok") is None:
+        raise RuntimeError(
+            "The grok CLI is not installed on the machine running this job."
+        )
+    cli_version = _grok_cli_version()
+    _emit_claude_log(
+        "Running the local Grok CLI "
+        f"cli={cli_version} model={model} "
+        f"effort={_usable_effort(effort) or 'default'} "
+        f"workspace={'yes' if workspace else 'no'}",
+        on_log,
+    )
+    owned_workspace = False
+    directory = workspace
+    if not directory:
+        directory = tempfile.mkdtemp(prefix="code-policy-grok-")
+        owned_workspace = True
+    prompt_path = os.path.join(directory, _GROK_PROMPT_FILE)
+    with open(prompt_path, "w", encoding="utf-8") as handle:
+        handle.write(prompt)
+    if workspace:
+        instruction = (
+            f"Read {_GROK_PROMPT_FILE} and follow it. "
+            "Write policy.py, fit.py, parameters.json, fit_report.json, "
+            "and README.md."
+        )
+        rules = _CLI_WORKSPACE_PROMPT
+    else:
+        instruction = (
+            f"Read {_GROK_PROMPT_FILE} and return one python code block that "
+            "defines class Policy with reset(), predict(observation, horizon), "
+            "and on_action_issued(action)."
+        )
+        rules = _CLI_SYSTEM_PROMPT
+    command = [
+        "grok",
+        "-p",
+        instruction,
+        "-m",
+        model,
+        "--cwd",
+        directory,
+        "--output-format",
+        "streaming-json",
+        "--always-approve",
+        "--rules",
+        rules,
+    ]
+    if workspace:
+        command.extend([
+            "--tools",
+            _GROK_TOOLS,
+            "--disallowed-tools",
+            _GROK_DISALLOWED_TOOLS,
+        ])
+    else:
+        command.extend([
+            "--disallowed-tools",
+            "web_search,web_fetch,Agent,search_replace,run_terminal_cmd",
+        ])
+    if session_id:
+        command.extend(["-s", session_id])
+    chosen_effort = _usable_effort(effort)
+    if chosen_effort:
+        command.extend(["--effort", chosen_effort])
+    environment = os.environ.copy()
+    if api_key:
+        environment["XAI_API_KEY"] = api_key
+    process = subprocess.Popen(
+        command,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        cwd=directory,
+        env=environment,
+    )
+    stderr_holder = {"text": ""}
+
+    def drain_stderr() -> None:
+        if process.stderr is None:
+            return
+        stderr_holder["text"] = process.stderr.read()
+
+    stderr_thread = threading.Thread(target=drain_stderr, daemon=True)
+    stderr_thread.start()
+    assistant_text: list[str] = []
+    raw_stdout: list[str] = []
+    session_error = False
+    try:
+        if process.stdout is not None:
+            for raw in process.stdout:
+                line = raw.strip()
+                if not line:
+                    continue
+                raw_stdout.append(line)
+                try:
+                    event = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(event, dict):
+                    continue
+                for message in _grok_event_logs(event):
+                    _emit_claude_log(message, on_log)
+                if event.get("type") == "text":
+                    text = event.get("data")
+                    if isinstance(text, str) and text:
+                        assistant_text.append(text)
+                if event.get("type") == "end":
+                    stop = event.get("stopReason")
+                    session_error = isinstance(stop, str) and stop.lower() in {
+                        "error",
+                        "failed",
+                    }
+        returncode = process.wait()
+        stderr_thread.join(timeout=5)
+        stderr = stderr_holder["text"].strip()
+        stdout = "".join(assistant_text).strip()
+        if not stdout:
+            stdout = "\n".join(raw_stdout).strip()
+        if returncode != 0 or session_error:
+            detail = (stderr or stdout).strip()
+            raise RuntimeError(f"The grok CLI failed: {detail}")
+        if not workspace:
+            return stdout
+        try:
+            return _read_bundle(workspace, "grok CLI")
+        except RuntimeError as error:
+            detail = (stdout or stderr).strip()
+            if not detail:
+                raise
+            raise RuntimeError(f"{error} {detail[:400]}") from error
+    finally:
+        if owned_workspace:
+            shutil.rmtree(directory, ignore_errors=True)
+
+
+class GrokCliClient:
+    """Asks the Grok CLI to write a policy.
+
+    The CLI uses the login on the machine that runs it, or a job API key
+    passed as ``XAI_API_KEY``. A bridge URL sends the prompt to that machine
+    instead, which is how a cluster pod reaches a login that stays on this
+    computer.
+    """
+
+    def __init__(
+        self,
+        model: str,
+        bridge_url: str = "",
+        bridge_token: str = "",
+        effort: str | None = None,
+        api_key: str = "",
+    ) -> None:
+        """Remember which Grok model to use, and where the CLI is.
+
+        Args:
+            model: A model id from ``grok models``, such as ``grok-4.7``.
+            bridge_url: The bridge that runs the CLI. Empty runs it here.
+            bridge_token: The bearer token that bridge expects.
+            effort: Grok reasoning effort. Empty keeps the model's default.
+            api_key: Optional xAI key. Empty uses the CLI login.
+        """
+        self._model = model
+        self._bridge_url = bridge_url.rstrip("/")
+        self._bridge_token = bridge_token
+        self._effort = _usable_effort(effort)
+        self._api_key = api_key
+        self._workspace_id = ""
+        self._on_output: Callable[[PolicyBundle], None] | None = None
+        self._session_id = ""
+        self._resume = False
+        self._local_workspace = ""
+
+    def watch(self, on_output: Callable[[PolicyBundle], None]) -> None:
+        """Save each file snapshot the bridge sends before the CLI exits.
+
+        Args:
+            on_output: Called with the files that changed since the last snapshot.
+        """
+        self._on_output = on_output
+
+    def bind_workspace(self, workspace: str) -> None:
+        """Remember the demonstration directory or the bridge archive id.
+
+        Args:
+            workspace: A local directory, or the id returned by the bridge.
+        """
+        if self._bridge_url:
+            self._workspace_id = workspace
+        else:
+            self._local_workspace = workspace
+
+    def begin_candidate(self) -> None:
+        """Start one Grok session for this candidate."""
+        self._session_id = str(uuid.uuid4())
+        self._resume = False
+
+    def end_candidate(self) -> None:
+        """Close the candidate session. The demonstration directory stays."""
+        if self._bridge_url and self._session_id:
+            self._close_remote_session()
+        self._session_id = ""
+        self._resume = False
+
+    def complete(self, prompt: str) -> PolicyBundle:
+        """Send one prompt to the CLI and return the bundle it wrote.
+
+        Args:
+            prompt: The instruction and the demonstration summary.
+
+        Returns:
+            The policy and, when a workspace was bound, the other files.
+
+        Raises:
+            RuntimeError: The CLI or the bridge rejected the request.
+        """
+        logger.info(
+            "Asking Grok %s effort=%s via %s.",
+            self._model,
+            self._effort or "default",
+            "bridge" if self._bridge_url else "local CLI",
+        )
+        if self._bridge_url:
+            bundle = self._complete_remote(prompt)
+        else:
+            result = run_grok_cli(
+                self._model,
+                prompt,
+                self._local_workspace or None,
+                effort=self._effort or None,
+                session_id=self._session_id or None,
+                resume=self._resume,
+                api_key=self._api_key,
+            )
+            bundle = (
+                result
+                if isinstance(result, PolicyBundle)
+                else PolicyBundle(policy_source=result)
+            )
+        if self._session_id:
+            self._resume = True
+        logger.info("Grok finished. %s", _bundle_summary(bundle))
+        return bundle
+
+    def _complete_remote(self, prompt: str) -> PolicyBundle:
+        if not self._bridge_token:
+            raise RuntimeError("The Grok bridge token is missing.")
+        payload: dict[str, str | bool] = {
+            "provider": "grok",
+            "model": self._model,
+            "prompt": prompt,
+        }
+        if self._effort:
+            payload["effort"] = self._effort
+        if self._api_key:
+            payload["api_key"] = self._api_key
+        if self._workspace_id:
+            payload["workspace_id"] = self._workspace_id
+        if self._session_id:
+            payload["session_id"] = self._session_id
+            payload["resume"] = self._resume
+        request = urllib.request.Request(
+            f"{self._bridge_url}/complete",
+            data=json.dumps(payload).encode(),
+            method="POST",
+            headers={
+                "content-type": "application/json",
+                "authorization": f"Bearer {self._bridge_token}",
+                NGROK_SKIP_HEADER: "1",
+            },
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=660) as response:
+                body = _read_bridge_events(response, self._on_output, "Grok")
+        except urllib.error.HTTPError as error:
+            detail = error.read().decode(errors="replace")[:500]
+            raise RuntimeError(
+                f"The Grok bridge rejected the request: {detail}"
+            ) from error
+        except RuntimeError:
+            raise
+        except Exception as error:
+            raise RuntimeError(f"The Grok bridge request failed: {error}") from error
+        failure = body.get("error")
+        if isinstance(failure, str) and failure:
+            raise RuntimeError(f"The Grok bridge rejected the request: {failure}")
+        text = body.get("text", "")
+        if not isinstance(text, str) or not text.strip():
+            raise RuntimeError("The Grok bridge returned an empty reply.")
+        files = body.get("files", {})
+        if not isinstance(files, dict):
+            files = {}
+        return _bundle_from_maps(text, files, body.get("figures", {}))
+
+    def _close_remote_session(self) -> None:
+        if not self._bridge_token or not self._session_id:
+            return
+        request = urllib.request.Request(
+            f"{self._bridge_url}/session/close",
+            data=json.dumps({"session_id": self._session_id}).encode(),
+            method="POST",
+            headers={
+                "content-type": "application/json",
+                "authorization": f"Bearer {self._bridge_token}",
+                NGROK_SKIP_HEADER: "1",
+            },
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=30) as response:
+                response.read()
+        except Exception:
+            logger.warning("Could not close the Grok session.", exc_info=True)

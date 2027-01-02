@@ -19,6 +19,7 @@ from neuracore.ml.code_policy.clients import (
     QWEN_TIMEOUT_SECONDS,
     ClaudeCliClient,
     CodingAgentClient,
+    GrokCliClient,
     PolicyBundle,
 )
 
@@ -1011,3 +1012,236 @@ def test_tunnel_url_uses_the_public_hostname_when_the_bridge_is_internal(monkeyp
     )
 
     assert _tunnel_url("http://127.0.0.1:4040", 8765) == "https://shared.example"
+
+
+def _grok_stream_reply(text: str, extra_events: list[dict] | None = None) -> str:
+    events = list(extra_events or [])
+    events.append({"type": "text", "data": text})
+    events.append({
+        "type": "end",
+        "stopReason": "EndTurn",
+        "sessionId": "session-1",
+    })
+    return "".join(json.dumps(event) + "\n" for event in events)
+
+
+class _FakeGrokProcess:
+    def __init__(self, command, reply: str) -> None:
+        self.args = command
+        self.returncode = 0
+        self.stdout = StringIO(reply)
+        self.stderr = StringIO("")
+
+    def wait(self, timeout=None) -> int:
+        del timeout
+        return self.returncode
+
+
+def _fake_grok_popen(reply: str, on_start=None):
+    def fake_popen(command, stdin, stdout, stderr, text, cwd=None, env=None):
+        del stdin, stdout, stderr, text
+        if on_start is not None:
+            on_start(command, cwd, env)
+        return _FakeGrokProcess(command, reply)
+
+    return fake_popen
+
+
+def test_grok_cli_client_returns_stdout(monkeypatch):
+    def on_start(command, cwd, env):
+        del cwd, env
+        assert command[0] == "grok"
+        assert command[command.index("-m") + 1] == "grok-4.7"
+        assert command[command.index("--output-format") + 1] == "streaming-json"
+        assert "--always-approve" in command
+        assert "--effort" not in command
+        assert "XAI_API_KEY" not in command
+
+    monkeypatch.setattr(
+        "neuracore.ml.code_policy.clients._grok_cli_version",
+        lambda: "1.0.0",
+    )
+    monkeypatch.setattr(
+        "neuracore.ml.code_policy.clients.shutil.which", lambda name: "/usr/bin/grok"
+    )
+    monkeypatch.setattr(
+        "neuracore.ml.code_policy.clients.subprocess.Popen",
+        _fake_grok_popen(_grok_stream_reply("class Policy:\n    pass\n"), on_start),
+    )
+
+    bundle = GrokCliClient("grok-4.7").complete("write a policy")
+    assert bundle.policy_source == "class Policy:\n    pass"
+
+
+def test_grok_cli_client_passes_effort_and_the_job_key(monkeypatch):
+    seen = {}
+
+    def on_start(command, cwd, env):
+        del cwd
+        seen["effort"] = command[command.index("--effort") + 1]
+        seen["key"] = env.get("XAI_API_KEY") if env else None
+
+    monkeypatch.setattr(
+        "neuracore.ml.code_policy.clients._grok_cli_version",
+        lambda: "1.0.0",
+    )
+    monkeypatch.setattr(
+        "neuracore.ml.code_policy.clients.shutil.which", lambda name: "/usr/bin/grok"
+    )
+    monkeypatch.setattr(
+        "neuracore.ml.code_policy.clients.subprocess.Popen",
+        _fake_grok_popen(_grok_stream_reply("class Policy:\n"), on_start),
+    )
+
+    bundle = GrokCliClient("grok-4.7", effort="xhigh", api_key="xai-test").complete(
+        "write a policy"
+    )
+    assert bundle.policy_source == "class Policy:"
+    assert seen["effort"] == "xhigh"
+    assert seen["key"] == "xai-test"
+
+
+def test_grok_cli_client_resumes_the_candidate_session(monkeypatch):
+    commands = []
+
+    def on_start(command, cwd, env):
+        del cwd, env
+        commands.append(command)
+
+    monkeypatch.setattr(
+        "neuracore.ml.code_policy.clients._grok_cli_version",
+        lambda: "1.0.0",
+    )
+    monkeypatch.setattr(
+        "neuracore.ml.code_policy.clients.shutil.which", lambda name: "/usr/bin/grok"
+    )
+    monkeypatch.setattr(
+        "neuracore.ml.code_policy.clients.subprocess.Popen",
+        _fake_grok_popen(_grok_stream_reply("class Policy:\n    pass\n"), on_start),
+    )
+
+    client = GrokCliClient("grok-4.7")
+    client.begin_candidate()
+    client.complete("write a policy")
+    client.complete("revise the policy")
+    session = commands[0][commands[0].index("-s") + 1]
+    assert commands[1][commands[1].index("-s") + 1] == session
+    client.end_candidate()
+
+
+def test_grok_cli_client_reports_a_missing_binary(monkeypatch):
+    monkeypatch.setattr(
+        "neuracore.ml.code_policy.clients.shutil.which", lambda name: None
+    )
+
+    with pytest.raises(RuntimeError, match="not installed"):
+        GrokCliClient("grok-4.7").complete("write a policy")
+
+
+def test_grok_cli_client_calls_the_bridge_instead_of_the_local_binary(monkeypatch):
+    def fake_urlopen(request, timeout):
+        assert request.full_url == "https://tunnel.example/complete"
+        assert request.get_header("Authorization") == "Bearer bridge-token"
+        assert timeout == 660
+        body = json.loads(request.data.decode())
+        assert body["provider"] == "grok"
+        assert body["model"] == "grok-4.7"
+        assert body["prompt"] == "write a policy"
+        assert body["api_key"] == "xai-test"
+        return _response(b'{"text": "class Policy:\\n    pass\\n"}')
+
+    monkeypatch.setattr(
+        "neuracore.ml.code_policy.clients.urllib.request.urlopen", fake_urlopen
+    )
+    monkeypatch.setattr(
+        "neuracore.ml.code_policy.clients.shutil.which",
+        lambda name: (_ for _ in ()).throw(AssertionError("local CLI")),
+    )
+
+    bundle = GrokCliClient(
+        "grok-4.7",
+        "https://tunnel.example",
+        "bridge-token",
+        api_key="xai-test",
+    ).complete("write a policy")
+    assert bundle.policy_source == "class Policy:\n    pass"
+
+
+def test_grok_cli_logs_thinking_and_the_session_end(monkeypatch, caplog):
+    reply = _grok_stream_reply(
+        "class Policy:\n    pass\n",
+        [{"type": "thought", "data": "fit first"}],
+    )
+    monkeypatch.setattr(
+        "neuracore.ml.code_policy.clients._grok_cli_version",
+        lambda: "1.0.0",
+    )
+    monkeypatch.setattr(
+        "neuracore.ml.code_policy.clients.shutil.which", lambda name: "/usr/bin/grok"
+    )
+    monkeypatch.setattr(
+        "neuracore.ml.code_policy.clients.subprocess.Popen",
+        _fake_grok_popen(reply),
+    )
+
+    with caplog.at_level("INFO"):
+        GrokCliClient("grok-4.7").complete("write a policy")
+    assert "Grok thinking (9 chars): fit first" in caplog.text
+    assert "Grok session ended" in caplog.text
+
+
+def test_bridge_runs_the_grok_cli(monkeypatch):
+    seen = {}
+
+    def fake_cli(
+        model,
+        prompt,
+        workspace=None,
+        effort=None,
+        on_log=None,
+        session_id=None,
+        resume=False,
+        api_key="",
+    ):
+        del workspace, effort, on_log, session_id, resume
+        seen["model"] = model
+        seen["prompt"] = prompt
+        seen["api_key"] = api_key
+        return "class Policy:\n    pass\n"
+
+    monkeypatch.setattr(
+        "neuracore.ml.code_policy.cli_bridge.run_grok_cli",
+        fake_cli,
+    )
+    monkeypatch.setattr(
+        "neuracore.ml.code_policy.cli_bridge.run_claude_cli",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("claude")),
+    )
+    bridge = serve("127.0.0.1", 0, "bridge-token", "http://127.0.0.1:9")
+    bridge_thread = threading.Thread(target=bridge.serve_forever, daemon=True)
+    bridge_thread.start()
+    base = f"http://127.0.0.1:{bridge.server_address[1]}"
+    try:
+        accepted = urllib.request.Request(
+            f"{base}/complete",
+            data=json.dumps({
+                "provider": "grok",
+                "model": "grok-4.7",
+                "prompt": "write",
+                "api_key": "xai-test",
+            }).encode(),
+            method="POST",
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": "Bearer bridge-token",
+            },
+        )
+        reply = json.loads(urllib.request.urlopen(accepted, timeout=5).read().decode())
+        assert reply["text"] == "class Policy:\n    pass\n"
+        assert seen == {
+            "model": "grok-4.7",
+            "prompt": "write",
+            "api_key": "xai-test",
+        }
+    finally:
+        bridge.shutdown()

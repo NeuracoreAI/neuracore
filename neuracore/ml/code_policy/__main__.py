@@ -19,6 +19,7 @@ from neuracore.ml.code_policy.clients import (
     NGROK_SKIP_HEADER,
     ClaudeCliClient,
     CodingAgentClient,
+    GrokCliClient,
     ModelClient,
     PolicyBundle,
 )
@@ -243,7 +244,11 @@ def main() -> None:
         logger.info("Streaming generation logs for job %s", job.id)
         client: ModelClient
         effort = job.effort.value if job.effort is not None else None
-        if model_key:
+        if job.provider.value == CodePolicyProvider.GROK.value:
+            client = GrokCliClient(
+                job.model, bridge_url, bridge_token, effort, model_key
+            )
+        elif model_key:
             client = CodingAgentClient(
                 job.provider,
                 job.model,
@@ -296,6 +301,15 @@ def main() -> None:
             workspace_id = upload_workspace(directory, bridge_url, bridge_token)
             client.bind_workspace(workspace_id)
             logger.info("Claude bridge stored workspace %s.", workspace_id)
+        if isinstance(client, GrokCliClient):
+            if bridge_url and bridge_token:
+                logger.info("Uploading the workspace to the Grok bridge.")
+                workspace_id = upload_workspace(directory, bridge_url, bridge_token)
+                client.bind_workspace(workspace_id)
+                logger.info("Grok bridge stored workspace %s.", workspace_id)
+            else:
+                client.bind_workspace(str(directory))
+                logger.info("Grok workspace is %s", directory)
         if (
             isinstance(client, CodingAgentClient)
             and job.provider.value == CodePolicyProvider.QWEN.value
@@ -331,7 +345,7 @@ def main() -> None:
                 saved_signature = signature
             _post_output(f"{job_url}/output", token, bundle)
 
-        if isinstance(client, (ClaudeCliClient, CodingAgentClient)):
+        if isinstance(client, (ClaudeCliClient, GrokCliClient, CodingAgentClient)):
             client.watch(save)
 
         def save_candidate(program: CandidateProgram) -> None:
